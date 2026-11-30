@@ -13,6 +13,7 @@ import stat
 import sys
 
 from .config import private_json
+from .claw_delivery import latest_renewal
 from .entrance import canonical, digest
 from .store import Conflict
 
@@ -122,8 +123,9 @@ def claw_store_class(base, uploader=None, max_bytes=MAX_BYTES, recovery_configur
                     value = self._claw_status(db, request_id)
                     if command == 'recover-context':
                         version = self._meta(db, 'owner_context', {}).get('version', 'none')
-                        identity = hashlib.sha256(version.encode()).hexdigest()
-                        renewal = db.execute('SELECT id,node,status,created FROM renewals WHERE id=?', (identity,)).fetchone()
+                        renewal = latest_renewal(db, version)
+                        renewal = ({key: renewal[key] for key in ('id', 'node', 'status', 'created')}
+                                   if renewal else None)
                         value.update(recovery_owner='existing_unique_native_refresh_worker',
                             context=self._claw_context(db), renewal=dict(renewal) if renewal else None,
                             state='awaiting_existing_refresher_or_new_owner_context'

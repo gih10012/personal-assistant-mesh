@@ -36,29 +36,47 @@ def prepare_send(state, term):
         return {'operation_id': operation, 'row': result}
 
 
+def latest_renewal(db, version):
+    """Include retained legacy claims and successors for this exact context."""
+    identity = hashlib.sha256((version or 'none').encode()).hexdigest()
+    return db.execute('SELECT * FROM renewals WHERE id=? OR id LIKE ? '
+                      'ORDER BY created DESC,id DESC LIMIT 1',
+                      (identity, identity + '-%')).fetchone()
+
+
 def claim_renewal(store, node):
-    """Recent lost claim responses expose the same reserved operation."""
+    """Replay recent claims; only a new rejection can trigger a later operation."""
     with store.transaction() as db:
         now = store.clock()
         version = store._meta(db, 'owner_context', {}).get('version', '')
+        row = latest_renewal(db, version)
+        active = row is not None and row['created'] >= now - MAX_RENEWAL_AGE
+        # Expiry is not permission to repeat an uncertain native send. A later
+        # operation needs a distinct outbox request created after that expiry.
+        cutoff = (row['created'] + MAX_RENEWAL_AGE
+                  if row is not None and not active else float('-inf'))
         rejected = db.execute(
             "SELECT id FROM outbox WHERE delivery_route='channel' AND status='rejected' "
-            "AND retry_count<1 AND created>=? AND COALESCE(context_version,'')=? ORDER BY created LIMIT 1",
-            (now - MAX_AUTO_RETRY_AGE, version)).fetchone()
+            "AND retry_count<1 AND created>=? AND created>? "
+            "AND COALESCE(context_version,'')=? ORDER BY created,id LIMIT 1",
+            (now - MAX_AUTO_RETRY_AGE, cutoff, version)).fetchone()
         if not rejected:
             return None
         identity = hashlib.sha256((version or 'none').encode()).hexdigest()
-        row = db.execute('SELECT * FROM renewals WHERE id=?', (identity,)).fetchone()
-        if row is not None:
-            if (row['status'] != 'reserved' or row['node'] != node
-                    or row['created'] < now - MAX_RENEWAL_AGE):
+        if active:
+            if row['status'] != 'reserved' or row['node'] != node:
                 return None
+            identity = row['id']
             marker = row['marker']
         else:
-            marker = 'ClawBot 自动刷新 mesh-' + identity[:24]
+            if row is not None:
+                identity += '-' + hashlib.sha256(rejected['id'].encode()).hexdigest()
+            request_digest = (identity if row is None else hashlib.sha256(identity.encode()).hexdigest())
+            marker = 'ClawBot 自动刷新 mesh-' + request_digest[:24]
             db.execute('INSERT INTO renewals VALUES(?,?,?,?,?)',
                        (identity, node, marker, 'reserved', now))
-        return {'id': identity, 'marker': marker, 'request_id': 'mesh-renew-' + identity[:40]}
+        request_digest = identity if '-' not in identity else hashlib.sha256(identity.encode()).hexdigest()
+        return {'id': identity, 'marker': marker, 'request_id': 'mesh-renew-' + request_digest[:40]}
 
 
 def install_on_original_channel(api):

@@ -194,6 +194,21 @@ class ClawCliTests(unittest.TestCase):
         self.assertFalse(result['new_refresh_submitted'])
         self.assertFalse(result['new_ilink_poll_started'])
         self.assertEqual(before, self.fixture.rows('renewals'))
+        from assistant_mesh.claw_delivery import claim_renewal, MAX_RENEWAL_AGE
+        with self.store.transaction() as db:
+            version = self.store._meta(db, 'owner_context', {})['version']
+            old_identity = hashlib.sha256(version.encode()).hexdigest()
+            db.execute('INSERT INTO renewals VALUES(?,?,?,?,?)',
+                       (old_identity, 'refresh-worker', 'old marker', 'reserved',
+                        self.fixture.now - MAX_RENEWAL_AGE - 1))
+            db.execute("UPDATE outbox SET context_version=? WHERE id='needs-context'", (version,))
+        ticket = claim_renewal(self.store, 'refresh-worker')
+        before = self.fixture.rows('renewals')
+        result = self.command('recover-context', {'request_id': 'needs-context'})
+        self.assertEqual(ticket['id'], result['renewal']['id'])
+        self.assertNotEqual(old_identity, result['renewal']['id'])
+        self.assertNotIn('marker', result['renewal'])
+        self.assertEqual(before, self.fixture.rows('renewals'))
         history = self.command('history', {'source': 'outbox'})
         self.assertEqual(history['items'][0]['request_id'], 'needs-context')
         self.assertEqual('original-cursor', self.store.get('cursor'))
