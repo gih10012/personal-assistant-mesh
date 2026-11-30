@@ -14,10 +14,21 @@ class Gateway(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, port, destinations):
+    def __init__(self, port, destinations, upstream_ports=()):
         self.destinations = frozenset(destinations)
+        self.upstream_ports = tuple(upstream_ports)
         self.slots = threading.BoundedSemaphore(32)
         super().__init__(('127.0.0.1', port), Connect)
+
+    def connect(self, host):
+        if not self.upstream_ports:
+            return connect_public(host)
+        for port in self.upstream_ports:
+            try:
+                return connect_relay(port, host)
+            except OSError:
+                continue
+        raise OSError('no authorized AI relay established a connection')
 
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
@@ -50,6 +61,31 @@ def connect_public(host):
     raise OSError('authorized AI destination unavailable')
 
 
+def connect_relay(port, host):
+    """Try a relay before accepting the downstream CONNECT, never after it."""
+    endpoint = '{}:443'.format(host)
+    stream = socket.create_connection(('127.0.0.1', port), timeout=3)
+    try:
+        stream.sendall(('CONNECT {0} HTTP/1.1\r\nHost: {0}\r\n\r\n'.format(endpoint)).encode('ascii'))
+        with stream.makefile('rb', buffering=0) as response:
+            status = response.readline(1024).split()
+            if len(status) < 2 or status[0] not in (b'HTTP/1.0', b'HTTP/1.1') or status[1] != b'200':
+                raise OSError('authorized AI relay did not accept CONNECT')
+            remaining = 8192
+            while remaining > 0:
+                line = response.readline(remaining)
+                if line == b'\r\n':
+                    stream.settimeout(8)
+                    return stream
+                if not line:
+                    break
+                remaining -= len(line)
+        raise OSError('incomplete authorized AI relay response')
+    except BaseException:
+        stream.close()
+        raise
+
+
 class Connect(http.server.BaseHTTPRequestHandler):
     rbufsize = 0
     timeout = 8
@@ -65,7 +101,7 @@ class Connect(http.server.BaseHTTPRequestHandler):
             return
         started = time.monotonic()
         try:
-            outbound = connect_public(host.lower())
+            outbound = self.server.connect(host.lower())
         except OSError:
             self.send_error(502)
             return
@@ -95,13 +131,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--allow', required=True, action='append')
+    parser.add_argument('--upstream-loopback-port', action='append', type=int, default=[])
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535 or not 1 <= len(args.allow) <= 32:
         parser.error('invalid port or destination count')
     if any(not re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+', host)
            or host.split('.')[-1].isdigit() or len(host) > 253 for host in args.allow):
         parser.error('use explicit public DNS hostnames')
-    with Gateway(args.port, args.allow) as server:
+    if (len(args.upstream_loopback_port) > 8 or len(set(args.upstream_loopback_port)) != len(args.upstream_loopback_port)
+            or any(not 1024 <= port <= 65535 or port == args.port for port in args.upstream_loopback_port)):
+        parser.error('invalid or duplicate upstream port')
+    with Gateway(args.port, args.allow, args.upstream_loopback_port) as server:
         server.serve_forever()
 
 
