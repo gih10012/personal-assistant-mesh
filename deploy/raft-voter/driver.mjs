@@ -1,4 +1,4 @@
-import { bytes, entry, exact, hardState, isOwnerCommand, MEMBERS, message, need, OWNER_ROLES, parseProposal, proposeWire, safe, withCommit } from './codec.mjs';
+import { bytes, encode64, entry, exact, hardState, isOwnerCommand, MEMBERS, message, MSG_HEARTBEAT, need, OWNER_ROLES, parseProposal, proposeWire, safe, withCommit } from './codec.mjs';
 import { acknowledgement, envelope, exchangeRequest, peerMode, validAck, validateConfig, verify, verifyExchange } from './protocol.mjs';
 import { applyOwner, canonical, contentHash, originalReceipt, ownerRequestError, receiptMatches, recordReceipt } from './owner-fsm.mjs';
 
@@ -58,6 +58,16 @@ async function verifyOwnerRestore(state, appliedOwner) {
   need(OWNER_ROLES.every(role => canonical(replay[role] ?? null) === canonical(state[role] ?? null)) &&
     replay.replica_writer_reservation === state.replica_writer_reservation &&
     canonical(replay.receipts) === canonical(state.receipts), 'original_applied_owner_state_required');
+}
+
+export async function verifyHeldOutbox(state, config) {
+  need(state?.format === 'amita-raft-host-state/1' && same(state.binding, binding(config)) &&
+    state.hold === 'durable_outbox_budget' && typeof state.enabled === 'boolean' &&
+    Array.isArray(state.outbox) && state.outbox.length > MAX_OUTBOX && state.outbox.length <= MAX_OUTBOX + 16 &&
+    JSON.stringify(state).length <= MAX_STATE_BYTES, 'original_bounded_outbox_hold_required');
+  const appliedOwner = validateStable(state.stable);
+  await verifyOwnerRestore(state, appliedOwner);
+  return MAX_OUTBOX - 32;
 }
 
 // One pure ESM state machine shared by Node and SQLite DO. Store.save must be
@@ -198,9 +208,15 @@ export class VoterDriver {
       for (const wire of applied.messages) {
         const header = message(wire, { remote: true });
         need(header.from === this.config.member, 'original_outgoing_sender');
+        if (header.type === 3 || header.type === MSG_HEARTBEAT) this.state.leader_hint = this.config.member;
+        if (header.type === MSG_HEARTBEAT) {
+          // An identical last packet for this peer already carries this heartbeat.
+          // Preserve its signed sequence and wait for its original ACK.
+          const previous = this.state.outbox.findLast(packet => packet.to === header.to);
+          if (previous?.wire === encode64(wire)) continue;
+        }
         const sequence = ++this.state.next[header.to]; safe(sequence);
         this.state.outbox.push(await envelope(this.config, sequence, bytes(wire)));
-        if ([3, 8].includes(header.type)) this.state.leader_hint = this.config.member;
       }
       if (this.state.outbox.length > MAX_OUTBOX) return this.hold('durable_outbox_budget');
       this.finish(event); validateStable(this.state.stable);
@@ -238,7 +254,7 @@ export class VoterDriver {
     this.event();
     if (ack && head?.sequence === ack.sequence) this.state.outbox.splice(this.state.outbox.indexOf(head), 1);
     if (packet && packet.sequence > last) {
-      if ([3, 8].includes(verified.header.type)) this.state.leader_hint = from;
+      if (verified.header.type === 3 || verified.header.type === MSG_HEARTBEAT) this.state.leader_hint = from;
       await this.process({ kind: 'peer', sender: from, sequence: packet.sequence,
         hash: verified.hash, wire: [...verified.wire] });
     } else await this.save();

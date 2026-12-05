@@ -42,6 +42,9 @@ retains its original input and replays that input after restore; it never claims
 that an unknown response was delivered. Peer retries use the same signed sequence.
 Once produced, outbox packets remain durable until an authenticated matching ACK;
 network errors never silently remove them. ACK deletion for both peers is batched.
+Before allocating a sequence, the driver coalesces a new `MsgHeartbeat` when
+its wire bytes match the last queued packet for that recipient. The original
+signed packet remains in its place until its matching ACK arrives.
 Transport never holds the driver mutation queue across a reciprocal request.
 
 Wire packets bind format, group, scope, sender, recipient, monotonically ordered
@@ -179,6 +182,39 @@ and open reservation. A settlement also checks the original reserve receipt.
 An unconfirmed result retains the original command ID for reconciliation.
 `reservation_confirmed` supplies the Raft proof for the local transaction
 guard. `settlement_confirmed` reports the outcome recorded by the voters.
+
+### Commit one reserved local task pause
+
+An activated holder can call
+`ActivatedLedger.commit_reserved_task_pause(activation, transfer, reservation,
+task_id, local_holder=holder, voters=voters, command_member=member,
+owner_token_file=path)` directly on the class. Supply the locally pinned
+activation, original verified transfer and configured local holder identity.
+The reservation's mutation hash covers canonical JSON with exactly
+`{"format":"amita-business-task-pause/1","task_id":"<original task>"}`.
+
+The helper checks the original activation on the opened ledger, successor
+journal identity and capture triggers, then obtains fresh majority admission.
+It appends a durable start marker under the SQLite write lock. Only the caller
+that created that marker can apply the existing task-pause transition. A
+second transaction commits the task row, journal changes and insert-only
+outcome receipt together. Both markers use the replicated `agent_actions`
+table, including on existing activated ledgers. An exact retry returns the
+original receipt or a retained unknown for a started operation.
+
+Use `business_writer_commit.inspect_task_pause` to reconcile a missing response
+with the same activation, transfer, reservation, task ID and local holder.
+A missing commit receipt leaves the original operation unknown. Preserve its
+reservation through recovery. A committed result supplies `evidence_sha256`
+for the separately submitted matching settlement. A task pause updates the
+local ledger. Worker observation of the new epoch and native quiescence still
+require their existing runtime evidence.
+
+The production call site for this seam is the authorized local task-pause
+branch before `Store.control_task`. It must obtain the trusted activation and
+holder from local configuration and retain the operation across retries.
+Server construction, other mutations and external effects still need their
+own admission and recovery integration.
 
 ### Prepare the target SQLite candidate
 
@@ -486,6 +522,17 @@ a warm object on the old code during a deferred update. Choose the provider's
 immediate code update option in a coordinated candidate window when the other
 two voters are ready. [Durable Objects code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)
 
+The [Pages relay](edge-pages) adds an independent HTTPS origin for the same
+hosted witness. Its service binding selects the existing Worker. It forwards
+only the exact `/raft/exchange` and `/raft/manage` POST paths, where the
+original Worker checks peer HMACs and operator credentials. It stores no
+keys or voter state and supplies no additional vote. For the laptop, set the
+member 3 peer to `https://quorum-peer.example.com/raft/exchange` and use
+that origin for authenticated member 3 status. Configure this service to
+reach the owner's Pages origin directly while the owner's general proxy
+configuration continues to serve other applications. Leave the batch map
+limited to member 2. [Pages service bindings](https://developers.cloudflare.com/pages/functions/bindings/#service-bindings)
+
 On holders 1 and 2, retain their mutual HTTPS `/raft/peer` endpoints and set
 `peers["3"]` to the fixed hosted HTTPS URL ending in `/raft/exchange`. On
 member 3 set `peers` to `{"1":"accept_exchange","2":"accept_exchange"}`. This
@@ -523,10 +570,33 @@ before the next request uses its durable ACK, and an idle or failed exchange
 ends that peer's batch. Leave hosted routes unlisted to retain the existing
 request and write budget.
 
+### Recover a held outbox
+
+For `durable_outbox_budget`, keep a consistent snapshot of the original
+candidate store and stop its exact user unit. Obtain authenticated exchange
+from the original polling peer. Run the candidate's recovery command against
+the original private Node configuration, peer number and a receipt path.
+
+```sh
+node outbox-recovery.mjs /PRIVATE/holder.json 2 /PRIVATE/original-outbox-recovery.json
+```
+
+The command owns the same private storage lock as the voter. It sends the
+original signed FIFO prefix until it has enough authenticated ACKs to bring
+the queue below its operating limit. It leaves inbound packets for the voter
+to apply after restart. The ACK document is synchronized before the SQLite
+store update. After response loss, rerun with the same receipt path and
+original configuration. The command removes only the acknowledged prefix,
+keeps the journal, receipts, pending input and sequence counters, and leaves
+the recovered voter disabled for inspection before rejoining.
+
 `node exchange-smoke.mjs` in the assembled candidate exercises the real pinned
 WASM, a file holder and SQLite voter, the public verifier and DO handler over
-in-memory HTTP. The holder and edge must commit without the other holder,
-including a lost response, a holder restart, scoped replay and trial expiry.
+in-memory HTTP. The holder and edge must commit after 320 simulated ticks with
+the other holder disabled, including a lost response, a holder restart, scoped
+replay and trial expiry. In a source checkout, set `AMITA_RAFT_ARTIFACT` to the
+original artifact directory and `AMITA_RAFT_VOTE_ONLY=1` to run `node --test
+exchange-smoke.mjs` with the hosted voter in vote-only mode.
 
 ## Cloudflare candidate and budget gate
 
@@ -588,8 +658,8 @@ alarms. With one durable event save per poll, one save per tick and one alarm
 write per tick, the estimate is 69,120 rows written. Elections, log changes,
 activations and extra Ready batches can add writes. Startup, status and rejected
 traffic also draw on shared account quotas. The default one packet each way per
-holder tick limits recovery throughput. A sustained backlog or an offline voter
-can reach the existing 256-packet outbox limit. Inspect queue counts during the trial.
+holder tick limits recovery throughput. A sustained backlog of distinct
+heartbeats or other messages can still reach the 256-packet outbox limit.
 
 The earlier digest-only laptop/VPS/Cloudflare trial observed a term-1 VPS leader
 followed by a term-2 laptop leader in 96.325 seconds. The subsequent typed

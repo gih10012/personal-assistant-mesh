@@ -1,6 +1,7 @@
 // Pinned raft-proto 0.7.0/proto/proto/eraftpb.proto wire boundary. No Raft algorithm here.
 export const MEMBERS = Object.freeze([1, 2, 3]);
 export const MAX_WIRE = 32768;
+export const MSG_HEARTBEAT = 8;
 export function need(value, reason) { if (!value) throw new Error(`raft_voter_${reason}`); }
 export function exact(value, keys) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
@@ -73,7 +74,7 @@ export function message(wire, { remote = false } = {}) {
   const rows = fields(wire), type = uint(rows, 1), to = uint(rows, 2), from = uint(rows, 3);
   need(rows.every(row => row.number >= 1 && row.number <= 16), 'unknown_message_fields');
   need(MEMBERS.includes(to) && MEMBERS.includes(from), 'static_message_members');
-  need([2, 3, 4, 5, 6, 8, 9, 17, 18].includes(type), 'unsupported_message_snapshot_or_local_type');
+  need([2, 3, 4, 5, 6, MSG_HEARTBEAT, 9, 17, 18].includes(type), 'unsupported_message_snapshot_or_local_type');
   if (remote) need(from !== to, 'remote_loopback_message');
   for (const number of [4, 5, 6, 8, 13, 14, 15]) uint(rows, number);
   need(blob(rows, 9).length === 0 && blob(rows, 12).length === 0, 'snapshot_or_context_not_supported');

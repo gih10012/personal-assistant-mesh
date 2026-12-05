@@ -22,7 +22,9 @@ const driver = new VoterDriver({ Voter: await loadNodeVoter(local.artifact_direc
 await driver.start();
 const send = transport(driver.config), flush = flusher(driver, send);
 let timer = null, stopping = false;
-const laterFlush = () => { void flush().catch(error => console.error(String(error))); };
+const laterFlush = () => {
+  if (!driver.dead) void flush().catch(error => console.error(String(error)));
+};
 const server = http.createServer(async (incoming, outgoing) => {
   try {
     let length = 0; const chunks = [];
@@ -42,13 +44,13 @@ const options = local.listen.socket ? { path: local.listen.socket } : { host: '1
 await new Promise((resolve, reject) => { server.once('error', reject); server.listen(options, resolve); });
 if (local.listen.socket) chmodSync(local.listen.socket, 0o600);
 async function tick() {
-  if (stopping) return;
+  if (stopping || driver.dead) return;
   const expiredAtStart = driver.expired(), due = Date.now() + driver.config.tick_ms;
   try {
     await driver.tick();
     await Promise.all([flush(), pollExchanges(driver, send)]);
   } catch (error) { console.error(String(error)); }
-  if (!stopping && !expiredAtStart) schedule(due);
+  if (!stopping && !driver.dead && !expiredAtStart) schedule(due);
 }
 function schedule(due) {
   const next = Math.min(due, driver.config.qualification_until_ms ?? Infinity);

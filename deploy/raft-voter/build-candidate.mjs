@@ -17,7 +17,8 @@ const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: source
 const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: source, encoding: 'utf8' }).trim();
 const sourceFiles = ['codec.mjs', 'protocol.mjs', 'owner-fsm.mjs', 'driver.mjs', 'storage-node.mjs', 'loader-node.mjs',
   'http.mjs', 'node.mjs', 'cloudflare-worker.mjs', 'artifact-pins.json', 'wrangler.candidate.json', 'smoke.mjs', 'exchange-smoke.mjs', 'owner-smoke.mjs',
-  'exchange-poll.test.mjs', 'amita-raft-voter@.service', 'tokyo-exchange.nginx.conf', 'README.md',
+  'exchange-poll.test.mjs', 'outbox-recovery.mjs', 'outbox-recovery.test.mjs',
+  'amita-raft-voter@.service', 'tokyo-exchange.nginx.conf', 'README.md',
   'edge-pages/wrangler.json', 'edge-pages/public/_routes.json', 'edge-pages/public/peer-route.txt',
   'edge-pages/functions/raft/exchange.js', 'edge-pages/functions/raft/manage.js'];
 const outputs = [];
