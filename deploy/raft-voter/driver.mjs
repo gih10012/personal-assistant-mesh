@@ -355,16 +355,19 @@ export function flusher(driver, send) {
   };
 }
 
-// Node calls this once per timer tick. HTTP requests, startup and Raft Ready
-// callbacks never trigger an extra poll. A lost response retains both heads.
+// Node calls this once per timer tick. Finish each exchange before building
+// its successor so it carries the latest durable ACK and FIFO head.
 export async function pollExchanges(driver, send) {
   const peers = MEMBERS.filter(id => id !== driver.config.member && peerMode(driver.config, id) === 'poll');
   const results = await Promise.allSettled(peers.map(async member => {
-    const request = await driver.prepareExchange(member);
-    if (request) {
+    const batch = driver.config.exchange_poll_batch?.[member] ?? 1;
+    for (let count = 0; count < batch; count++) {
+      const request = await driver.prepareExchange(member);
+      if (!request) break;
       let result;
-      try { result = await send(request); } catch { return; }
+      try { result = await send(request); } catch { break; }
       await driver.finishExchange(request, result);
+      if (result.packet === null && result.ack === null) break;
     }
   }));
   const failure = results.find(result => result.status === 'rejected');

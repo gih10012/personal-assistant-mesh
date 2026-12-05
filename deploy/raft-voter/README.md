@@ -167,6 +167,19 @@ receipt and never reopens a settled operation. This voter protocol supplies
 the Raft side of fencing. The SQLite execution, deduplication and settlement
 evidence producer still require runtime integration.
 
+Python clients can call
+`assistant_mesh.business_writer_reservation.confirm_replica_mutation(transfer,
+command, voters, command_member=member, owner_token_file=path)`. Supply the
+original verified transfer, the persisted reserve or settlement, and the
+activation voter configuration. The owner token is restricted to the selected
+command entrance. The client uses the configured operator tokens to read
+receipts and submit a fresh barrier after the command appears in the log.
+Two voters must agree on the exact current transfer, command receipt, barrier
+and open reservation. A settlement also checks the original reserve receipt.
+An unconfirmed result retains the original command ID for reconciliation.
+`reservation_confirmed` supplies the Raft proof for the local transaction
+guard. `settlement_confirmed` reports the outcome recorded by the voters.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.
@@ -502,6 +515,14 @@ next sequence. Receipt and queue changes share the existing durable save
 barrier. Lost responses, restarts and replay reuse the original sequences.
 Only a matching signed ACK retires a queued packet.
 
+The Node voter's private `exchange_poll_batch` map sets a per-tick limit of
+2–8 exchanges for explicitly listed polling peer IDs. For example,
+`"exchange_poll_batch": {"2": 4}` allows up to four exchanges on voter 2's poll
+route. Other polling routes keep one exchange per tick. Each exchange completes
+before the next request uses its durable ACK, and an idle or failed exchange
+ends that peer's batch. Leave hosted routes unlisted to retain the existing
+request and write budget.
+
 `node exchange-smoke.mjs` in the assembled candidate exercises the real pinned
 WASM, a file holder and SQLite voter, the public verifier and DO handler over
 in-memory HTTP. The holder and edge must commit without the other holder,
@@ -566,9 +587,9 @@ estimate is 34,560 Worker requests and 51,840 DO invocations including 17,280
 alarms. With one durable event save per poll, one save per tick and one alarm
 write per tick, the estimate is 69,120 rows written. Elections, log changes,
 activations and extra Ready batches can add writes. Startup, status and rejected
-traffic also draw on shared account quotas. One packet each way per holder tick
-limits recovery throughput. A sustained backlog or an offline voter can reach
-the existing 256-packet outbox limit. Inspect queue counts during the trial.
+traffic also draw on shared account quotas. The default one packet each way per
+holder tick limits recovery throughput. A sustained backlog or an offline voter
+can reach the existing 256-packet outbox limit. Inspect queue counts during the trial.
 
 The earlier digest-only laptop/VPS/Cloudflare trial observed a term-1 VPS leader
 followed by a term-2 laptop leader in 96.325 seconds. The subsequent typed
