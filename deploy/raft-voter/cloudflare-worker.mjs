@@ -13,6 +13,10 @@ function configuration(env) {
   need(env.DEPLOYMENT_PLAN === 'free' && typeof env.VOTER_CONFIG_JSON === 'string', 'verified_free_plan_and_private_binding_required');
   const config = validateConfig(JSON.parse(env.VOTER_CONFIG_JSON));
   need(MEMBERS.every(id => id === config.member || peerMode(config, id) !== 'poll'), 'hosted_voter_cannot_poll');
+  need(env.VOTER_CAMPAIGN === undefined || env.VOTER_CAMPAIGN === 'vote-only', 'hosted_campaign_mode_invalid');
+  if (env.VOTER_CAMPAIGN === 'vote-only') {
+    need(MEMBERS.every(id => id === config.member || peerMode(config, id) === 'accept'), 'vote_only_requires_two_polling_holders');
+  }
   return config;
 }
 class SQLStore {
@@ -38,6 +42,7 @@ class SQLStore {
 export class RaftVoter {
   constructor(ctx, env) {
     this.ctx = ctx; this.env = env;
+    this.campaign = env.VOTER_CAMPAIGN !== 'vote-only';
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const config = configuration(env);
       initSync({ module: compiled });
@@ -46,6 +51,7 @@ export class RaftVoter {
     });
   }
   async schedule(accounted) {
+    if (!this.campaign) return;
     const status = await this.driver.inspect();
     if (!status.enabled || status.core_closed || status.hold) return;
     const alarm = await this.ctx.storage.getAlarm(), cutoff = this.driver.config.qualification_until_ms ?? Infinity;
@@ -59,18 +65,20 @@ export class RaftVoter {
       await this.ready;
       const result = await handle(this.driver, request);
       const status = await this.driver.inspect();
-      if (!status.enabled && await this.ctx.storage.getAlarm() !== null) {
+      if ((!this.campaign || !status.enabled) && await this.ctx.storage.getAlarm() !== null) {
         await this.driver.reserveAlarm(); await this.ctx.storage.deleteAlarm();
       }
       else await this.schedule(false);
       this.ctx.waitUntil(this.flush());
-      return Response.json(result, { headers: { 'cache-control': 'no-store' } });
+      const reply = result.format === 'amita-raft-status/1' ? { ...result, campaign_enabled: this.campaign } : result;
+      return Response.json(reply, { headers: { 'cache-control': 'no-store' } });
     } catch (error) {
       return Response.json({ ok: false, error: String(error), business_fencing: false }, { status: 409 });
     }
   }
   async alarm() {
     await this.ready;
+    if (!this.campaign) return; // A witness still handles durable responses through exchange.
     await this.driver.tick({ alarmWrite: true });
     await this.flush();
     await this.schedule(true);

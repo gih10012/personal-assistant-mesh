@@ -355,12 +355,15 @@ export function flusher(driver, send) {
 // Node calls this once per timer tick. HTTP requests, startup and Raft Ready
 // callbacks never trigger an extra poll. A lost response retains both heads.
 export async function pollExchanges(driver, send) {
-  for (const member of MEMBERS.filter(id => id !== driver.config.member && peerMode(driver.config, id) === 'poll')) {
+  const peers = MEMBERS.filter(id => id !== driver.config.member && peerMode(driver.config, id) === 'poll');
+  const results = await Promise.allSettled(peers.map(async member => {
     const request = await driver.prepareExchange(member);
     if (request) {
       let result;
-      try { result = await send(request); } catch { continue; }
+      try { result = await send(request); } catch { return; }
       await driver.finishExchange(request, result);
     }
-  }
+  }));
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
 }

@@ -11,6 +11,7 @@ import { authenticatedForward, handle, transport } from './http.mjs';
 
 process.umask(0o077);
 const Voter = await loadNodeVoter(process.argv[2]), dir = mkdtempSync(join(tmpdir(), 'amita-raft-exchange-'));
+const voteOnly = process.argv[3] === '--vote-only';
 let now = Date.now(), calls = 0, replayed = false, restarted = false, lost = null;
 const cutoff = now + 60 * 60 * 1000;
 const originalFetch = globalThis.fetch, drivers = new Map(), flush = new Map();
@@ -58,7 +59,7 @@ globalThis.fetch = async (url, options) => {
 const poll = id => pollExchanges(drivers.get(id), transport(config(id)));
 async function round() {
   now += 5000;
-  for (const id of [1, 3]) await drivers.get(id).tick({ alarmWrite: id === 3 });
+  for (const id of voteOnly ? [1] : [1, 3]) await drivers.get(id).tick({ alarmWrite: id === 3 });
   await poll(1); await flush.get(1)(); await flush.get(3)();
   if (replayed && !restarted) {
     // The returned packet was accepted durably. Its ACK must survive a crash
@@ -95,6 +96,7 @@ try {
     leader = null;
   }
   assert.ok(restarted && leader, 'holder and edge must elect through a retried exchange');
+  if (voteOnly) assert.equal(leader, 1, 'hosted witness must vote for the surviving holder');
   const operation = 'original-exchange-majority', digest = 'a'.repeat(64);
   await drivers.get(leader).propose({ format: 'amita-quorum-digest/1', operation_id: operation, digest });
   for (let i = 0; i < 80 && [1, 3].some(id => !drivers.get(id).status().receipts[operation]); i++) await round();
@@ -105,7 +107,8 @@ try {
   await assert.rejects(forward(empty), /qualification_expired/);
   for (const id of [1, 3]) {
     const driver = drivers.get(id);
-    assert.equal((await driver.tick()).enabled, false);
+    const observed = voteOnly && id === 3 ? await driver.inspect() : await driver.tick();
+    assert.equal(observed.enabled, false);
     await assert.rejects(driver.enable(true), /qualification_expired/);
     await flush.get(id)();
   }
@@ -116,7 +119,7 @@ try {
   console.log(JSON.stringify({ format: 'amita-raft-exchange-smoke/1', status: 'passed',
     wasm_sha256: pins.files['wasm/amita_raft_portability_bg.wasm'], leader, exchanges: calls,
     durable_receipt_members: [1, 3], response_loss_retried: replayed, holder_restarted: restarted,
-    stopped_at_deadline: true, transport: 'in-memory HTTP', cloudflare_runtime_tested: false, business_fencing: false }));
+    stopped_at_deadline: true, hosted_vote_only: voteOnly, transport: 'in-memory HTTP', cloudflare_runtime_tested: false, business_fencing: false }));
 } finally {
   globalThis.fetch = originalFetch;
   for (const driver of drivers.values()) await driver.close();
