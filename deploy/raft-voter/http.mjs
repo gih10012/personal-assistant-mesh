@@ -1,4 +1,4 @@
-import { exact, identifier, isOwnerTransfer, MEMBERS, need, OWNER_ROLES } from './codec.mjs';
+import { exact, identifier, isOwnerCommand, MEMBERS, need, OWNER_ROLES } from './codec.mjs';
 import { originalReceipt } from './owner-fsm.mjs';
 import { peerMode, verify, verifyExchange } from './protocol.mjs';
 
@@ -28,7 +28,7 @@ function authorized(header, expected) {
 function checkManagement(config, value, authorization) {
   const operator = authorized(authorization, config.operator_key);
   const owner = authorized(authorization, config.owner_command_key);
-  if (value?.action === 'propose' && isOwnerTransfer(value.proposal)) {
+  if (value?.action === 'propose' && isOwnerCommand(value.proposal)) {
     need(owner, 'owner_command_key_required');
   } else if (['status', 'receipt', 'owner'].includes(value?.action)) {
     need(operator || owner, 'existing_operator_binding_required');

@@ -1,4 +1,4 @@
-import { isOwnerTransfer } from './codec.mjs';
+import { isOwnerCommand, isOwnerTransfer, REPLICA_RESERVE, REPLICA_SETTLE } from './codec.mjs';
 import { sha256 } from './protocol.mjs';
 
 // All accepted strings are ASCII identifiers or hashes, and numbers are
@@ -18,13 +18,15 @@ export function originalReceipt(receipts, id) {
 }
 
 export function receiptMatches(receipt, proposal, requestHash) {
-  return isOwnerTransfer(proposal)
-    ? receipt.format === receiptFormat(proposal.role) && receipt.request_sha256 === requestHash
+  return isOwnerCommand(proposal)
+    ? receipt.format === receiptFormat(proposal) && receipt.request_sha256 === requestHash
     : receipt.format === undefined && receipt.digest === proposal.digest;
 }
 
-function receiptFormat(role) {
-  return role === 'oauth_writer' ? 'amita-oauth-writer-receipt/1' : 'amita-replica-writer-receipt/1';
+function receiptFormat(command) {
+  if (command.format === REPLICA_RESERVE) return 'amita-replica-writer-reservation-receipt/1';
+  if (command.format === REPLICA_SETTLE) return 'amita-replica-writer-settlement-receipt/1';
+  return command.role === 'oauth_writer' ? 'amita-oauth-writer-receipt/1' : 'amita-replica-writer-receipt/1';
 }
 
 export function recordReceipt(receipts, id, receipt) {
@@ -34,8 +36,33 @@ export function recordReceipt(receipts, id, receipt) {
 
 export async function ownerRequestError(command, binding) {
   if (command.group !== binding.group || command.scope !== binding.scope) return 'owner_group_scope_binding';
-  if (await contentHash(command.checkpoint) !== command.checkpoint_sha256) return 'sealed_checkpoint_digest';
+  if (isOwnerTransfer(command) && await contentHash(command.checkpoint) !== command.checkpoint_sha256) return 'sealed_checkpoint_digest';
   return null;
+}
+
+function sameGrant(current, grant) {
+  return current.owner === grant.owner && current.epoch === grant.epoch &&
+    current.head.index === grant.head.index && current.head.sha256 === grant.head.sha256;
+}
+
+function applyMutation(state, command, receipt, reason) {
+  const open = state.replica_writer_reservation;
+  Object.assign(receipt, { grant: command.grant, mutation_sha256: command.mutation_sha256 });
+  if (command.format === REPLICA_RESERVE) {
+    if (open != null) reason ??= 'writer_reservation_open';
+    if (!reason) state.replica_writer_reservation = command.operation_id;
+  } else {
+    Object.assign(receipt, { reservation_operation_id: command.reservation_operation_id,
+      outcome: command.outcome, evidence_sha256: command.evidence_sha256 });
+    // The immutable reserve ID binds its grant, role/scope and mutation. Only
+    // that open operation can consume the attested terminal evidence.
+    if (open !== command.reservation_operation_id ||
+      originalReceipt(state.receipts, open)?.mutation_sha256 !== command.mutation_sha256) {
+      reason ??= 'writer_reservation_mismatch';
+    }
+    if (!reason) delete state.replica_writer_reservation;
+  }
+  return reason;
 }
 
 // The driver calls this for committed entries only, in log order, before the
@@ -45,21 +72,27 @@ export async function applyOwner(state, command, record) {
   const requestHash = await contentHash(command);
   const current = state[command.role] ?? genesis;
   let reason = await ownerRequestError(command, state.binding);
-  if (reason === null && (current.owner !== command.previous.owner || current.epoch !== command.previous.epoch ||
-    current.head.index !== command.previous.head.index || current.head.sha256 !== command.previous.head.sha256)) {
-    reason = 'owner_predecessor_conflict';
-  }
-  const receipt = { format: receiptFormat(command.role), operation_id: command.operation_id,
+  const transfer = isOwnerTransfer(command);
+  if (!sameGrant(current, transfer ? command.previous : command.grant)) reason ??= 'owner_predecessor_conflict';
+  const receipt = { format: receiptFormat(command), operation_id: command.operation_id,
     group: command.group, role: command.role, scope: command.scope, request_sha256: requestHash,
-    index: record.index, term: record.term, checkpoint_sha256: command.checkpoint_sha256,
-    status: reason === null ? 'applied' : 'rejected' };
-  if (command.role === 'replica_writer') receipt.retained_effects_sha256 = command.checkpoint.retained_effects_sha256;
-  if (reason) receipt.reason = reason;
-  else {
-    const head = { index: record.index, sha256: requestHash };
-    receipt.grant = { owner: command.next_owner, epoch: command.next_epoch, head };
-    state[command.role] = { ...receipt.grant, group: command.group, role: command.role, scope: command.scope,
-      operation_id: command.operation_id, checkpoint_sha256: command.checkpoint_sha256, checkpoint: command.checkpoint };
+    index: record.index, term: record.term };
+  if (transfer) {
+    receipt.checkpoint_sha256 = command.checkpoint_sha256;
+    if (command.role === 'replica_writer') {
+      receipt.retained_effects_sha256 = command.checkpoint.retained_effects_sha256;
+      if (state.replica_writer_reservation != null) reason ??= 'writer_reservation_open';
+    }
+    if (!reason) {
+      const head = { index: record.index, sha256: requestHash };
+      receipt.grant = { owner: command.next_owner, epoch: command.next_epoch, head };
+      state[command.role] = { ...receipt.grant, group: command.group, role: command.role, scope: command.scope,
+        operation_id: command.operation_id, checkpoint_sha256: command.checkpoint_sha256, checkpoint: command.checkpoint };
+    }
+  } else {
+    reason = applyMutation(state, command, receipt, reason);
   }
+  receipt.status = reason === null ? 'applied' : 'rejected';
+  if (reason) receipt.reason = reason;
   recordReceipt(state.receipts, command.operation_id, receipt);
 }

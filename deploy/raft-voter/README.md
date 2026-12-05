@@ -120,6 +120,53 @@ candidate. In a source checkout set `AMITA_RAFT_ARTIFACT` to the original
 download directory. The test uses the pinned WASM, real local fsync/SQLite
 stores, authenticated management calls and an interrupted apply boundary.
 
+### Reserve and settle a replica writer mutation
+
+Upgrade all voters before proposing either format with the owner command
+credential. A reservation uses the original business operation ID. For example,
+a reserve proposal for an existing grant has this shape (replace the digest
+placeholders with 64 lowercase hexadecimal characters).
+
+```json
+{
+  "format": "amita-replica-writer-reserve/1",
+  "operation_id": "update-17",
+  "group": "example",
+  "scope": "business",
+  "role": "replica_writer",
+  "grant": {"owner": "laptop", "epoch": 2, "head": {"index": 12, "sha256": "<transfer-request-sha256>"}},
+  "mutation_sha256": "<canonical-business-request-sha256>"
+}
+```
+
+The FSM compares the complete grant and records one open reservation. Any
+subsequent transfer of that role or competing reserve receives an immutable
+rejection. Other roles proceed independently. The status field
+`replica_writer_reservation` contains the open operation ID or null. A
+reservation receipt remains historical after settlement. A writer admitting a
+local mutation must independently confirm the same applied reservation
+receipt, open ID and grant on a majority, then reconcile the original local
+transaction before execution. The local store must serialize retries and
+record the original ID and digest in the same transaction as the mutation.
+
+Submit `amita-replica-writer-settle/1` with the original group, role, scope,
+grant and mutation digest. Give the settlement its own stable `operation_id`
+and set `reservation_operation_id` to the original reserve ID. Include
+`outcome` (`committed` or `not_executed`) and `evidence_sha256`, the hash of
+the retained durable outcome record for that exact operation. The owner
+command submitter attests to this evidence. A nonexecution record must also
+exclude any later local execution of that reservation. Voters verify the
+matching open ID, grant and digest and retain the outcome and evidence hash
+on the settlement receipt. They cannot verify an external database record.
+
+Persist both command IDs before submission. Reconcile a missing response by
+reading the original IDs and retrying the exact commands as needed. A missing
+local transaction or receipt, a timeout and a restart leave an unknown
+operation reserved. An exact retry returns the original durable command
+receipt and never reopens a settled operation. This voter protocol supplies
+the Raft side of fencing. The SQLite execution, deduplication and settlement
+evidence producer still require runtime integration.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.
@@ -207,6 +254,66 @@ does not verify the semantics of external records or start native work, OAuth,
 channel delivery or the production service. Those runtimes need their existing
 separate fences and actual dependency verification before startup.
 
+### Preflight the activated business ledger
+
+On the target, run the preflight as the owner of the activated SQLite file.
+Assemble a private `startup-policy.json` from the original transfer documents
+and the saved `activate` output. After a lost activation response, recover the
+same output using `business_writer_activation inspect --database PATH` and
+reconcile it with the original operation before pinning it. Use trusted local
+directories and absolute, non-symlink paths for the policy and its files.
+Set the policy and private inputs to mode `0600`. Public keys must be owned by
+the operator and unwritable by group or other users.
+
+```json
+{
+  "format": "amita-business-writer-startup-policy/1",
+  "holder": "target-holder",
+  "activation_sha256": "hash-of-the-original-activation-JSON",
+  "sole_live_grant": {
+    "owner": "target-holder",
+    "epoch": 1,
+    "head": {"index": 1, "sha256": "hash-of-the-original-transfer-proposal"}
+  },
+  "database": "/private/writer/activated-ledger.db",
+  "activation": "/private/original-activation.json",
+  "plan": "/private/original-plan.json",
+  "source": "/private/original-source.json",
+  "target": "/private/original-target.json",
+  "source_public_key": "/private/trusted-source.pub",
+  "target_public_key": "/private/trusted-target.pub",
+  "dependencies": "/private/original-dependencies.json",
+  "retained_effects": "/private/original-retained-effects.json",
+  "voter_config": "/private/voters.json"
+}
+```
+
+Copy `database` from the activation output and `sole_live_grant` from its
+`receipt.grant`. Compute `activation_sha256` with
+`assistant_mesh.business_journal.digest` on the parsed activation JSON,
+including `database`. The digest covers canonical JSON, independent of file
+indentation. Reuse the activation voter configuration with at least two
+independently configured voters and their operator credentials.
+
+```sh
+python3 -m assistant_mesh.business_writer_startup --config /private/startup-policy.json
+```
+
+The command verifies both original Ed25519 witnesses, the bound evidence
+digests, and the pinned activation proof against the on-disk successor journal.
+It then submits an opaque Raft digest barrier and requires two authenticated
+voters to report the exact original receipt as their current grant and the
+same durable applied barrier ordered after activation. It rechecks the local
+database after quorum confirmation. The command opens SQLite read-only and
+does not construct `Store` or start any process that serves the ledger.
+
+Exit code `0` returns `status: preflight_only` and the barrier evidence. Exit
+code `2` returns `status: denied` with a reason. A denial after contacting the
+voters can leave an opaque barrier in their log. Use this as a one-shot
+operator check. Startup authorization, external execution, and HA qualification
+remain false. Source runtime retirement, external dependency semantics, and
+commit-time fencing still require runtime integration.
+
 ### Independent OAuth writer role
 
 `amita-oauth-writer-transfer/1` controls `oauth_writer`, with its own owner,
@@ -225,6 +332,57 @@ on two voters. The target's normal [OAuth lifespan](../../docs/CHAT-GITHUB-OAUTH
 also verifies a fresh barrier before serving. Outside dependencies still
 need the original service bindings. Upgrade all voting members before
 submitting the new typed command to a group.
+
+### Commit-time fencing still required
+
+`business_writer_activation inspect` returns the original activation receipt,
+including its historical writer epoch. The startup preflight checks that grant
+against a fresh majority observation. The recovery status and receipt paths
+serve last-observed copies with `live: false`. They use the source journal
+generation and head for provenance. The ordinary `/v1/status`,
+`/v1/task/status` and `/v1/notify/status` paths use `server.API`'s incumbent
+`Store`. They have no activated-ledger authority binding. Keep these contracts
+while the activated ledger has no live read path. If a live path is wired in,
+have it bind the requested `(role, owner, epoch, head)` and use a fresh majority
+observation with the pinned ledger. An old receipt remains queryable as history.
+
+The replica writer now has a durable reservation for one admitted mutation or
+bounded batch. A majority observation alone leaves time for a successor
+transfer to apply before the old writer's local commit. The reservation makes
+the mutation and the transfer mutually exclusive in the same Raft state machine.
+
+1. The voter code durably applies and replays the reservation and its
+   settlement. It rejects role transfer while a reservation is open and
+   preserves exact retries across restart. Consumers still need to confirm
+   majority application before admitting local mutation and produce durable
+   evidence of commit or nonexecution before settling. Keep unknown outcomes
+   on the original operation and upgrade all voters before using these commands.
+2. Inject the activated business store in `server.API` before the default
+   `Store` constructor can migrate or recover rows. `Store.transaction` owns
+   `BEGIN IMMEDIATE` and `db.commit()`. Keep the reservation open through that
+   commit and store its receipt in the same transaction as the business rows
+   and journal changes. Record it durably before settling the reservation.
+   Move pure queries to separate read-only snapshots so status polling needs
+   no mutation reservation. Cover constructor migrations, business journal
+   maintenance and any tools opening the activated path through raw SQLite.
+   Seal the old source under its existing SQLite writer lock and preserve the
+   old runtime and external-effect retirement requirements.
+3. For OAuth, hold the reservation across the whole stateful operation through
+   `MigrationBoundary` in `oauth_state_boundary.py`. Keep the existing
+   directory writer lock, `/token` serialization and tracking of provider and
+   FileTreeStore work, including nested and detached SDK I/O and reads that
+   initialize state. OAuth state spans multiple FileTree writes. Before
+   settling across a crash, the runtime needs a durable operation record that
+   establishes completion across the affected files and original response.
+   A crash without that evidence holds the role until reconciliation. Keep
+   using `freeze` and the durable retirement receipt for controlled handoff.
+
+The focused pinned-WASM test covers an unresolved reservation across restart,
+a rejected successor transfer, an interrupted settlement save, and the eventual
+successor grant. Measure log and hosted-voter budget before choosing a
+production reservation rate. The current voter log has a hard capacity limit
+and no compaction. Native processes, upstream OAuth requests and channel effects
+retain their original per-operation reconciliation rules.
 
 ## Candidate assembly
 
@@ -294,6 +452,26 @@ in status for actual local durable application. S2 must separately bind that
 commit to its existing term, data copies, original operations and effect fences.
 
 ### Outbound-only hosted voter
+
+The Tokyo staging topology binds member 1 to the laptop, member 2 to Tokyo
+and member 3 to a Workers Free SQLite Durable Object. Both holders poll the
+edge. The laptop also polls Tokyo, and Tokyo accepts that exchange. The
+laptop needs no inbound listener outside loopback and can reach the edge
+without Tokyo. Only Tokyo's existing HTTPS vhost exposes an additional exact
+exchange path. Use [the Nginx include](tokyo-exchange.nginx.conf) and keep
+`/raft/manage` private. The [systemd user unit](amita-raft-voter@.service)
+loads the holder's `holder.json`, pinned package and private Node runtime in
+`~/.local/state/amita-quorum-INSTANCE/`. The laptop may use `transport.env`
+in that directory to route its external egress through the local proxy.
+
+On a hosted witness with two polling holders, set `VOTER_CAMPAIGN=vote-only`.
+The Durable Object durably handles votes and replication on the authenticated
+exchange route. It stops scheduling election ticks, so a surviving holder can
+campaign without competing with the edge. Confirm `campaign_enabled: false`
+through the actual member's authenticated status response. Cloudflare can keep
+a warm object on the old code during a deferred update. Choose the provider's
+immediate code update option in a coordinated candidate window when the other
+two voters are ready. [Durable Objects code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)
 
 On holders 1 and 2, retain their mutual HTTPS `/raft/peer` endpoints and set
 `peers["3"]` to the fixed hosted HTTPS URL ending in `/raft/exchange`. On

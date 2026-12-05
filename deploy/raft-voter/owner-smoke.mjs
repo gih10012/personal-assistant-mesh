@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { OAUTH_TRANSFER, OWNER_TRANSFER } from './codec.mjs';
+import { OAUTH_TRANSFER, OWNER_TRANSFER, REPLICA_RESERVE, REPLICA_SETTLE } from './codec.mjs';
 import { VoterDriver, flusher } from './driver.mjs';
 import { authenticatedForward, handle } from './http.mjs';
 import { loadNodeVoter, pins } from './loader-node.mjs';
@@ -45,7 +45,7 @@ test('controlled owner transfer survives interruption at durable apply', async t
   const directory = mkdtempSync(join(tmpdir(), 'amita-owner-'));
   const members = [1, 2], drivers = new Map(), flushers = new Map();
   const operatorKey = digit(10), ownerKey = digit(11);
-  let now = 1800000000000, interrupt = false, interrupted = false;
+  let now = 1800000000000, interrupt = null, interrupted = null;
   async function open(id) {
     const peers = [1, 2, 3].filter(other => other !== id);
     const config = { group, scope, member: id, operator_key: operatorKey, owner_command_key: ownerKey,
@@ -56,8 +56,8 @@ test('controlled owner transfer survives interruption at durable apply', async t
     const store = id === 1 ? new FileStore(path) : await sqliteStore(path);
     const save = store.save.bind(store);
     store.save = async image => {
-      if (id === 2 && interrupt && image.receipts['transfer-winner']) {
-        interrupt = false; interrupted = true;
+      if (id === 2 && interrupt && image.receipts[interrupt]) {
+        interrupted = interrupt; interrupt = null;
         throw new Error('interrupted-before-durable-apply');
       }
       await save(image);
@@ -108,6 +108,36 @@ test('controlled owner transfer survives interruption at durable apply', async t
   await manage(1, 'propose', { proposal: seed }); await pump();
   const seedReceipt = (await manage(2, 'receipt', { operation_id: seed.operation_id })).receipt;
   assert.equal(seedReceipt.status, 'applied');
+  const reserve = { format: REPLICA_RESERVE, operation_id: 'mutation-original', group, scope,
+    role: 'replica_writer', grant: seedReceipt.grant, mutation_sha256: digit(8) };
+  const settle = { ...reserve, format: REPLICA_SETTLE, operation_id: 'mutation-original-settlement',
+    reservation_operation_id: reserve.operation_id, outcome: 'committed', evidence_sha256: digit(9) };
+  async function commit(proposal) {
+    await manage(1, 'propose', { proposal });
+    await pump();
+    const primary = await manage(1, 'receipt', { operation_id: proposal.operation_id });
+    const replica = await manage(2, 'receipt', { operation_id: proposal.operation_id });
+    assert.equal(primary.status, 'recorded');
+    assert.deepEqual(replica.receipt, primary.receipt);
+    return primary.receipt;
+  }
+  await assert.rejects(manage(1, 'propose', { proposal: reserve }, operatorKey), /owner_command_key_required/);
+  await assert.rejects(manage(1, 'propose', { proposal: settle }, operatorKey), /owner_command_key_required/);
+  await assert.rejects(manage(1, 'propose', { proposal: { ...reserve, grant: genesis } }), /writer_mutation_fields/);
+  await assert.rejects(manage(1, 'propose', { proposal: { ...reserve, role: 'oauth_writer' } }), /writer_mutation_fields/);
+  await assert.rejects(manage(1, 'propose', { proposal: { ...reserve, scope: 'other' } }), /owner_group_scope_binding/);
+  await assert.rejects(manage(1, 'propose', { proposal: { ...reserve, operation_id: legacy.operation_id } }),
+    /original_operation_digest_conflict/);
+  const reservation = await commit(reserve);
+  assert.equal(reservation.status, 'applied');
+  assert.deepEqual(await manage(1, 'propose', { proposal: reserve }), reservation);
+  await assert.rejects(manage(2, 'propose', { proposal: { ...reserve, mutation_sha256: digit(9) } }),
+    /original_operation_digest_conflict/);
+  const staleGrant = { ...reserve.grant, head: { ...reserve.grant.head, sha256: digit(3) } };
+  assert.equal((await commit({ ...reserve, operation_id: 'wrong-head', grant: staleGrant })).reason, 'owner_predecessor_conflict');
+  assert.equal((await commit({ ...reserve, operation_id: 'different-operation' })).reason, 'writer_reservation_open');
+  assert.equal((await commit(transfer('transfer-while-open', seedReceipt.grant, 'laptop', 'vps'))).reason,
+    'writer_reservation_open');
   const oauth = oauthTransfer('first-oauth-handoff', genesis, 'vps', 'gateway');
   await assert.rejects(manage(1, 'propose', { proposal: oauth }, operatorKey), /owner_command_key_required/);
   await assert.rejects(manage(1, 'propose', { proposal: { ...oauth, role: 'replica_writer' } }), /owner_transfer_fields/);
@@ -123,14 +153,59 @@ test('controlled owner transfer survives interruption at durable apply', async t
   await manage(1, 'propose', { proposal: wrongRoleHead }); await pump();
   assert.equal((await manage(2, 'receipt', { operation_id: wrongRoleHead.operation_id })).receipt.reason,
     'owner_predecessor_conflict');
+
+  // Restart and a period without a settlement response leave the same open
+  // reservation on disk, while the independent OAuth transfer has applied.
+  await drivers.get(2).close();
+  now += 600000;
+  await open(2);
+  assert.equal((await manage(2, 'status')).replica_writer_reservation, reserve.operation_id);
+  const missingOpen = await drivers.get(2).store.read();
+  delete missingOpen.replica_writer_reservation;
+  const incompleteDriver = new VoterDriver({ Voter, config: drivers.get(2).config, store: { read: async () => missingOpen } });
+  await assert.rejects(incompleteDriver.start(), /original_applied_owner_state_required/);
+  assert.equal((await manage(2, 'receipt', { operation_id: settle.operation_id })).status, 'unknown_here');
+  await assert.rejects(manage(1, 'propose', { proposal: { ...settle, outcome: 'unknown' } }), /writer_settlement_evidence/);
+  await assert.rejects(manage(1, 'propose', { proposal: { ...settle, evidence_sha256: null } }), /writer_settlement_evidence/);
+  assert.equal((await commit({ ...settle, operation_id: 'wrong-operation', reservation_operation_id: 'other' })).reason,
+    'writer_reservation_mismatch');
+  assert.equal((await commit({ ...settle, operation_id: 'wrong-digest', mutation_sha256: digit(4) })).reason,
+    'writer_reservation_mismatch');
+  assert.equal((await commit({ ...settle, operation_id: 'wrong-grant', grant: staleGrant })).reason,
+    'owner_predecessor_conflict');
+  assert.equal((await manage(1, 'status')).replica_writer_reservation, reserve.operation_id);
+  interrupt = settle.operation_id;
+  await manage(1, 'propose', { proposal: settle });
+  await pump();
+  assert.equal(interrupted, settle.operation_id);
+  assert.equal((await manage(2, 'status')).replica_writer_reservation, reserve.operation_id);
+  assert.equal((await manage(2, 'receipt', { operation_id: settle.operation_id })).status, 'unknown_here');
+  await drivers.get(2).close();
+  await open(2);
+  await pump();
+  const settled = (await manage(2, 'receipt', { operation_id: settle.operation_id })).receipt;
+  assert.deepEqual(settled, (await manage(1, 'receipt', { operation_id: settle.operation_id })).receipt);
+  assert.equal(settled.status, 'applied');
+  assert.equal(settled.evidence_sha256, settle.evidence_sha256);
+  assert.deepEqual(await manage(2, 'propose', { proposal: settle }), settled);
+  assert.deepEqual(await manage(1, 'propose', { proposal: reserve }), reservation);
+  assert.equal((await manage(1, 'status')).replica_writer_reservation, null);
+  const later = { ...reserve, operation_id: 'later-mutation' };
+  await commit(later);
+  assert.deepEqual(await manage(1, 'propose', { proposal: settle }), settled);
+  assert.equal((await manage(1, 'status')).replica_writer_reservation, later.operation_id);
+  const notExecuted = await commit({ ...settle, operation_id: 'later-settlement', reservation_operation_id: later.operation_id,
+    outcome: 'not_executed', evidence_sha256: digit(3) });
+  assert.equal(notExecuted.status, 'applied');
+  assert.equal(notExecuted.outcome, 'not_executed');
   const winner = transfer('transfer-winner', seedReceipt.grant, 'laptop', 'vps');
   const conflict = transfer('transfer-conflict', seedReceipt.grant, 'laptop', 'alternate');
-  interrupt = true;
+  interrupt = winner.operation_id;
   for (const proposal of [winner, conflict, winner]) {
     assert.equal((await manage(1, 'propose', { proposal })).status, 'submitted_not_commit_receipt');
   }
   await pump();
-  assert.equal(interrupted, true);
+  assert.equal(interrupted, winner.operation_id);
   assert.equal(drivers.get(2).status().core_closed, true);
   assert.deepEqual((await manage(2, 'owner')).current.head, seedReceipt.grant.head);
   assert.equal((await manage(2, 'receipt', { operation_id: winner.operation_id })).status, 'unknown_here');

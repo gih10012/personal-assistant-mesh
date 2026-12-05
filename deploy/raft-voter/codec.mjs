@@ -99,12 +99,38 @@ export function digestProposal(value) {
 }
 export const OWNER_TRANSFER = 'amita-replica-writer-transfer/1';
 export const OAUTH_TRANSFER = 'amita-oauth-writer-transfer/1';
+export const REPLICA_RESERVE = 'amita-replica-writer-reserve/1';
+export const REPLICA_SETTLE = 'amita-replica-writer-settle/1';
 export const OWNER_ROLES = Object.freeze(['replica_writer', 'oauth_writer']);
 export const isOwnerTransfer = value => [OWNER_TRANSFER, OAUTH_TRANSFER].includes(value?.format);
+export const isOwnerCommand = value => isOwnerTransfer(value) || [REPLICA_RESERVE, REPLICA_SETTLE].includes(value?.format);
 export const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
 const hash = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
+
+function validGrant(p) {
+  return exact(p, ['owner', 'epoch', 'head']) && integer(p.epoch) &&
+    (p.epoch === 0 ? p.owner === null : identifier(p.owner)) &&
+    exact(p.head, ['index', 'sha256']) && integer(p.head.index) && hash(p.head.sha256) &&
+    (p.epoch === 0 ? p.head.index === 0 && p.head.sha256 === '0'.repeat(64) : p.head.index > 0);
+}
+
+function mutationProposal(value) {
+  const fields = ['format', 'operation_id', 'group', 'scope', 'role', 'grant', 'mutation_sha256'];
+  const settlement = value.format === REPLICA_SETTLE;
+  if (settlement) fields.push('reservation_operation_id', 'outcome', 'evidence_sha256');
+  need(exact(value, fields) && identifier(value.operation_id) && identifier(value.group) && identifier(value.scope) &&
+    value.role === 'replica_writer' && validGrant(value.grant) && value.grant.epoch > 0 &&
+    hash(value.mutation_sha256), 'writer_mutation_fields');
+  if (settlement) {
+    need(identifier(value.reservation_operation_id) && value.reservation_operation_id !== value.operation_id &&
+      ['committed', 'not_executed'].includes(value.outcome) && hash(value.evidence_sha256), 'writer_settlement_evidence');
+  }
+  return value;
+}
+
 export function parseProposal(value) {
+  if (value?.format === REPLICA_RESERVE || value?.format === REPLICA_SETTLE) return mutationProposal(value);
   if (!isOwnerTransfer(value)) return digestProposal(value);
   const role = value.format === OWNER_TRANSFER ? 'replica_writer' : 'oauth_writer';
   need(exact(value, ['format', 'operation_id', 'group', 'role', 'scope', 'previous', 'next_owner',
@@ -113,11 +139,7 @@ export function parseProposal(value) {
     identifier(value.next_owner) && integer(value.next_epoch) && value.next_epoch > 0 &&
     hash(value.checkpoint_sha256), 'owner_transfer_fields');
   const p = value.previous;
-  need(exact(p, ['owner', 'epoch', 'head']) && integer(p.epoch) &&
-    (p.epoch === 0 ? p.owner === null : identifier(p.owner)) &&
-    exact(p.head, ['index', 'sha256']) && integer(p.head.index) && hash(p.head.sha256) &&
-    (p.epoch === 0 ? p.head.index === 0 && p.head.sha256 === '0'.repeat(64) : p.head.index > 0) &&
-    value.next_epoch === p.epoch + 1 && value.next_owner !== p.owner, 'owner_predecessor_fields');
+  need(validGrant(p) && value.next_epoch === p.epoch + 1 && value.next_owner !== p.owner, 'owner_predecessor_fields');
   const c = value.checkpoint;
   if (role === 'replica_writer') {
     need(exact(c, ['authority', 'incarnation', 'generation', 'manifest_sha256', 'sealed_journal_head',
