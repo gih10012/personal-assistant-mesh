@@ -1,0 +1,18 @@
+[Unit]
+Description=AMITA Raft voter (%i)
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+WorkingDirectory=%h/.local/state/amita-quorum-%i/package
+Environment=NODE_USE_ENV_PROXY=0
+EnvironmentFile=-%h/.local/state/amita-quorum-%i/transport.env
+ExecStart=%h/.local/state/amita-quorum-%i/runtime/node node.mjs %h/.local/state/amita-quorum-%i/holder.json
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=default.target
