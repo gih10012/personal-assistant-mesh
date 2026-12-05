@@ -18,6 +18,7 @@ from .store import Store
 PAUSE = 'amita-business-task-pause/1'
 STARTED = 'amita-business-writer-started/1'
 COMMITTED = 'amita-business-writer-commit/1'
+NOT_EXECUTED = 'amita-business-writer-nonexecution/1'
 
 
 def _identity(path):
@@ -65,15 +66,37 @@ def _keys(binding):
     return ('raft-start-' + namespace, 'raft-commit-' + namespace)
 
 
+def _source(binding, inode):
+    return dict(format='amita-business-writer-source-file/1', activation_sha256=binding['activation_sha256'],
+                reservation_sha256=binding['reservation_sha256'], device=inode[0], inode=inode[1])
+
+
+def capture_task_pause_source(activation, transfer, reservation, task_id, *, local_holder):
+    """Pin the original writer file when preparing the operation, before its first dispatch."""
+    path, binding = _binding(activation, transfer, reservation, task_id, local_holder)
+    inode = _identity(path)
+    with _read_snapshot(path) as db:
+        _pin(db, path, activation, inode)
+    return _source(binding, inode)
+
+
 def _existing(db, binding):
     start_id, commit_id = _keys(binding)
     records = {}
     for row in db.execute('SELECT id,fingerprint,response FROM agent_actions WHERE id IN (?,?)', (start_id, commit_id)):
         value = json.loads(row['response'])
         if (not isinstance(value, dict) or value.get('binding') != binding or digest(value) != row['fingerprint']
-                or value.get('format') != (STARTED if row['id'] == start_id else COMMITTED)):
+                or value.get('format') not in ((STARTED, NOT_EXECUTED) if row['id'] == start_id else (COMMITTED,))):
             raise ValueError('business_writer_original_operation_conflict')
         records[row['id']] = value
+    first = records.get(start_id)
+    if first is not None and first['format'] == NOT_EXECUTED:
+        source = first.get('source')
+        if (commit_id in records or first.get('outcome') != 'not_executed' or not isinstance(source, dict)
+                or not _integer(source.get('device')) or not _integer(source.get('inode'), 1)
+                or source != _source(binding, (source['device'], source['inode']))):
+            raise ValueError('business_writer_original_nonexecution_evidence_conflict')
+        return dict(status='not_executed', receipt=first, evidence_sha256=digest(first))
     if commit_id in records:
         receipt = records[commit_id]
         if (start_id not in records or receipt.get('started_sha256') != digest(records[start_id])
@@ -103,9 +126,27 @@ def inspect_task_pause(activation, transfer, reservation, task_id, *, local_hold
 def commit_task_pause(activation, transfer, reservation, task_id, *, local_holder,
                       voters, command_member, owner_token_file, timeout=15):
     """Confirm, claim once, then atomically pause and append the original outcome."""
+    return _decide_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder, execute=True,
+                              original_source=None, voters=voters, command_member=command_member,
+                              owner_token_file=owner_token_file, timeout=timeout)
+
+
+def prevent_task_pause(activation, transfer, reservation, task_id, *, original_source, local_holder,
+                       voters, command_member, owner_token_file, timeout=15):
+    """Permanently exclude the original mutation if the pinned source has never started it."""
+    return _decide_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder, execute=False,
+                              original_source=original_source, voters=voters, command_member=command_member,
+                              owner_token_file=owner_token_file, timeout=timeout)
+
+
+def _decide_task_pause(activation, transfer, reservation, task_id, *, local_holder, execute, original_source,
+                       voters, command_member, owner_token_file, timeout):
     activation, transfer, reservation = json.loads(canonical([activation, transfer, reservation]))
     path, binding = _binding(activation, transfer, reservation, task_id, local_holder)
     inode = _identity(path)
+    source = _source(binding, inode)
+    if not execute and digest(original_source) != digest(source):
+        raise ValueError('business_writer_original_source_file_required')
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode, historical=True)
         previous = _existing(db, binding)
@@ -117,8 +158,8 @@ def commit_task_pause(activation, transfer, reservation, task_id, *, local_holde
     if (admission['status'] != 'reservation_confirmed' or admission['receipt'] != activation['receipt']
             or admission['replica_writer_reservation'] != binding['operation_id']):
         raise ValueError('business_writer_current_reservation_required')
-    started = dict(format=STARTED, binding=binding, reservation_receipt=admission['command_receipt'],
-                   barrier=admission['barrier'], members=admission['members'])
+    observation = dict(binding=binding, reservation_receipt=admission['command_receipt'],
+                       barrier=admission['barrier'], members=admission['members'])
     start_id, commit_id = _keys(binding)
     with closing(_connect(path, readonly=False)) as db, db:
         db.execute('PRAGMA recursive_triggers=ON')
@@ -127,16 +168,21 @@ def commit_task_pause(activation, transfer, reservation, task_id, *, local_holde
         previous = _existing(db, binding)
         if previous is not None:
             return previous
-        _record(db, start_id, started)
-        db.commit()
-        # This invocation alone inserted the durable start. An interruption
-        # leaves an unknown until an original committed receipt can be read.
-        db.execute('BEGIN IMMEDIATE')
-        _pin(db, path, activation, inode)
-        result = Store._control_task_in_db(db, task_id, 'pause', time.time)
-        receipt = dict(format=COMMITTED, binding=binding, started_sha256=digest(started), outcome='committed', result=result)
-        _record(db, commit_id, receipt)
+        if execute:
+            started = dict(observation, format=STARTED)
+            _record(db, start_id, started)
+            db.commit()
+            # Only the caller that inserted the durable start may execute.
+            db.execute('BEGIN IMMEDIATE')
+            _pin(db, path, activation, inode)
+            result = Store._control_task_in_db(db, task_id, 'pause', time.time)
+            receipt = dict(format=COMMITTED, binding=binding, started_sha256=digest(started), outcome='committed', result=result)
+            _record(db, commit_id, receipt)
+        else:
+            # The same unique key permanently excludes a subsequent start.
+            receipt = dict(observation, format=NOT_EXECUTED, source=source, outcome='not_executed')
+            _record(db, start_id, receipt)
         db.commit()
     if _identity(path) != inode:
         raise ValueError('business_writer_activated_file_changed')
-    return dict(status='committed', receipt=receipt, evidence_sha256=digest(receipt))
+    return dict(status=receipt['outcome'], receipt=receipt, evidence_sha256=digest(receipt))

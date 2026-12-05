@@ -158,6 +158,15 @@ class ActivatedLedger(Store):
                                  voters=voters, command_member=command_member,
                                  owner_token_file=owner_token_file, timeout=timeout)
 
+    @staticmethod
+    def prevent_reserved_task_pause(activation, transfer, reservation, task_id, *, local_holder, original_source,
+                                    voters, command_member, owner_token_file, timeout=15):
+        """Write terminal nonexecution evidence on the original activated source."""
+        from .business_writer_commit import prevent_task_pause
+        return prevent_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder,
+                                  original_source=original_source, voters=voters, command_member=command_member,
+                                  owner_token_file=owner_token_file, timeout=timeout)
+
 
 hook_store_type(ActivatedLedger)
 

@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 from threading import Barrier
@@ -25,6 +26,8 @@ class ReservedCommitTests(unittest.TestCase):
         fixture = replication.BusinessReplicationTests('test_recover_only_verified_rows_from_the_sealed_source')
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        for task in ('cancel', 'race'):
+            fixture.store.create_task('Reserved ' + task, task_id=task)
         fixture.baseline()
         fixture.seal()
         template = fixture.template()
@@ -67,6 +70,16 @@ class ReservedCommitTests(unittest.TestCase):
         def inspect(task):
             return commit.inspect_task_pause(activation, transfer, command(task), task, local_holder='target')
 
+        pins = {task: commit.capture_task_pause_source(activation, transfer, command(task), task, local_holder='target')
+                for task in ('child', 'original', 'cancel', 'race', 'other')}
+        database = Path(activation['database'])
+        stale_copy = fixture.root / 'stale-activated-copy.db'
+        shutil.copy2(database, stale_copy)
+
+        def prevent(task):
+            return ActivatedLedger.prevent_reserved_task_pause(activation, transfer, command(task), task,
+                                                               original_source=pins[task], **grants)
+
         self.assertEqual(inspect('child')['status'], 'unknown')
         with self.assertRaisesRegex(ValueError, 'binding_conflict'):
             ActivatedLedger.commit_reserved_task_pause(activation, transfer, command('child'), 'child',
@@ -87,6 +100,18 @@ class ReservedCommitTests(unittest.TestCase):
         self.assertEqual(recorded['evidence_sha256'], digest(recorded['receipt']))
         with patch.object(commit, 'confirm_replica_mutation', side_effect=AssertionError('historical replay contacted a voter')):
             self.assertEqual(run('child'), recorded)
+            self.assertEqual(prevent('child'), recorded)
+
+        # A copied pre-mutation ledger under the same canonical pathname has
+        # the same historical activation and no rows for the committed child.
+        retained_db = fixture.root / 'retained-original.db'
+        database.rename(retained_db)
+        try:
+            stale_copy.rename(database)
+            with self.assertRaisesRegex(ValueError, 'original_source_file_required'):
+                prevent('child')
+        finally:
+            retained_db.replace(database)
 
         # Exit the process after the task update but before its receipt insert
         # and COMMIT. The separately durable original start survives SQLite recovery.
@@ -109,12 +134,46 @@ class ReservedCommitTests(unittest.TestCase):
                 patch.object(Store, '_control_task_in_db', side_effect=AssertionError('unknown reran the mutation')):
             self.assertEqual(run('original'), dict(status='unknown', operation_id='original-pause-original'))
             self.assertEqual(inspect('original'), run('original'))
+            self.assertEqual(prevent('original'), run('original'))
         with closing(sqlite3.connect(Path(activation['database']).as_uri() + '?mode=ro', uri=True)) as db:
-            self.assertEqual(dict(db.execute('SELECT id,status FROM tasks')), {'child': 'paused', 'original': 'needs_review'})
+            self.assertEqual(dict(db.execute('SELECT id,status FROM tasks')), {
+                'child': 'paused', 'original': 'needs_review', 'cancel': 'pending', 'race': 'pending'})
             self.assertEqual(db.execute("SELECT COUNT(*) FROM agent_actions WHERE id LIKE 'raft-start-%'").fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM agent_actions WHERE id LIKE 'raft-commit-%'").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM " + PREFIX +
                 "events WHERE table_name='agent_actions' AND operation='upsert'").fetchone()[0], 3)
+
+        with patch.object(commit, 'confirm_replica_mutation', side_effect=ValueError('quorum unavailable')):
+            with self.assertRaisesRegex(ValueError, 'quorum unavailable'):
+                prevent('cancel')
+        self.assertEqual(inspect('cancel')['status'], 'unknown')
+        with patch.object(commit, 'confirm_replica_mutation', side_effect=admitted):
+            terminal = prevent('cancel')
+        self.assertEqual(terminal['status'], 'not_executed')
+        self.assertEqual(terminal['receipt']['source'], pins['cancel'])
+        self.assertEqual(terminal['evidence_sha256'], digest(terminal['receipt']))
+        with patch.object(commit, 'confirm_replica_mutation', side_effect=AssertionError('terminal was resubmitted')), \
+                patch.object(Store, '_control_task_in_db', side_effect=AssertionError('excluded mutation ran')):
+            self.assertEqual(run('cancel'), terminal)
+            self.assertEqual(prevent('cancel'), terminal)
+            self.assertEqual(inspect('cancel'), terminal)
+
+        with patch.object(commit, 'confirm_replica_mutation', side_effect=racing), \
+                patch.object(Store, '_control_task_in_db', wraps=Store._control_task_in_db) as transition:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                peers = [workers.submit(call, 'race') for call in (run, prevent)]
+                results = [p.result() for p in peers]
+            final = inspect('race')
+            self.assertIn(final, results)
+            self.assertIn(final['status'], ('committed', 'not_executed'))
+            self.assertTrue(all(r == final or r['status'] == 'unknown' for r in results))
+            self.assertEqual(transition.call_count, int(final['status'] == 'committed'))
+        self.assertEqual(prevent('race'), final)
+        self.assertEqual(run('race'), final)
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
+            statuses = dict(db.execute("SELECT id,status FROM tasks WHERE id IN ('cancel','race')"))
+            self.assertEqual(statuses['cancel'], 'pending')
+            self.assertEqual(statuses['race'], 'paused' if final['status'] == 'committed' else 'pending')
         original = activation['original_position']
         seal_writer(activation['database'], dict(format=REQUEST, operation_id='next-handoff', source_holder='target',
                     authority=original['authority'], incarnation=original['incarnation'], generation=original['generation'] + 1,
@@ -123,3 +182,6 @@ class ReservedCommitTests(unittest.TestCase):
         self.assertEqual(run('child'), recorded)
         with self.assertRaisesRegex(ValueError, 'business_writer_sealed'):
             run('other')
+        with self.assertRaisesRegex(ValueError, 'business_writer_sealed'):
+            prevent('other')
+        self.assertEqual(prevent('cancel'), terminal)

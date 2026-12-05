@@ -202,6 +202,17 @@ outcome receipt together. Both markers use the replicated `agent_actions`
 table, including on existing activated ledgers. An exact retry returns the
 original receipt or a retained unknown for a started operation.
 
+To prepare an operation that can be withdrawn, call
+`business_writer_commit.capture_task_pause_source` on its original activated
+ledger. Save the returned source file pin with the original intent before
+dispatch. `ActivatedLedger.prevent_reserved_task_pause` uses that exact pin
+and a fresh majority admission. Under the SQLite write lock it claims the
+same unique key used by the start marker and records `not_executed`. A later
+commit returns this terminal receipt. An existing start keeps its original
+committed or unknown outcome. A replaced file cannot produce this evidence
+using the saved source pin. Keep the receipt digest for the matching Raft
+settlement.
+
 Use `business_writer_commit.inspect_task_pause` to reconcile a missing response
 with the same activation, transfer, reservation, task ID and local holder.
 A missing commit receipt leaves the original operation unknown. Preserve its
