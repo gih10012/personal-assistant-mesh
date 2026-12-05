@@ -503,6 +503,16 @@ validates normal TLS and rejects redirects. On the laptop use the owner's
 command-local proxy environment (with Node's supported env-proxy mode); do not
 change global Git/system proxy or forward that laptop proxy to other devices.
 
+To race direct TLS connections for a configured Pages exchange endpoint, add
+`"tls_race_hosts": ["<EXACT-PAGES-HOSTNAME>"]` to the top level of the private
+Node configuration. Listed hostnames must match configured `/raft/exchange`
+routes. Node uses OS DNS and tries up to two IPv4 and two IPv6 addresses at once.
+The first connection to complete TLS with the configured hostname and a valid
+certificate gets the original signed request. Losing sockets close before the
+POST. DNS, TLS and HTTP share the usual 3-second limit and the earlier trial
+deadline if configured. Other destinations use the existing fetch transport
+and its configured proxy behavior.
+
 `POST /raft/peer` accepts only the exact signed peer envelope. `POST /raft/manage`
 requires `Authorization: Bearer <existing operator key>` and exact
 `{group,scope,member,action}`. Actions are `status`, `enable`, `disable`; `propose`

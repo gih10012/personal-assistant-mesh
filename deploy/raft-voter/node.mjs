@@ -5,7 +5,8 @@ import { need } from './codec.mjs';
 import { VoterDriver, flusher, pollExchanges } from './driver.mjs';
 import { FileStore, sqliteStore } from './storage-node.mjs';
 import { loadNodeVoter } from './loader-node.mjs';
-import { handle, transport } from './http.mjs';
+import { handle } from './http.mjs';
+import { nodeTransport } from './transport-node.mjs';
 
 process.umask(0o077);
 const configPath = process.argv[2]; need(configPath && isAbsolute(configPath), 'private_config_argument');
@@ -17,10 +18,11 @@ need(local.listen && (local.listen.socket && isAbsolute(local.listen.socket) ||
   local.listen.host === '127.0.0.1' && Number.isInteger(local.listen.port) && local.listen.port > 1023 && local.listen.port < 65536),
 'loopback_or_private_uds_only');
 if (local.listen.socket) need(!existsSync(local.listen.socket), 'original_socket_exists_do_not_replace');
+const send = nodeTransport(local.voter, local.tls_race_hosts);
 const store = local.storage === 'sqlite' ? await sqliteStore(local.state_directory) : new FileStore(local.state_directory);
 const driver = new VoterDriver({ Voter: await loadNodeVoter(local.artifact_directory), store, config: local.voter });
 await driver.start();
-const send = transport(driver.config), flush = flusher(driver, send);
+const flush = flusher(driver, send);
 let timer = null, stopping = false;
 const laterFlush = () => {
   if (!driver.dead) void flush().catch(error => console.error(String(error)));
