@@ -796,6 +796,10 @@ class Store:
             return receipt
 
     def _control_task(self, db, task_id, command):
+        return self._control_task_in_db(db, task_id, command, self.clock)
+
+    @staticmethod
+    def _control_task_in_db(db, task_id, command, clock):
         """One control transition for owner chat and operator API.
 
         Pausing fences ledger mutations immediately; the worker stops its native
@@ -824,7 +828,7 @@ class Store:
             if active:
                 status = 'waiting_children'
         elif row['status'] == 'paused' and row['paused_status'] == 'continuing':
-            if row['paused_deadline'] and row['paused_deadline'] > self.clock():
+            if row['paused_deadline'] and row['paused_deadline'] > clock():
                 status, deadline = 'continuing', row['paused_deadline']
         db.execute('UPDATE tasks SET status=?,node=NULL,epoch=epoch+1,deadline=?,paused_status=NULL,paused_deadline=NULL WHERE id=?', (status, deadline, task_id))
         return {'id': task_id, 'status': status}

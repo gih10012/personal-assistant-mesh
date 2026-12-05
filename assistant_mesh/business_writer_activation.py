@@ -126,15 +126,19 @@ def activate_ledger(plan, source, target, source_key, target_key, replica, templ
     return dict(proof, database=str(path))
 
 
+def _inspect_activation(db, path, *, historical=False):
+    if not historical and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (SEAL_STATE,)).fetchone():
+        raise ValueError('business_writer_sealed')
+    row = db.execute('SELECT proof FROM ' + ACTIVATION + ' WHERE singleton=1').fetchone()
+    if row is None:
+        raise ValueError('business_writer_activation_proof_missing')
+    return dict(json.loads(row['proof']), database=str(path))
+
+
 def inspect_activation(path):
     path = Path(path).absolute()
     with _read_snapshot(path) as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (SEAL_STATE,)).fetchone():
-            raise ValueError('business_writer_sealed')
-        row = db.execute('SELECT proof FROM ' + ACTIVATION + ' WHERE singleton=1').fetchone()
-        if row is None:
-            raise ValueError('business_writer_activation_proof_missing')
-        return dict(json.loads(row['proof']), database=str(path))
+        return _inspect_activation(db, path)
 
 
 class ActivatedLedger(Store):
@@ -144,6 +148,15 @@ class ActivatedLedger(Store):
         if inspect_activation(path) != proof:
             raise ValueError('business_writer_activation_proof_conflict')
         super().__init__(path, recover_inflight=False)
+
+    @staticmethod
+    def commit_reserved_task_pause(activation, transfer, reservation, task_id, *, local_holder,
+                                   voters, command_member, owner_token_file, timeout=15):
+        """Apply the reserved task pause without running the normal Store constructor."""
+        from .business_writer_commit import commit_task_pause
+        return commit_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder,
+                                 voters=voters, command_member=command_member,
+                                 owner_token_file=owner_token_file, timeout=timeout)
 
 
 hook_store_type(ActivatedLedger)
