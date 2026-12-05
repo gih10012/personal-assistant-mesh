@@ -1,0 +1,8 @@
+{
+  "name": "amita-quorum-peer",
+  "compatibility_date": "2026-11-12",
+  "pages_build_output_dir": "./public",
+  "services": [
+    { "binding": "RAFT_VOTER", "service": "amita-quorum-tokyo-candidate" }
+  ]
+}
