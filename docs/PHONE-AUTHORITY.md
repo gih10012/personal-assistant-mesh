@@ -118,6 +118,11 @@ An authenticated maintenance receipt can report a confirmed original
 workspace receipt or an unconfirmed original outcome. A scheduled callback
 may be delayed by HarmonyOS. This execution window covers app-owned reads
 and atomic writes. GUI control and system permissions use their own paths.
+The current client schedules maintenance every four hours. To queue a new
+workspace assignment across that wait, the authority needs a durable fence
+for its original task and operation, and a way to establish its exact grant
+when that phone reconnects. A running turn's short task, pool and grant
+leases cannot by themselves cover that wait.
 
 ## Handset acceptance for background operation
 
@@ -136,6 +141,14 @@ ordinary screen-capture API prompts for system consent, and its documented
 `CUSTOM_SCREEN_RECORDING` permission is limited to PC/2in1 and TV.
 [Huawei screen capture](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/avscreencapture-c-basic-process/)
 [Huawei restricted permissions](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/restricted-permissions/)
+
+For cold background capture, test one original owner-authorized operation in
+a bounded scheduler window. The Source must tie the window to that operation
+and the original GUI session. Recheck the existing grant and lease in
+pull, accept and start. Claim the one execution before calling the native API
+and report the actual authorization and release callbacks. Use the original
+attempt record after process death. Run this on the original handset with a
+different app visible to establish what system permission UI actually appears.
 
 ## Real enrollment window
 
