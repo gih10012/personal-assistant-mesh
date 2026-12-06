@@ -276,6 +276,19 @@ contacting voters. A terminal result returns the durable receipt and
 include a majority or ledger error reason. Keep the same reservation and source
 pin across retries. Submit any matching Raft settlement separately.
 
+Using the original private operator config and persisted IDs:
+
+```sh
+python3 -m assistant_mesh.cli --config /private/operator.json task-pause \
+  --task-id original-task --operation-id original-pause
+python3 -m assistant_mesh.cli --config /private/operator.json task-status \
+  --task-id original-task --operation-id original-pause
+```
+
+The CLI checks the guarded status endpoint before sending a pause command. A
+transient connection failure leaves the original operation unknown and returns
+exit status 2. A terminal response must bind both IDs and the receipt digest.
+
 This mount leaves the channel and general writer runtime stopped. Worker
 authority and quiescence, other mutations, external dispatch and HA qualification
 require their own integration.

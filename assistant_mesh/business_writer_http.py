@@ -61,11 +61,13 @@ class ActivatedTaskPause:
             raise ValueError('business_writer_http_original_operation_required')
         try:
             if control:
-                return ActivatedLedger.commit_reserved_task_pause(*self.operation, **self.source, **self.admission)
-            return inspect_task_pause(*self.operation, **self.source)
+                result = ActivatedLedger.commit_reserved_task_pause(*self.operation, **self.source, **self.admission)
+            else:
+                result = inspect_task_pause(*self.operation, **self.source)
+            return dict(result, format=FORMAT)
         except (OSError, sqlite3.Error, ValueError) as error:
             operation_id = self.identity['operation_id']
             reason = ('majority_reservation_unconfirmed'
                       if str(error) == 'business_writer_mutation_unconfirmed:' + operation_id
                       else 'activated_ledger_operation_unavailable')
-            return dict(status='unknown', operation_id=operation_id, reason=reason)
+            return dict(format=FORMAT, status='unknown', operation_id=operation_id, reason=reason)

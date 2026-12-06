@@ -10,6 +10,7 @@ from queue import Queue
 import shutil
 import sqlite3
 import subprocess
+import sys
 from threading import Thread
 import unittest
 from unittest.mock import patch
@@ -200,19 +201,26 @@ class BusinessWriterStartupTests(unittest.TestCase):
                     with self.assertRaises(HTTPError) as denied:
                         client.request(path, body)
                     self.assertEqual(denied.exception.code, code)
-                unknown = dict(status='unknown', operation_id=identity['operation_id'])
+                unknown = dict(format=HTTP_FORMAT, status='unknown', operation_id=identity['operation_id'])
                 self.assertEqual(operator_client.request(status, identity), unknown)
                 confirm.assert_not_called()
                 self.assertEqual(operator_client.request(control, pause),
                                  dict(unknown, reason='majority_reservation_unconfirmed'))
                 self.assertEqual(operator_client.request(status, identity), unknown)
-                committed = operator_client.request(control, pause)
+                cli_config = save('http-client.json', canonical(dict(control_url=url, token_file=operator)))
+                def cli(command):
+                    return subprocess.run((sys.executable, '-m', 'assistant_mesh.cli', '--config', cli_config,
+                        command, '--task-id', identity['id'], '--operation-id', identity['operation_id']),
+                        text=True, capture_output=True, timeout=10, check=True)
+                committed = json.loads(cli('task-pause').stdout)
                 self.assertEqual(committed['status'], 'committed')
                 self.assertEqual(committed['receipt']['result'], dict(id='child', status='paused'))
                 self.assertEqual(committed['receipt']['binding']['operation_id'], identity['operation_id'])
                 self.assertEqual(committed['evidence_sha256'], digest(committed['receipt']))
                 self.assertEqual(operator_client.request(status, identity), committed)
                 self.assertEqual(operator_client.request(control, pause), committed)
+                self.assertEqual(json.loads(cli('task-status').stdout), committed)
+                self.assertEqual(json.loads(cli('task-pause').stdout), committed)
                 self.assertEqual(confirm.call_count, 2)
                 confirm.assert_called_with(self.proposal, reservation, voters, command_member=1,
                                            owner_token_file=Path(owner), timeout=15)

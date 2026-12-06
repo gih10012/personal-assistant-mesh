@@ -237,6 +237,8 @@ class API:
         if method == 'POST' and path == '/v1/tasks' and role == 'operator':
             return {'id': self.store.create_task(payload['input'], payload.get('required'), payload.get('parent_id'), payload.get('id'), payload.get('context'))}
         if method == 'POST' and path == '/v1/task/control' and role == 'operator':
+            if 'operation_id' in payload:
+                raise ValueError('business_writer_activated_guard_required')
             return self.store.control_task(payload['id'], payload['command'])
         if method == 'POST' and path == '/v1/agent/action' and worker:
             grants = peer.get('capabilities', [])
@@ -262,6 +264,8 @@ class API:
         if method == 'POST' and path == '/v1/notify/status' and role == 'operator':
             return self.store.send_status(payload['request_id'])
         if method == 'POST' and path == '/v1/task/status' and role in ('operator', 'viewer'):
+            if 'operation_id' in payload:
+                raise ValueError('business_writer_activated_guard_required')
             return self.store.task_status(payload['id'])
         if method == 'POST' and path == '/v1/tasks/retry-waiting' and role == 'operator':
             return self.store.retry_waiting()

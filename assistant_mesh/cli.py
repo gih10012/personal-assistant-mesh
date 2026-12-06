@@ -6,8 +6,55 @@ import sys
 import threading
 from pathlib import Path
 from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
 
 from .config import discover_codex_auth, private_json
+
+
+def _reserved_pause_reply(value, identity):
+    from .business_writer_http import FORMAT
+    from .business_journal import digest
+    if isinstance(value, dict) and value.get('format') == FORMAT:
+        status = value.get('status')
+        if status == 'unknown' and value.get('operation_id') == identity['operation_id']:
+            return value
+        receipt = value.get('receipt')
+        if status in ('committed', 'not_executed') and isinstance(receipt, dict):
+            binding = receipt.get('binding')
+            if (isinstance(binding, dict) and binding.get('operation_id') == identity['operation_id']
+                    and binding.get('task_id') == identity['id'] and receipt.get('outcome') == status
+                    and value.get('evidence_sha256') == digest(receipt)):
+                return value
+    raise ValueError('business_writer_http_original_receipt_required')
+
+
+def _reserved_pause_command(args, parser, config):
+    from .business_writer_http import FORMAT
+    from .ingress import _identifier
+    from .worker import Client
+    if any(getattr(args, name) is not None for name in ('request_id', 'payload_file', 'text', 'action', 'id', 'epoch')):
+        parser.error('guarded pause and receipt lookup accept only --task-id and --operation-id')
+    try:
+        identity = {'id': _identifier(args.task_id, 'task_id'),
+                    'operation_id': _identifier(args.operation_id, 'operation_id')}
+    except ValueError as error:
+        parser.error(str(error))
+    client = Client(config)
+    try:
+        # Older incumbent receivers can ignore extra JSON fields. Verify the
+        # exact guard on the read route before issuing a mutation request.
+        value = _reserved_pause_reply(client.request('/v1/task/status', identity), identity)
+        if args.command == 'task-pause' and value == {
+                'format': FORMAT, 'status': 'unknown', 'operation_id': identity['operation_id']}:
+            value = _reserved_pause_reply(client.request('/v1/task/control', dict(identity, command='pause')), identity)
+    except HTTPError:
+        raise
+    except (URLError, ConnectionError, TimeoutError):
+        value = {'format': FORMAT, 'status': 'unknown', 'operation_id': identity['operation_id'],
+                 'reason': 'authority_unconfirmed'}
+    print(json.dumps(value, ensure_ascii=False), flush=True)
+    if value['status'] == 'unknown':
+        raise SystemExit(2)
 
 
 _PROVIDER_DIAGNOSTICS = frozenset((
@@ -349,7 +396,7 @@ def main():
     os.umask(0o077)
     parser = _CLIParser(description='Durable personal-assistant mesh')
     parser.add_argument('--config', help='Required private configuration except for local network-inventory')
-    parser.add_argument('command', choices=['serve', 'worker', 'recovery', 'status', 'submit', 'notify', 'doctor', 'probe-codex',
+    parser.add_argument('command', choices=['serve', 'worker', 'recovery', 'status', 'task-pause', 'task-status', 'submit', 'notify', 'doctor', 'probe-codex',
                                           'notify-phone', 'notify-phone-status',
                                           'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph', 'node',
                                           'mesh-hello', 'mesh-links', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export', 'provider', 'tool-release', 'network-inventory',
@@ -370,7 +417,7 @@ def main():
     parser.add_argument('--owner-config', help='Explicit owned private provider manifest; never model source/payload')
     parser.add_argument('--max-cycles', help='Optional positive finite serve count; provider serve only')
     parser.add_argument('--state-dir', help='Existing owned 0700 local tool-release state directory')
-    parser.add_argument('--operation-id', help='Stable deployment identity; unknown outcomes are query-only')
+    parser.add_argument('--operation-id', help='Original guarded task or tool-release operation ID')
     parser.add_argument('--candidate-config', help='Private single-adapter candidate manifest; stage only')
     parser.add_argument('--publication-config', help='Private metadata and actual self-test reference; stage only')
     parser.add_argument('--retained-operation-id', help='Retained release identity; prepare-rollback only')
@@ -398,14 +445,17 @@ def main():
             parser.error('routing_arguments_belong_in_private_payload')
     if args.command == 'tool-release':
         return _tool_command(args)
-    if any(getattr(args, name) is not None for name in ('state_dir', 'operation_id', 'candidate_config',
-                                                     'publication_config', 'retained_operation_id')):
+    if (any(getattr(args, name) is not None for name in ('state_dir', 'candidate_config',
+                                                      'publication_config', 'retained_operation_id'))
+            or (args.operation_id is not None and args.command not in ('task-pause', 'task-status'))):
         parser.error('tool_options_require_tool_release_command')
     if args.command == 'provider':
         return _provider_command(args)
     if args.owner_config is not None or args.max_cycles is not None:
         parser.error('provider_options_require_provider_command')
     config = private_json(args.config)
+    if args.command in ('task-pause', 'task-status'):
+        return _reserved_pause_command(args, parser, config)
     if args.command == 'serve':
         from .server import serve
         return serve(config)
