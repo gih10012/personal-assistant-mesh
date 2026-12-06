@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 from .cloud_http import make_http_handler
 from .phone_authority import PhoneAuthority
+from . import phone_maintenance_observation
 from .phone_updates import MANIFEST, ARTIFACT, _origin
 from .server import ThreadingHTTPServer
 
@@ -91,6 +92,10 @@ def start(api, config_path, *, origin, port, relays=(), updates=None,
     from .phone_workspace import OBSERVATION as WORKSPACE_OBSERVATION, VERIFIER as WORKSPACE_VERIFIER
 
     def dispatch(method, path, payload, peer):
+        if path.split('?', 1)[0] == phone_maintenance_observation.ROUTE:
+            if method != 'POST' or path != phone_maintenance_observation.ROUTE or peer.get('role') != 'operator':
+                raise PermissionError('phone_maintenance_observation_operator_required')
+            return phone_maintenance_observation.observe(service, payload)
         if path.split('?', 1)[0] == WORKSPACE_OBSERVATION:
             if method != 'POST' or path != WORKSPACE_OBSERVATION or peer.get('role') != 'worker':
                 raise PermissionError('phone_workspace_observation_not_authorized')

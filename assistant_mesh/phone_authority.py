@@ -391,6 +391,12 @@ class PhoneAuthority:
             return self._node(token, envelope)
 
     def _node(self, token, envelope):
+        from . import phone_maintenance_observation
+        if isinstance(envelope, dict) and envelope.get('action') == phone_maintenance_observation.ACTION:
+            if set(envelope) != {'action', 'arguments'}:
+                raise ValueError('invalid_phone_request')
+            node = self.principal(token, 'phone:maintenance')
+            return phone_maintenance_observation.report(self, node, envelope['arguments'])
         if isinstance(envelope, dict) and envelope.get('action') in (
                 'mesh_maintenance_submit', 'mesh_maintenance_status', 'mesh_maintenance_result'):
             from .phone_maintenance import PhoneMaintenance

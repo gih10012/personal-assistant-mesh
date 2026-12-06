@@ -63,6 +63,24 @@ python3 -m assistant_mesh.cli --config /PRIVATE/worker.json notify-phone --reque
 python3 -m assistant_mesh.cli --config /PRIVATE/worker.json notify-phone-status --request-id ORIGINAL_ID
 ```
 
+## Observe the system maintenance callback
+
+During a real WorkScheduler callback, the phone can post
+`mesh_phone_maintenance_observe` at its existing `/phone/node` endpoint.
+It uses the original `phone:maintenance` credential and member session, with
+the exact callback UUID, start/end times, the installed native version code,
+active signed data version, and a bounded outcome. It sends after recording
+the local result. An identical retry returns the same observation. A delayed
+observation cannot replace a newer one.
+
+Use the private operator `POST /v1/phone/maintenance/observation` with
+`{"node_id":"ORIGINAL_PHONE_NODE"}` to read the latest receipt. The authority
+timestamps its receipt independently and labels it an authenticated device
+report. The call records no task or execution capability and does not renew
+presence or authorize scheduled work. The evidence describes that callback,
+with real OS scheduling and device adoption confirmed during handset acceptance.
+[Huawei bundle information API](https://developer.huawei.com/consumer/en/doc/harmonyos-references/js-apis-bundlemanager-bundleinfo/)
+
 ## App-owned agent workspace
 
 The workspace adapter uses the original enrolled phone and session. In the

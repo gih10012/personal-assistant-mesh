@@ -15,7 +15,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ('phone_authority', 'phone_owner', 'phone_control', 'phone_maintenance',
+MODULES = ('phone_authority', 'phone_owner', 'phone_control', 'phone_maintenance', 'phone_maintenance_observation',
            'phone_screen_share', 'phone_screen_share_reader', 'phone_chat', 'phone_push', 'phone_workspace',
            'worker_claim_receipts', 'claw_delivery', 'phone_http')
 PARENT_MANIFEST = 'native-partial-overlay.json'
