@@ -70,7 +70,8 @@ test('controlled owner transfer survives interruption at durable apply', async t
       }
       await save(image);
     };
-    const driver = new VoterDriver({ Voter, config, store, clock: () => now });
+    const driver = new VoterDriver({ Voter, config, store, clock: () => now,
+      allowCompaction: Boolean(snapshotArtifact) && id !== 3 });
     drivers.set(id, driver);
     await driver.start();
     flushers.set(id, flusher(driver, row => {
@@ -114,6 +115,10 @@ test('controlled owner transfer survives interruption at durable apply', async t
   assert.equal((await manage(2, 'owner')).current, null);
   if (snapshotArtifact) {
     assert.equal((await manage(3, 'receipt', { operation_id: legacy.operation_id })).receipt.digest, legacy.digest);
+    const compatible = await manage(3, 'status');
+    assert.equal(compatible.snapshot_capable, true);
+    assert.equal(compatible.compaction_enabled, false);
+    await assert.rejects(manage(3, 'compact', {}, operatorKey), /snapshot_compaction_not_enabled/);
     await drivers.get(3).close(); members.pop();
   }
 

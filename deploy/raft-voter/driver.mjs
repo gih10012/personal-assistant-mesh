@@ -45,8 +45,9 @@ export async function verifyHeldOutbox(state, config) {
 // atomic AND durable. A failed save poisons this core; only reconstruction may
 // continue. No network I/O occurs while this serialized mutation queue is held.
 export class VoterDriver {
-  constructor({ Voter, store, config, clock = Date.now }) {
+  constructor({ Voter, store, config, clock = Date.now, allowCompaction = false }) {
     this.Voter = Voter; this.store = store; this.config = validateConfig(config); this.clock = clock;
+    this.allowCompaction = allowCompaction === true;
     this.state = null; this.durable = null; this.core = null; this.tail = Promise.resolve(); this.dead = false;
   }
   serial(action) {
@@ -119,6 +120,8 @@ export class VoterDriver {
       owner_read_consistency: 'local_durable_applied',
       receipts: clone(state.receipts), queued_messages: state.outbox.length,
       pending_original_input: state.pending !== null, hold: state.hold, quota: clone(state.quota),
+      snapshot_capable: this.snapshotCapable(),
+      compaction_enabled: this.allowCompaction && this.snapshotCapable(),
       core_closed: this.dead, business_fencing: false, ha_qualified: false };
   }
   async inspect() {
@@ -321,6 +324,7 @@ export class VoterDriver {
   }
   async compact() {
     return this.serial(async () => {
+      need(this.allowCompaction, 'snapshot_compaction_not_enabled');
       need(this.snapshotCapable() && !this.expired() && this.state.pending === null, 'idle_snapshot_candidate_required');
       await verifyAppliedState(this.state);
       const data = checkpointData(this.state), index = this.state.stable.applied;

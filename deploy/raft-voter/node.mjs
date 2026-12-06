@@ -21,10 +21,12 @@ if (local.listen.socket) need(!existsSync(local.listen.socket), 'original_socket
 const send = nodeTransport(local.voter, local.tls_race_hosts);
 const snapshots = Object.hasOwn(local, 'snapshot_artifact_directory');
 need(!snapshots || !Object.hasOwn(local, 'artifact_directory'), 'single_voter_artifact_selection');
+need(local.snapshot_compaction_enabled === undefined || (typeof local.snapshot_compaction_enabled === 'boolean' &&
+  (!local.snapshot_compaction_enabled || snapshots)), 'snapshot_compaction_configuration');
 const Voter = snapshots ?
   await loadSnapshotCandidate(local.snapshot_artifact_directory) : await loadNodeVoter(local.artifact_directory);
 const store = local.storage === 'sqlite' ? await sqliteStore(local.state_directory) : new FileStore(local.state_directory);
-const driver = new VoterDriver({ Voter, store, config: local.voter });
+const driver = new VoterDriver({ Voter, store, config: local.voter, allowCompaction: local.snapshot_compaction_enabled });
 await driver.start();
 const flush = flusher(driver, send);
 let timer = null, stopping = false;

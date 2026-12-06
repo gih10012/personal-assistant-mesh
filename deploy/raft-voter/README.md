@@ -63,8 +63,12 @@ Set `snapshot_artifact_directory` in the private Node config to the absolute
 directory containing the `ARTIFACTS.json` manifest and `wasm/` from the local
 `f6587b3` build. Select a single artifact directory per voter. The loader pins
 the source commit, generated JS, ESM package metadata and WASM independently of
-the supplied manifest. Use this build on every member of the isolated group
-before compacting a voter. The hosted builder uses the original `9ed4aa8` artifact.
+the supplied manifest. An upgraded voter can receive snapshots while local
+compaction is disabled. Roll one voter at a time, keep the original stores,
+and verify `snapshot_capable: true` on all members through their existing
+authenticated management endpoints. Set `snapshot_compaction_enabled: true`
+in a private Node config only after that check. The hosted builder uses the
+original `9ed4aa8` artifact.
 
 Send an operator-authenticated `POST /raft/manage` with the member's
 `{group,scope,member,action:"compact"}`. A successful response gives the applied
