@@ -124,6 +124,11 @@ PKCS#8 `PRIVATE KEY`。选中的文件由系统文件选择器读取，凭据仅
 零售真机端到端与原 HID 并行运行待集中验收。
 [华为 TLS Socket 参考](https://developer.huawei.com/consumer/en/doc/harmonyos-references/js-apis-socket/)
 
+2026-12-06 已在实际电脑 Wi-Fi 地址上启动独立监听，用专用的对端证书从电脑
+发起探活并收到 `pong`。同一窗口中，BlueZ 确认一个临时 BLE 广告注册，到期
+恢复到原广告数量。监听及广告已结束，原终端服务未修改。手机端 BLE 收包和
+真实跨设备探活仍需实测。
+
 ## 线协议
 
 - TCP 上使用双向认证的 TLS 1.3，通常协商 `amita-near/1` ALPN。两端检查

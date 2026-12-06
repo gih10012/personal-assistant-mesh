@@ -119,6 +119,24 @@ workspace receipt or an unconfirmed original outcome. A scheduled callback
 may be delayed by HarmonyOS. This execution window covers app-owned reads
 and atomic writes. GUI control and system permissions use their own paths.
 
+## Handset acceptance for background operation
+
+After the same-signature upgrade and one initialization, leave the phone on
+Home or another app. Record the authenticated callback's native version, data
+version and original run ID. Match a newly assigned workspace task to its own
+original settlement. A maintenance receipt alone does not establish that
+specific task executed. For shared chat, reconcile the same original source
+event and conversation on both entrances.
+
+In 0.7.10 the screen receiver requires AMITA in the foreground for a new
+capture. An active capture can remain eligible after switching apps only
+while its OS-approved background ticket and original scope are valid. A test
+that starts capture in AMITA cannot verify background startup. Huawei's
+ordinary screen-capture API prompts for system consent, and its documented
+`CUSTOM_SCREEN_RECORDING` permission is limited to PC/2in1 and TV.
+[Huawei screen capture](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/avscreencapture-c-basic-process/)
+[Huawei restricted permissions](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/restricted-permissions/)
+
 ## Real enrollment window
 
 1. The phone generates and preserves its own real node_id. Bind a real original
