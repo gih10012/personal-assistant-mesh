@@ -739,6 +739,46 @@ namespace, provide the existing private `VOTER_CONFIG_JSON` binding and route,
 and deploy. `DEPLOYMENT_PLAN=free` is a fail-closed assertion, not evidence of
 the account's plan. Do not deploy to Paid or enable credit/overage fallback.
 
+### Isolated Cloudflare snapshot candidate
+
+The snapshot builder uses the same `f6587b3` source and generated file pins as
+the local Node snapshot candidate. It copies the allowlisted Worker source
+from the committed checkout and the verified WASM, JS glue and ESM metadata.
+The output manifest records the SHA256 of each copy and of the original
+`ARTIFACTS.json`. The destination is a new private directory under an existing
+parent. Assembly uses only local files and Git.
+
+```sh
+node deploy/raft-voter/build-snapshot-cloudflare-candidate.mjs \
+  --artifact-root /ABSOLUTE/ORIGINAL-SNAPSHOT-ARTIFACT \
+  --destination /ABSOLUTE/NEW-PRIVATE-CANDIDATE
+```
+
+`wrangler.snapshot-candidate.json` names `amita-raft-voter-snapshot-candidate`
+and defines a separate SQLite Durable Object in vote-only mode with two
+polling holders. It disables workers.dev and previews. Leave
+operator-triggered compaction disabled during a rolling upgrade. The
+`VOTER_ALLOW_COMPACTION=1` binding enables the operator's `compact` action after
+all three voters support the snapshot protocol. The packaged configuration
+omits that binding.
+
+The following targeted check runs the candidate in local Workerd through
+Miniflare 5 with synthetic voter bindings and a fresh persistent SQLite
+directory. It delivers a leader snapshot over signed exchange with compaction
+disabled and verifies the stored bytes. A Workerd restart restores both writer
+grants, the open reservation and all original receipts, including a rejected
+transfer. The restarted fixture explicitly enables compaction, commits a new
+entry and checkpoints it. Cloudflare CPU and the account budget still
+require live qualification.
+
+```sh
+AMITA_RAFT_SNAPSHOT_ARTIFACT=/ABSOLUTE/ORIGINAL-SNAPSHOT-ARTIFACT \
+AMITA_RAFT_MINIFLARE_MODULE=/ABSOLUTE/MINIFLARE/dist/src/index.js \
+click-gate verify '{"version":2,"workdir":"/ABSOLUTE/SOURCE-CHECKOUT","checks":[{"evidence_id":"workerd-snapshot","argv":["node","--test","deploy/raft-voter/snapshot-cloudflare-smoke.mjs"],"class":"targeted"}]}'
+```
+
+### Hosted resource budget
+
 Official pages read 2026-11-12:
 
 - [DO pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/):

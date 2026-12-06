@@ -30,11 +30,11 @@ export async function loadNodeVoter(root = join(dirname(fileURLToPath(import.met
   return loadBindings(root);
 }
 
-// Explicit local candidate, built from f6587b3 with the matching wasm-bindgen CLI.
-// Pin executable inputs independently of the supplied local build manifest.
-export async function loadSnapshotCandidate(root) {
+// Both snapshot hosts pin the executable inputs independently of the local build manifest.
+export function inspectSnapshotArtifact(root) {
   need(typeof root === 'string' && isAbsolute(root), 'absolute_snapshot_artifact_directory');
-  const manifest = JSON.parse(regular(join(root, 'ARTIFACTS.json'), 65536));
+  const manifestBytes = regular(join(root, 'ARTIFACTS.json'), 65536);
+  const manifest = JSON.parse(manifestBytes);
   need(manifest?.source?.commit === 'f6587b3d5636dd477b72369bc1d81de6ecb28849' &&
     Array.isArray(manifest.artifacts), 'snapshot_candidate_source');
   const files = {
@@ -42,11 +42,16 @@ export async function loadSnapshotCandidate(root) {
     'wasm/amita_raft_portability.js': '78f513598c6dbfbe7a07f81f1811d55833bc9870f6763f41bdddcd924c5e8e14',
     'wasm/amita_raft_portability_bg.wasm': '4bfcd4104341102d6b743dd2c86d312560f7e8c0ca01d87a43495708d057067b',
   };
-  for (const [name, hash] of Object.entries(files)) {
+  const verifiedFiles = Object.entries(files).map(([name, hash]) => {
     const data = regular(join(root, name));
     need(digest(data) === hash && manifest.artifacts.some(row => row.path === name &&
       row.sha256 === hash && row.bytes === data.length), 'pinned_snapshot_candidate_changed');
-  }
+    return [name, data];
+  });
+  return { sourceCommit: manifest.source.commit, manifestSha256: digest(manifestBytes), files: verifiedFiles };
+}
+export async function loadSnapshotCandidate(root) {
+  inspectSnapshotArtifact(root);
   return loadBindings(root);
 }
 async function loadBindings(root) {

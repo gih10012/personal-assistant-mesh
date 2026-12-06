@@ -46,7 +46,8 @@ export class RaftVoter {
     this.ready = ctx.blockConcurrencyWhile(async () => {
       const config = configuration(env);
       initSync({ module: compiled });
-      this.driver = new VoterDriver({ Voter, store: new SQLStore(ctx.storage), config });
+      this.driver = new VoterDriver({ Voter, store: new SQLStore(ctx.storage), config,
+        allowCompaction: env.VOTER_ALLOW_COMPACTION === '1' });
       await this.driver.start(); this.flush = flusher(this.driver, transport(config));
     });
   }
