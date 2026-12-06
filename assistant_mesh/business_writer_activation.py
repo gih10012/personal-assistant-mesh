@@ -151,12 +151,12 @@ class ActivatedLedger(Store):
 
     @staticmethod
     def commit_reserved_task_pause(activation, transfer, reservation, task_id, *, local_holder,
-                                   voters, command_member, owner_token_file, timeout=15):
+                                   voters, command_member, owner_token_file, timeout=15, original_source=None):
         """Apply the reserved task pause without running the normal Store constructor."""
         from .business_writer_commit import commit_task_pause
         return commit_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder,
                                  voters=voters, command_member=command_member,
-                                 owner_token_file=owner_token_file, timeout=timeout)
+                                 owner_token_file=owner_token_file, timeout=timeout, original_source=original_source)
 
     @staticmethod
     def prevent_reserved_task_pause(activation, transfer, reservation, task_id, *, local_holder, original_source,

@@ -114,13 +114,7 @@ def _local(database, original):
     return activation, position, (identity.st_dev, identity.st_ino)
 
 
-def preflight(config):
-    """Bind local activation to the signed transfer and a NEW majority barrier.
-
-    `sole_live_grant` is an explicit owner configuration pin. It is verified
-    against the current Raft owner; it does not attest runtime quiescence.
-    """
-    paths = _configuration(config)
+def _evidence(paths):
     plan, source, target = (private_json(paths[name]) for name in ('plan', 'source', 'target'))
     proposal = assemble_transfer(plan, source, target, paths['source_public_key'], paths['target_public_key'])
     checkpoint = proposal['checkpoint']
@@ -129,6 +123,17 @@ def preflight(config):
         _need(digest(private_json(paths[name])) == checkpoint[key], name + '_conflict')
     expected = private_json(paths['activation'])
     original = source['body']['evidence']['checkpoint']
+    return proposal, expected, original
+
+
+def preflight(config):
+    """Bind local activation to the signed transfer and a NEW majority barrier.
+
+    `sole_live_grant` is an explicit owner configuration pin. It is verified
+    against the current Raft owner; it does not attest runtime quiescence.
+    """
+    paths = _configuration(config)
+    proposal, expected, original = _evidence(paths)
     observed, position, inode = _local(paths['database'], original)
     _proof(config, proposal, expected, observed)
     # This is the only control-plane mutation: the existing helper commits an

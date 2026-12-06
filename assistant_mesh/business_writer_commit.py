@@ -71,6 +71,11 @@ def _source(binding, inode):
                 reservation_sha256=binding['reservation_sha256'], device=inode[0], inode=inode[1])
 
 
+def _require_source(original_source, source):
+    if digest(original_source) != digest(source):
+        raise ValueError('business_writer_original_source_file_required')
+
+
 def capture_task_pause_source(activation, transfer, reservation, task_id, *, local_holder):
     """Pin the original writer file when preparing the operation, before its first dispatch."""
     path, binding = _binding(activation, transfer, reservation, task_id, local_holder)
@@ -114,20 +119,22 @@ def _record(db, key, value):
                (key, digest(value), canonical(value)))
 
 
-def inspect_task_pause(activation, transfer, reservation, task_id, *, local_holder):
+def inspect_task_pause(activation, transfer, reservation, task_id, *, local_holder, original_source=None):
     """Read the original local outcome; absence cannot establish nonexecution."""
     path, binding = _binding(activation, transfer, reservation, task_id, local_holder)
     inode = _identity(path)
+    if original_source is not None:
+        _require_source(original_source, _source(binding, inode))
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode, historical=True)
         return _existing(db, binding) or dict(status='unknown', operation_id=binding['operation_id'])
 
 
 def commit_task_pause(activation, transfer, reservation, task_id, *, local_holder,
-                      voters, command_member, owner_token_file, timeout=15):
+                      voters, command_member, owner_token_file, timeout=15, original_source=None):
     """Confirm, claim once, then atomically pause and append the original outcome."""
     return _decide_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder, execute=True,
-                              original_source=None, voters=voters, command_member=command_member,
+                              original_source=original_source, voters=voters, command_member=command_member,
                               owner_token_file=owner_token_file, timeout=timeout)
 
 
@@ -145,8 +152,8 @@ def _decide_task_pause(activation, transfer, reservation, task_id, *, local_hold
     path, binding = _binding(activation, transfer, reservation, task_id, local_holder)
     inode = _identity(path)
     source = _source(binding, inode)
-    if not execute and digest(original_source) != digest(source):
-        raise ValueError('business_writer_original_source_file_required')
+    if not execute or original_source is not None:
+        _require_source(original_source, source)
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode, historical=True)
         previous = _existing(db, binding)

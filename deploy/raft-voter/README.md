@@ -166,9 +166,9 @@ Persist both command IDs before submission. Reconcile a missing response by
 reading the original IDs and retrying the exact commands as needed. A missing
 local transaction or receipt, a timeout and a restart leave an unknown
 operation reserved. An exact retry returns the original durable command
-receipt and never reopens a settled operation. This voter protocol supplies
-the Raft side of fencing. The SQLite execution, deduplication and settlement
-evidence producer still require runtime integration.
+receipt and never reopens a settled operation. The guarded task-pause mount
+below adds SQLite execution, deduplication and settlement evidence for one
+reserved operation.
 
 Python clients can call
 `assistant_mesh.business_writer_reservation.confirm_replica_mutation(transfer,
@@ -221,11 +221,64 @@ for the separately submitted matching settlement. A task pause updates the
 local ledger. Worker observation of the new epoch and native quiescence still
 require their existing runtime evidence.
 
-The production call site for this seam is the authorized local task-pause
-branch before `Store.control_task`. It must obtain the trusted activation and
-holder from local configuration and retain the operation across retries.
-Server construction, other mutations and external effects still need their
-own admission and recovery integration.
+### Serve the original pause over operator HTTP
+
+Use the normal `python3 -m assistant_mesh --config /private/server.json serve`
+entry point with `activated_ledger_guard` set to an absolute path in the private
+server configuration. Configure the loopback `port` and an operator entry in
+`peers` with its bearer token file. The guard mounts only this operation's
+pause and receipt lookup. Ordinary server mode rejects canonical activated
+ledger paths and files that carry the activation marker before opening `Store`.
+
+Save the guard as mode `0600` with these fields.
+
+```json
+{
+  "format": "amita-business-writer-http-pause/1",
+  "startup_policy": "/private/startup-policy.json",
+  "task_id": "original-task",
+  "reservation": {
+    "format": "amita-replica-writer-reserve/1",
+    "operation_id": "original-pause",
+    "role": "replica_writer",
+    "group": "original-group",
+    "scope": "original-scope",
+    "grant": {"owner": "target-holder", "epoch": 1, "head": {"index": 1, "sha256": "<original-transfer-digest>"}},
+    "mutation_sha256": "<canonical-pause-digest>"
+  },
+  "original_source": {
+    "format": "amita-business-writer-source-file/1",
+    "activation_sha256": "<original-activation-digest>",
+    "reservation_sha256": "<original-reserve-digest>",
+    "device": 0,
+    "inode": 1
+  },
+  "command_member": 1,
+  "owner_token_file": "/private/voter-owner.token"
+}
+```
+
+Reuse the [startup policy](#preflight-the-activated-business-ledger) for the
+same signed transfer and activation. Persist the exact reserve command and
+copy the object returned by `capture_task_pause_source` into `original_source`
+before the first dispatch. If the server configuration includes a
+`database` or `node_id`, use the policy's database path and holder. Startup
+checks the local evidence read-only. On execution the pause helper submits
+only the persisted reservation if needed and requires a fresh matching
+majority before starting a local mutation.
+
+Send `POST /v1/task/control` with
+`{"id":"original-task","command":"pause","operation_id":"original-pause"}` and
+the operator bearer. Query `POST /v1/task/status` with
+`{"id":"original-task","operation_id":"original-pause"}` to reconcile without
+contacting voters. A terminal result returns the durable receipt and
+`evidence_sha256`. `status: unknown` keeps the original operation ID and may
+include a majority or ledger error reason. Keep the same reservation and source
+pin across retries. Submit any matching Raft settlement separately.
+
+This mount leaves the channel and general writer runtime stopped. Worker
+authority and quiescence, other mutations, external dispatch and HA qualification
+require their own integration.
 
 ### Prepare the target SQLite candidate
 
@@ -370,9 +423,9 @@ does not construct `Store` or start any process that serves the ledger.
 Exit code `0` returns `status: preflight_only` and the barrier evidence. Exit
 code `2` returns `status: denied` with a reason. A denial after contacting the
 voters can leave an opaque barrier in their log. Use this as a one-shot
-operator check. Startup authorization, external execution, and HA qualification
-remain false. Source runtime retirement, external dependency semantics, and
-commit-time fencing still require runtime integration.
+operator check. General startup authorization, external execution and HA
+qualification remain false. Source runtime retirement, external dependency
+semantics and fencing for other mutations still require runtime integration.
 
 ### Independent OAuth writer role
 

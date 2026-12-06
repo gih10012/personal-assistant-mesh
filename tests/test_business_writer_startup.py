@@ -6,18 +6,25 @@ import io
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import shutil
 import sqlite3
 import subprocess
+from threading import Thread
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
+from assistant_mesh import business_writer_commit as commit
 from assistant_mesh import business_writer_startup as startup
 from assistant_mesh.business_journal import PREFIX, canonical, digest
 from assistant_mesh.business_recovery import prepare_recovery
 from assistant_mesh.business_writer_activation import activate_ledger
 from assistant_mesh.business_writer_grant import Client, _expected
 from assistant_mesh.business_writer_handoff import assemble_transfer, sign_source, sign_target
+from assistant_mesh.business_writer_http import FORMAT as HTTP_FORMAT
+from assistant_mesh.business_writer_reservation import RESERVE
+from assistant_mesh.server import API, serve
 from tests.test_business_replication import BusinessReplicationTests
 
 
@@ -132,6 +139,97 @@ class BusinessWriterStartupTests(unittest.TestCase):
             with self.subTest(reason=reason), patch.object(startup, 'confirm_grant', return_value=confirmation):
                 with self.assertRaisesRegex(ValueError, reason):
                     startup.preflight(self.config)
+
+    def test_guarded_operator_http_pause_preserves_the_original_operation(self):
+        def save(name, value):
+            path = self.root / name
+            path.write_text(value)
+            path.chmod(0o600)
+            return str(path)
+
+        operator = save('http-operator', 'test operator ' + '0' * 32)
+        viewer = save('http-viewer', 'test viewer ' + '0' * 32)
+        owner = save('voter-owner', 'test owner ' + '0' * 32)
+        voters = dict(voters=[dict(member=member, control_url='http://127.0.0.1:' + str(8000 + member),
+                                   token_file=operator) for member in (1, 2)])
+        Path(self.config['voter_config']).write_text(canonical(voters))
+        policy = save('http-startup-policy.json', canonical(self.config))
+        activation = json.loads(Path(self.config['activation']).read_text())
+        role, group, scope = (self.proposal[key] for key in ('role', 'group', 'scope'))
+        identity = dict(id='child', operation_id='original-http-pause')
+        reservation = dict(format=RESERVE, role=role, group=group, scope=scope, grant=self.config['sole_live_grant'],
+                           operation_id=identity['operation_id'], mutation_sha256=digest(dict(format=commit.PAUSE, task_id='child')))
+        source = commit.capture_task_pause_source(activation, self.proposal, reservation, 'child', local_holder='target')
+        guard = save('http-guard.json', canonical(dict(format=HTTP_FORMAT, startup_policy=policy, task_id='child',
+                     reservation=reservation, original_source=source, command_member=1, owner_token_file=owner)))
+        config = dict(port=0, peers=[dict(role='operator', token_file=operator), dict(role='viewer', token_file=viewer)],
+                      database=str(self.database))
+        copied = self.root / 'copy-of-activated.db'
+        shutil.copy2(self.database, copied)
+        reservation_receipt = dict(reservation, format='amita-replica-writer-reservation-receipt/1',
+                                   index=3, term=1, status='applied', request_sha256=digest(reservation))
+        barrier = dict(format='amita-quorum-digest/1', operation_id='http-barrier', index=4, term=1,
+                       digest=digest(['http-barrier', digest(self.proposal), digest(reservation)]))
+        admission = dict(receipt=activation['receipt'], status='reservation_confirmed',
+                         replica_writer_reservation=identity['operation_id'], command_receipt=reservation_receipt,
+                         members=[1, 2], barrier=barrier)
+        uncertain = ValueError('business_writer_mutation_unconfirmed:' + identity['operation_id'])
+        ready = Queue()
+        with patch('assistant_mesh.server.Store', side_effect=AssertionError('unfenced Store opened')), \
+                patch('assistant_mesh.server._start_channel', side_effect=AssertionError('channel started')), \
+                patch.object(commit, 'confirm_replica_mutation', side_effect=[uncertain, admission]) as confirm:
+            for path in (self.database, copied):
+                with self.assertRaisesRegex(ValueError, 'activated_guard_required'):
+                    API(dict(config, database=str(path)))
+            config['activated_ledger_guard'] = guard
+            thread = Thread(target=serve, args=(config, lambda server, *_: ready.put(server)), daemon=True)
+            thread.start()
+            server = ready.get(timeout=5)
+            try:
+                url = 'http://127.0.0.1:' + str(server.server_port)
+                operator_client = Client(dict(control_url=url, token_file=operator))
+                viewer_client = Client(dict(control_url=url, token_file=viewer))
+                pause = dict(identity, command='pause')
+                control, status = '/v1/task/control', '/v1/task/status'
+                for client, path, body, code in (
+                        (viewer_client, control, pause, 403), (viewer_client, status, identity, 403),
+                        (operator_client, control, dict(pause, command='resume'), 400),
+                        (operator_client, control, dict(pause, operation_id='wrong-original'), 400),
+                        (operator_client, control, dict(pause, id='original'), 400),
+                        (operator_client, '/v1/notify', {}, 403)):
+                    with self.assertRaises(HTTPError) as denied:
+                        client.request(path, body)
+                    self.assertEqual(denied.exception.code, code)
+                unknown = dict(status='unknown', operation_id=identity['operation_id'])
+                self.assertEqual(operator_client.request(status, identity), unknown)
+                confirm.assert_not_called()
+                self.assertEqual(operator_client.request(control, pause),
+                                 dict(unknown, reason='majority_reservation_unconfirmed'))
+                self.assertEqual(operator_client.request(status, identity), unknown)
+                committed = operator_client.request(control, pause)
+                self.assertEqual(committed['status'], 'committed')
+                self.assertEqual(committed['receipt']['result'], dict(id='child', status='paused'))
+                self.assertEqual(committed['receipt']['binding']['operation_id'], identity['operation_id'])
+                self.assertEqual(committed['evidence_sha256'], digest(committed['receipt']))
+                self.assertEqual(operator_client.request(status, identity), committed)
+                self.assertEqual(operator_client.request(control, pause), committed)
+                self.assertEqual(confirm.call_count, 2)
+                confirm.assert_called_with(self.proposal, reservation, voters, command_member=1,
+                                           owner_token_file=Path(owner), timeout=15)
+
+                # Reusing the same activation output with an older file cannot
+                # replay a committed pause or provide its historical response.
+                self.database.rename(self.root / 'original-activated.db')
+                copied.replace(self.database)
+                unavailable = dict(unknown, reason='activated_ledger_operation_unavailable')
+                self.assertEqual(operator_client.request(status, identity), unavailable)
+                self.assertEqual(operator_client.request(control, pause), unavailable)
+                self.assertEqual(confirm.call_count, 2)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+            with self.assertRaisesRegex(ValueError, 'original_source_file_required'):
+                API(config)
 
     def fingerprint(self):
         return hashlib.sha256(self.database.read_bytes()).hexdigest()
