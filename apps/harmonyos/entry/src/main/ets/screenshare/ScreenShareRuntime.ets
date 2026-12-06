@@ -96,10 +96,10 @@ function freshPreferences(context: common.Context, name: string): preferences.Pr
 function safeCode(value: string): string {
   return /^screen_share_[a-z_]{1,72}$/.test(value) ? value : 'screen_share_runtime_unconfirmed';
 }
-function sameConfig(left: WorkConfig, right: WorkConfig): boolean {
+function sameMember(left: WorkConfig, right: WorkConfig): boolean {
   return left.node_id === right.node_id && left.session_id === right.session_id &&
     left.mesh_id === right.mesh_id && left.authority_id === right.authority_id &&
-    left.resource_url === right.resource_url && left.format === right.format;
+    left.format === right.format;
 }
 
 // Retained by EntryAbility, never by a page. Capture and the owner's optional
@@ -116,6 +116,9 @@ export class ScreenShareRuntime implements WorkHost {
   private engine: WorkEngine | null = null;
   private primary: WorkConfig | null = null;
   private originalMember: WorkConfig | null = null;
+  private configuredDataVersion: number = 0;
+  private activeDataVersion: number | null = null;
+  private configuring: boolean = false;
   private liveviewEvent: string = '';
   private approvals: LocalApproval[] = [];
   private pendingApproval: LocalApproval | null = null;
@@ -258,7 +261,8 @@ export class ScreenShareRuntime implements WorkHost {
       if (this.originalMember === null) { return false; }
       const store = freshPreferences(this.context, 'mesh_work_v1');
       const member = JSON.parse(store.getSync('snapshot', '') as string) as WorkSnapshot;
-      return member.node_id === this.nodeId && member.config !== null && sameConfig(member.config, this.originalMember);
+      // The member can adopt a signed route while a stream is using its original route.
+      return member.node_id === this.nodeId && member.config !== null && sameMember(member.config, this.originalMember);
     } catch (_) { return false; }
   }
 
@@ -268,23 +272,15 @@ export class ScreenShareRuntime implements WorkHost {
     requireValue(member.node_id === this.nodeId && member.config !== null, 'screen_share_original_member_configuration_required');
     const original = member.config as WorkConfig;
     validateWorkConfig(original, this.nodeId);
+    requireValue(this.originalMember === null || sameMember(this.originalMember, original),
+      'screen_share_original_member_configuration_changed');
     const trusted = await new TrustedRuntimeConfig(this.context).load(original);
-    this.liveviewEvent = trusted === null ? '' : trusted.liveviewEvent;
     const primary = trusted === null ? original : trusted.work;
     validateWorkConfig(primary, this.nodeId);
     requireValue(primary.session_id !== this.identity.control_session_id, 'screen_share_distinct_component_required');
-    if (this.primary !== null && !sameConfig(this.primary, primary)) {
-      requireValue(this.executingApproval === null && this.pendingApproval === null,
-        'screen_share_route_changed_during_original_request');
-      this.connected = false; this.sourceInstalled = false; this.sourceLaunchEnabled = false;
-      this.sourceStandingAllowed = false; this.capabilityEpoch = 0;
-    }
-    this.originalMember = { format: original.format, resource_url: original.resource_url, node_id: original.node_id,
-      session_id: original.session_id, mesh_id: original.mesh_id, authority_id: original.authority_id };
-    this.primary = { format: primary.format, resource_url: primary.resource_url, node_id: primary.node_id,
-      session_id: primary.session_id, mesh_id: primary.mesh_id, authority_id: primary.authority_id };
     const control: WorkConfig = { format: primary.format, resource_url: primary.resource_url, node_id: primary.node_id,
       session_id: this.identity.control_session_id, mesh_id: primary.mesh_id, authority_id: primary.authority_id };
+    const routeChanged = this.primary !== null && this.primary.resource_url !== primary.resource_url;
     if (this.engine === null) {
       const raw = this.store.getSync('work_snapshot', '') as string;
       const snapshot = raw.length === 0 ? freshWorkSnapshot(this.nodeId) : JSON.parse(raw) as WorkSnapshot;
@@ -292,10 +288,44 @@ export class ScreenShareRuntime implements WorkHost {
       requireValue(snapshot.config === null || snapshot.config.node_id === control.node_id &&
         snapshot.config.session_id === control.session_id && snapshot.config.mesh_id === control.mesh_id &&
         snapshot.config.authority_id === control.authority_id, 'screen_share_original_component_changed');
-      snapshot.config = control; this.engine = new WorkEngine(snapshot, this); await this.save(snapshot);
-    } else {
-      this.engine.snapshot.config = control; await this.save(this.engine.snapshot);
+      snapshot.config = control; await this.save(snapshot);
+      this.engine = new WorkEngine(snapshot, this);
+    } else if (routeChanged) {
+      const snapshot = this.engine.snapshot;
+      const changed: WorkSnapshot = { format: snapshot.format, node_id: snapshot.node_id, config: control,
+        pending_control: snapshot.pending_control, pending_pull: snapshot.pending_pull, records: snapshot.records };
+      await this.save(changed);
+      this.engine.snapshot.config = control;
     }
+    this.originalMember = original;
+    this.primary = primary;
+    this.liveviewEvent = trusted === null ? '' : trusted.liveviewEvent;
+    this.configuredDataVersion = trusted === null ? 0 : trusted.dataVersion;
+    if (routeChanged) {
+      this.connected = false; this.sourceInstalled = false; this.sourceLaunchEnabled = false;
+      this.sourceStandingAllowed = false; this.capabilityEpoch = 0; this.presenceExpires = 0;
+    }
+  }
+
+  signedDataChanged(version: number): void {
+    this.activeDataVersion = version;
+  }
+
+  private canConfigure(): boolean {
+    return this.foreground() && !this.configuring && !this.ticking && !this.reconcilingMetadata && !this.deciding &&
+      this.pendingApproval === null && this.admissionApproval === null && this.executingApproval === null &&
+      this.activeScope === null && this.stopping === null && !ScreenShareOwner.sourceCloseUnconfirmed();
+  }
+
+  private async refreshSignedRoute(): Promise<void> {
+    if (this.activeDataVersion === null || this.activeDataVersion === this.configuredDataVersion || !this.canConfigure()) { return; }
+    this.configuring = true;
+    try {
+      await this.configure();
+      if (this.error === 'screen_share_signed_route_unconfirmed') { this.error = ''; }
+    }
+    catch (_) { this.error = 'screen_share_signed_route_unconfirmed'; }
+    finally { this.configuring = false; }
   }
 
   private row(operationId: string, capabilityId: string): WorkRecord | undefined {
@@ -350,17 +380,19 @@ export class ScreenShareRuntime implements WorkHost {
   // An explicit gesture resumes a locally paused receiver or enables legacy
   // manual reception. Standing consent is supplied solely by the original Source.
   async receive(): Promise<void> {
-    requireValue(this.foreground() && !this.destroyed && this.pendingApproval === null &&
-      this.admissionApproval === null && this.executingApproval === null && this.stopping === null,
+    requireValue(!this.pulsing && this.canConfigure(),
     'screen_share_owner_foreground_and_quiescent_runtime_required');
     this.observedUnknown.clear();
+    this.configuring = true;
     try {
       await this.configure();
       if (this.receptionPaused) { await this.persist('reception_paused', 'false'); this.receptionPaused = false; }
       this.manualReceiving = !this.sourceStandingAllowed;
       this.state = 'connecting'; this.error = '';
-      this.startPolling(); await this.refreshReceiver();
+      this.startPolling();
     } catch (_) { this.error = 'screen_share_configuration_or_source_unconfirmed'; this.state = 'unconfigured'; }
+    finally { this.configuring = false; }
+    if (this.state === 'connecting') { await this.refreshReceiver(); }
   }
 
   private observe(response: PhoneResponse): void {
@@ -392,9 +424,11 @@ export class ScreenShareRuntime implements WorkHost {
   }
 
   private async pulse(): Promise<void> {
-    if (this.pulsing || this.engine === null || this.primary === null || this.destroyed) { return; }
+    if (this.pulsing || this.configuring || this.engine === null || this.primary === null || this.destroyed) { return; }
     this.pulsing = true;
     try {
+      await this.refreshSignedRoute();
+      if (this.destroyed) { return; }
       if (!this.receptionPaused && (this.foreground() || this.executingApproval?.standing === true)) {
         await this.observeScreenState();
       }
@@ -440,7 +474,8 @@ export class ScreenShareRuntime implements WorkHost {
   }
 
   private async tick(): Promise<void> {
-    if (this.ticking || this.reconcilingMetadata || !this.foreground() || this.engine === null || !this.sourceLive()) { return; }
+    if (this.configuring || this.ticking || this.reconcilingMetadata || !this.foreground() ||
+      this.engine === null || !this.sourceLive()) { return; }
     this.ticking = true;
     try {
       // Cold records are observed/reported through the existing engine only;
@@ -805,7 +840,7 @@ export class ScreenShareRuntime implements WorkHost {
   }
 
   private async reconcileMetadata(): Promise<void> {
-    if (this.reconcilingMetadata || this.ticking || !this.foreground() || this.engine === null) { return; }
+    if (this.configuring || this.reconcilingMetadata || this.ticking || !this.foreground() || this.engine === null) { return; }
     this.reconcilingMetadata = true;
     try {
       for (let index = 0, count = 0; index < this.engine.snapshot.records.length && count < 2 && this.foreground(); index++) {

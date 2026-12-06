@@ -8,6 +8,10 @@ import { MaintenanceApiError, maintenanceErrorCode } from './MaintenanceError';
 import { preferences } from '@kit.ArkData';
 import { SelfMaintenanceClient } from '../selfmaintenance/SelfMaintenanceClient';
 import { WorkSnapshot } from '../core/WorkProtocol';
+import { BackgroundWorkResults } from './BackgroundWorkResults';
+import { BackgroundChatDelivery } from './BackgroundChatDelivery';
+import { MaintenanceReceipt } from './MaintenanceReceipt';
+import { ScheduledWorkspace } from './ScheduledWorkspace';
 
 export interface MaintenanceObservation {
   runtime: string;
@@ -25,11 +29,19 @@ export class MaintenanceSupervisor {
   private running: boolean = false;
   private stopped: boolean = false;
   private self: SelfMaintenanceClient | null = null;
+  private results: BackgroundWorkResults | null = null;
+  private chat: BackgroundChatDelivery | null = null;
+  private receipt: MaintenanceReceipt | null = null;
+  private workspace: ScheduledWorkspace | null = null;
   constructor(context: common.Context) { this.context = context; }
   stop(): void {
     this.stopped = true;
     if (this.coordinator !== null) { this.coordinator.cancel(); }
     if (this.self !== null) { this.self.stop(); }
+    if (this.results !== null) { this.results.stop(); }
+    if (this.chat !== null) { this.chat.stop(); }
+    if (this.receipt !== null) { this.receipt.stop(); }
+    if (this.workspace !== null) { this.workspace.stop(); }
   }
   private async state(): Promise<UpdateState> {
     const db: UpdateDB = await UpdateDB.open(this.context);
@@ -38,6 +50,8 @@ export class MaintenanceSupervisor {
   async runScheduled(): Promise<void> {
     if (this.running) { throw new Error('maintenance_callback_already_running'); }
     this.running = true;
+    const started = Date.now();
+    const deadline = started + 110000;
     const timeout: number = setTimeout((): void => this.stop(), 110000);
     const id: string = util.generateRandomUUID();
     let journal: MaintenanceJournal | null = null;
@@ -46,30 +60,49 @@ export class MaintenanceSupervisor {
       journal = await MaintenanceJournal.open(this.context);
       await journal.begin(id, 'system_work_scheduler'); began = true;
       if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+      this.workspace = new ScheduledWorkspace(this.context);
+      let workspaceState = 'workspace_window_unconfirmed';
+      try { workspaceState = await this.workspace.run(); }
+      catch (_) { /* The work journal retains the original receipt for a later window. */ }
+      this.workspace = null;
+      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
       const before: UpdateState = await this.state();
       this.self = new SelfMaintenanceClient(this.context);
       const selfEnabled: boolean = await this.self.isEnabled();
       const dataEnabled: boolean = before.trust.length > 0 && (JSON.parse(before.trust) as UpdateTrust).enabled;
-      if (!dataEnabled && !selfEnabled) {
-        await journal.finish(id, before.trust.length === 0 ? 'unconfigured' : 'disabled', false,
-          before.active, before.pending.length > 0, 0);
-        return;
+      let queuedSent = 0;
+      let reconciled = 0;
+      if (dataEnabled || selfEnabled) {
+        this.chat = new BackgroundChatDelivery(this.context);
+        try { queuedSent = await this.chat.drain(); }
+        catch (_) { /* The next scheduled window can resume the original queue. */ }
+        this.chat = null;
+        if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+        this.results = new BackgroundWorkResults(this.context);
+        try { reconciled = await this.results.reconcile(journal); }
+        catch (_) { /* The next callback can observe the same receipt. */ }
+        this.results = null;
       }
       let syncState: string = 'ok';
+      let syncError: number = 0;
       // This real path already enforces a 90s deadline, 1MiB total response
       // budget, pinned signature/key/node, exact routes and immutable hashes.
       // It never calls NativeServices, selected files, request.agent or a model.
-      if (dataEnabled) {
-        this.coordinator = new UpdateCoordinator(this.context);
-        try { await this.coordinator.syncSmall(); }
-        catch (error) {
+      if (dataEnabled && !this.stopped) {
+        const remaining = deadline - Date.now() - 5000;
+        if (remaining > 0) {
+          this.coordinator = new UpdateCoordinator(this.context);
+          try { await this.coordinator.syncSmall(null, '', Math.min(90000, remaining)); }
+          catch (error) {
+            syncState = 'unconfirmed';
+            syncError = maintenanceErrorCode(error as Error);
+          }
+        } else {
           syncState = 'unconfirmed';
-          await journal.finish(id, this.stopped ? 'stopped' : 'unconfirmed_old_data_retained', this.stopped,
-            before.active, before.pending.length > 0, maintenanceErrorCode(error as Error));
         }
       }
       const state: UpdateState = await this.state();
-      if (selfEnabled && !this.stopped) {
+      if (selfEnabled && !this.stopped && Date.now() + 5000 < deadline) {
         // The update coordinator released its lease before this separate bounded
         // maintenance opportunity. No model is called for a healthy snapshot.
         const store: preferences.Preferences = preferences.getPreferencesSync(this.context, { name: 'mesh_work_v1' });
@@ -81,9 +114,19 @@ export class MaintenanceSupervisor {
           state: dataEnabled ? syncState : pending > 0 ? 'unconfirmed' : 'ok',
           data_version: state.active, pending_receipts: Math.min(256, pending) });
       }
-      if (syncState === 'ok') { await journal.finish(id, this.stopped ? 'stopped' :
-        state.trust.length === 0 ? 'unconfigured' : state.pending.length > 0 ? 'pending_foreground' : 'check_finished',
-        this.stopped, state.active, state.pending.length > 0, 0); }
+      const workspaceObserved = workspaceState === 'workspace_original_receipt_confirmed' ||
+        workspaceState === 'workspace_original_outcome_unconfirmed';
+      const outcome = this.stopped ? 'stopped' : workspaceObserved ? workspaceState :
+        syncState !== 'ok' ? 'unconfirmed_old_data_retained' : queuedSent > 0 ? 'queued_chat_confirmed' :
+          reconciled > 0 ? 'original_results_confirmed' :
+          state.pending.length > 0 ? 'pending_foreground' : 'check_finished';
+      await journal.finish(id, outcome, this.stopped, state.active, state.pending.length > 0, syncError);
+      const finished = Date.now();
+      if (!this.stopped && finished < deadline) {
+        this.receipt = new MaintenanceReceipt(this.context);
+        try { await this.receipt.report(id, started, finished, state.active, outcome, deadline); }
+        catch (_) { /* Preserve the local run if authority observation did not complete. */ }
+      }
     } catch (error) {
       if (journal !== null && began) {
         await journal.finish(id, this.stopped ? 'stopped' : 'unconfirmed_old_data_retained', this.stopped,
@@ -94,6 +137,10 @@ export class MaintenanceSupervisor {
     } finally {
       this.coordinator = null; this.running = false;
       this.self = null; clearTimeout(timeout);
+      this.results = null;
+      this.chat = null;
+      this.receipt = null;
+      this.workspace = null;
       if (journal !== null) { await journal.close(); }
     }
   }

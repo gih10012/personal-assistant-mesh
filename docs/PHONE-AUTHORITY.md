@@ -67,7 +67,7 @@ python3 -m assistant_mesh.cli --config /PRIVATE/worker.json notify-phone-status 
 
 During a real WorkScheduler callback, the phone can post
 `mesh_phone_maintenance_observe` at its existing `/phone/node` endpoint.
-It uses the original `phone:maintenance` credential and member session, with
+It uses the original `phone:node` credential and member session, with
 the exact callback UUID, start/end times, the installed native version code,
 active signed data version, and a bounded outcome. It sends after recording
 the local result. An identical retry returns the same observation. A delayed
@@ -104,6 +104,20 @@ Observe, reserve, accept, start, and settle all use the original task and
 operation identity. Removing the owner binding stops admission. A missing
 write result remains on the original operation for reconciliation. The kernel
 source is pinned to `e889325` in [harmony-agent-kernel](https://github.com/gih10012/harmony-agent-kernel).
+
+With the signed 0.7.10 client, HarmonyOS WorkScheduler can accept app-owned
+workspace assignments during a bounded background callback. The receiver
+derives the `:workspace-scheduled-v1` session from the original node
+credential. It advertises only the existing workspace capability for up to
+30 seconds and withdraws it after the callback. Foreground presence and the
+original owner, task, authorization and operation IDs are retained. The two
+execution paths use separate on-device journals with a shared process-safe
+workspace lock. Reconciliation uses the original saved operation and receipt.
+
+An authenticated maintenance receipt can report a confirmed original
+workspace receipt or an unconfirmed original outcome. A scheduled callback
+may be delayed by HarmonyOS. This execution window covers app-owned reads
+and atomic writes. GUI control and system permissions use their own paths.
 
 ## Real enrollment window
 

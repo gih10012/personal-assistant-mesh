@@ -61,6 +61,26 @@ The owner must review the original AGC domain/link before signing its config.
 No HAP bytes pass through the config/skill/file updater. Platform installation
 policy remains authoritative, including unavailable channels and user refusal.
 
+For self-hosted designated-device distribution, build the signed HAP with
+the release certificate and the Profile restricted to the original phone.
+Derive the descriptor from that signed HAP, including its SHA-256 and native
+version. Keep the descriptor, package and icon on the same HTTPS domain.
+Generate the descriptor signature with the original PKCS#12 key using
+[`sign-designated-phone-manifest.py`](../../../../../../../deploy/sign-designated-phone-manifest.py).
+The Linux signer accepts a private password file and compares its signature
+with the supplied leaf certificate before writing the descriptor. A disposable
+fixture was accepted by Huawei's verifier in an offline sandbox, which also
+rejected the same descriptor with the package hash changed.
+[Huawei designated-device download format](https://developer.huawei.com/consumer/cn/doc/App/agc-help-internal-test-release-app-0000002260691994/)
+
+The Tokyo HTTPS origin serves the designated-device download route on standard
+TCP 443. Each release uses a private, randomly generated path under
+`/amita/native/`. The route only serves `index.html`, `manifest.json5`,
+`entry.hap` and `app-icon.png`. Publish the four verified files together after
+the Profile and signer are confirmed. The production route passed a public
+HEAD, byte range and full download with a non-installable fixture, which was
+then withdrawn. See [the Nginx include](../../../../../../../deploy/phone-native-downloads.nginx.conf).
+
 Root's release receipt should retain bundle name, app identifier, actual signer
 certificate SHA256, Profile type/expiry and allowed devices, increasing native
 versionCode, compiled artifact size/SHA256 and source commit, and the real

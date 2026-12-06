@@ -1,16 +1,18 @@
 import { common } from '@kit.AbilityKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
-import { http } from '@kit.NetworkKit';
 import { Blob, requireValue } from '../core/Protocol';
 import {
   PhoneResponse, ProviderDispatch, WorkConfig, WorkEngine, WorkHost, WorkRecord, WorkSnapshot,
-  coldResumeWork, freshWorkSnapshot, validateWorkConfig
+  coldResumeWork, freshWorkSnapshot, validateWorkConfig, workspaceAction
 } from '../core/WorkProtocol';
 import { NodeCredential, NodeCredentialStore } from '../security/NodeCredentialStore';
 import { NativeServices } from './NativeServices';
+import { PhoneWorkTransport } from './PhoneWorkTransport';
 import { TrustedRuntimeConfig } from '../update/TrustedRuntimeConfig';
+import { FOREGROUND_WORK_JOURNAL, ownsWork, readWorkJournal, releaseWorkspaceWorkLock, saveWorkJournal,
+  tryWorkspaceWorkLock } from './WorkspaceWorkJournal';
+import { scheduleUpdates } from '../background/Schedule';
 
 interface RegistrationReceipt {
   format: string; operation_id: string; authority_id: string; publication_sha256: string; registry_ref: string;
@@ -42,12 +44,11 @@ export interface WorkTaskStatus {
   remote_state: string; lease_deadline: number;
 }
 
-// The foreground UI owns this loop. WorkScheduler only performs bounded data
-// maintenance; it does not keep this executor resident or extend task leases.
+// The foreground UI owns this loop and its control state.
 export class WorkClient implements WorkHost {
   private native: NativeServices;
-  private store: preferences.Preferences;
   private credentials: NodeCredentialStore = new NodeCredentialStore();
+  private transport: PhoneWorkTransport = new PhoneWorkTransport(this.credentials);
   private engine: WorkEngine | null = null;
   private foreground: boolean = false;
   private closed: boolean = false;
@@ -65,19 +66,25 @@ export class WorkClient implements WorkHost {
   constructor(context: common.UIAbilityContext, native: NativeServices, notify: (status: string) => void) {
     this.context = context;
     this.native = native; this.notify = notify;
-    this.store = preferences.getPreferencesSync(context, { name: 'mesh_work_v1' });
   }
   async initialize(): Promise<void> {
-    const saved: string = this.store.getSync('snapshot', '') as string;
-    const snapshot: WorkSnapshot = saved.length === 0 ? freshWorkSnapshot(this.native.snapshot.node_id) :
-      JSON.parse(saved) as WorkSnapshot;
+    let snapshot = readWorkJournal(this.context, false);
+    if (snapshot === null) {
+      const store = preferences.getPreferencesSync(this.context, { name: FOREGROUND_WORK_JOURNAL });
+      const saved = store.getSync('snapshot', '') as string;
+      snapshot = saved.length === 0 ? freshWorkSnapshot(this.native.snapshot.node_id) : JSON.parse(saved) as WorkSnapshot;
+    }
     coldResumeWork(snapshot, this.native.snapshot.node_id);
     this.engine = new WorkEngine(snapshot, this);
     await this.save(snapshot); this.publish();
     this.timer = setInterval(() => { this.tick(); }, 10000);
+    if (snapshot.config !== null) { scheduleUpdates(this.context, true).catch((): void => {}); }
   }
   async save(snapshot: WorkSnapshot): Promise<void> {
-    this.store.putSync('snapshot', JSON.stringify(snapshot)); await this.store.flush();
+    saveWorkJournal(this.context, false, snapshot);
+    // Compatibility mirror for existing read-only consumers and installed predecessors.
+    const store = preferences.getPreferencesSync(this.context, { name: FOREGROUND_WORK_JOURNAL });
+    store.putSync('snapshot', JSON.stringify(snapshot)); await store.flush();
   }
   id(): string { return util.generateRandomUUID(); }
   now(): number { return Math.floor(Date.now() / 1000); }
@@ -94,27 +101,8 @@ export class WorkClient implements WorkHost {
   }
   async exchange(action: string, args: Object): Promise<PhoneResponse> {
     const config: WorkConfig | null = (this.engine as WorkEngine).snapshot.config;
-    requireValue(config !== null && deviceInfo.sdkApiVersion >= 23, 'mesh_work_secure_transport_required');
-    const pinned: WorkConfig = config as WorkConfig;
-    validateWorkConfig(pinned, this.native.snapshot.node_id);
-    const credential: NodeCredential | null = await this.credentials.load();
-    requireValue(credential !== null && credential.nodeId === pinned.node_id &&
-      (credential.expiresAt === undefined || credential.expiresAt > this.now()) &&
-      credential.scope !== undefined && credential.scope.includes('phone:node'), 'mesh_work_node_credential_required');
-    const request: http.HttpRequest = http.createHttp();
-    try {
-      const response: http.HttpResponse = await request.request(pinned.resource_url, {
-        method: http.RequestMethod.POST,
-        header: { 'Authorization': 'Bearer ' + (credential as NodeCredential).token,
-          'Accept': 'application/json', 'Content-Type': 'application/json' },
-        extraData: JSON.stringify({ action: action, arguments: args }),
-        expectDataType: http.HttpDataType.STRING, connectTimeout: 8000, readTimeout: 8000,
-        usingCache: false, maxLimit: 1048576, maxRedirects: 0
-      });
-      requireValue(response.responseCode === 200 && typeof response.result === 'string' &&
-        (response.result as string).length <= 1048576, 'mesh_work_authority_unavailable');
-      return JSON.parse(response.result as string) as PhoneResponse;
-    } finally { request.destroy(); }
+    requireValue(config !== null, 'mesh_work_secure_transport_required');
+    return this.transport.request(config as WorkConfig, this.native.snapshot.node_id, action, args);
   }
   async bindBootstrap(raw: string): Promise<void> {
     requireValue(this.foreground && !this.busy && raw.length <= 131072 && this.engine !== null,
@@ -153,6 +141,7 @@ export class WorkClient implements WorkHost {
       await this.save((this.engine as WorkEngine).snapshot);
       this.connected = false; this.state.error = ''; this.publish();
     } finally { this.busy = false; }
+    scheduleUpdates(this.context, true).catch((): void => {});
     await this.tick();
   }
   setForeground(value: boolean): void {
@@ -203,6 +192,16 @@ export class WorkClient implements WorkHost {
         policy.capability_id === config.node_id + ':workspace-files-v1' && policy.epoch === 1);
     } catch (_) { this.native.setWorkspaceEnabled(false); }
   }
+  private async runDispatch(engine: WorkEngine, dispatch: ProviderDispatch): Promise<void> {
+    if (!workspaceAction(dispatch.selection?.action ?? '')) { await engine.run(dispatch); return; }
+    const lock = tryWorkspaceWorkLock(this.context);
+    if (lock < 0) { return; }
+    try {
+      const scheduled = readWorkJournal(this.context, true);
+      if (scheduled !== null) { requireValue(scheduled.node_id === engine.snapshot.node_id, 'mesh_work_original_node_required'); }
+      if (!ownsWork(scheduled, dispatch)) { await engine.run(dispatch); }
+    } finally { releaseWorkspaceWorkLock(lock); }
+  }
   async tick(): Promise<void> {
     if (this.busy || this.engine === null || this.engine.snapshot.config === null) { return; }
     this.busy = true;
@@ -242,7 +241,7 @@ export class WorkClient implements WorkHost {
       if (this.foreground && this.native.workCapabilities().length > 0 && this.state.presence_expires_at > this.now()) {
         const dispatch: ProviderDispatch[] = await engine.pull();
         for (let i: number = 0; i < dispatch.length && i < 4 && this.foreground; i++) {
-          try { await engine.run(dispatch[i]); }
+          try { await this.runDispatch(engine, dispatch[i]); }
           catch (error) { this.state.error = 'mesh_work_dispatch_unavailable_original_preserved'; }
         }
       }

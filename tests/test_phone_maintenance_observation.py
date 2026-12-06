@@ -1,4 +1,3 @@
-import hashlib
 import unittest
 
 from assistant_mesh import phone_maintenance_observation as observations
@@ -14,13 +13,16 @@ class ScheduledObservationTests(unittest.TestCase):
         fixture = authority.original
         node = authority.config['nodes'][0]
         args = dict(run_id='80e6b82c-84c6-4b99-aa41-48db2c17aa23', started_at_ms=int(fixture.now * 1000) - 200,
-                    finished_at_ms=int(fixture.now * 1000), native_version_code=1000015,
-                    data_version=2026120601, outcome='check_finished')
+                    finished_at_ms=int(fixture.now * 1000), native_version_code=1000016,
+                    data_version=2026120603, outcome='workspace_original_receipt_confirmed')
+        self.assertNotIn('phone:maintenance', node['scope'])
         with self.assertRaises(PermissionError):
-            authority.call(observations.ACTION, **args)
-        node['scope'].append('phone:maintenance')
-        fixtures.owned(authority.config_path, authority.config)
-        authority.service.reload_installed(hashlib.sha256(authority.config_path.read_bytes()).hexdigest())
+            authority.service.node('unknown-token', {'action': observations.ACTION, 'arguments': args})
+        with self.assertRaises(PermissionError):
+            authority.call('mesh_maintenance_submit')
+        with self.assertRaises(PermissionError):
+            authority.service.node(fixtures.NODE_TOKEN, {'action': observations.ACTION,
+                'arguments': dict(args, session_id=node['node_id'] + ':workspace-scheduled-v1')})
         authority.call('mesh_node_update', control_id='original-member-background', capabilities=[], online=False)
         before = authority.call('mesh_discover')['session']['network']
         count = fixture.row_count('tasks')
@@ -30,7 +32,7 @@ class ScheduledObservationTests(unittest.TestCase):
         fixture.now += 60
         self.assertEqual(receipt, authority.call(observations.ACTION, **args))
         with self.assertRaises(Conflict):
-            authority.call(observations.ACTION, **dict(args, data_version=2026120602))
+            authority.call(observations.ACTION, **dict(args, data_version=2026120604))
         with self.assertRaises(Conflict):
             authority.call(observations.ACTION, **dict(args, run_id='ca87c2e0-493f-43d3-9b60-e6ba5d3d0d10'))
         self.assertEqual(receipt, observations.observe(authority.service, {'node_id': node['node_id']}))

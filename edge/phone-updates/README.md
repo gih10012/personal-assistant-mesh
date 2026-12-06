@@ -86,3 +86,10 @@ After the phone installs this signed data update, the app's managed wireless
 distribution button opens the page for the owner. Both enrolled origins and
 both exact artifact hashes were verified using the original phone credential.
 Phone adoption and the OS-confirmed installation remain part of device acceptance.
+
+Data version `2026120603` keeps the same business route and selects the signed
+0.7.10 package (version code `1000016`). Both enrolled sources serve the same
+artifacts. Tokyo's receiver uses the original node credential to record
+scheduler observations and the original owner binding for workspace work.
+The update link is available through the existing managed distribution page.
+The receiver still needs an observation from the real phone running this version.

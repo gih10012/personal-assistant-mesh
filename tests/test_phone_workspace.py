@@ -4,14 +4,21 @@ import unittest
 from unittest.mock import patch
 
 from assistant_mesh.phone_authority import PhoneAuthority
-from assistant_mesh.phone_workspace import FORMAT, STATUS, SUFFIX, VERIFIER, WRITE
+from assistant_mesh.phone_workspace import FORMAT, SCHEDULED_SUFFIX, STATUS, SUFFIX, VERIFIER, WRITE
 from assistant_mesh.session_nodes import LocalSessionNodes
+from assistant_mesh.store import Conflict
 from tests import test_phone_authority as fixture
 from tests.test_enrollment_relay import owned
 
 
 class PhoneWorkspaceTest(unittest.TestCase):
     def test_authentication_observation_and_original_write_receipt(self):
+        self.workspace_write(scheduled=False)
+
+    def test_scheduled_window_uses_the_original_grant_and_isolates_presence(self):
+        self.workspace_write(scheduled=True)
+
+    def workspace_write(self, scheduled):
         handset = fixture.PhoneAuthorityTests()
         handset.setUp()
         self.addCleanup(handset.tearDown)
@@ -26,7 +33,27 @@ class PhoneWorkspaceTest(unittest.TestCase):
         cap = node['node_id'] + SUFFIX
         self.assertTrue(handset.call(STATUS)['workspace']['enabled'])
         self.assertFalse(f.registry.describe(cap)['available'])
-        handset.call('mesh_connect', control_id='workspace-ready', capabilities=['target', cap])
+        session = node['node_id'] + SCHEDULED_SUFFIX
+
+        def call(action, **args):
+            if not scheduled:
+                return handset.call(action, **args)
+            return handset.service.node(fixture.NODE_TOKEN, {
+                'action': action, 'arguments': dict(args, session_id=session)})
+
+        def report(action, report_id, **args):
+            return call('mesh_work_report', report_id=report_id,
+                        provider={'action': action, 'arguments': args})['provider']
+
+        if scheduled:
+            with self.assertRaises(PermissionError):
+                call('mesh_connect', control_id='scheduled-gui-rejected', capabilities=[cap, 'target'])
+            online = call('mesh_connect', control_id='workspace-ready', capabilities=[cap])['session']
+            self.assertEqual('work-scheduler', online['lifecycle'])
+            self.assertEqual([cap], online['managed_capabilities'])
+            handset.call('mesh_node_update', control_id='foreground-offline', online=False, capabilities=[], agent_state='idle')
+        else:
+            call('mesh_connect', control_id='workspace-ready', capabilities=['target', cap])
         self.assertTrue(f.registry.describe(cap)['available'])
         f.registry.trusted_verifiers |= {VERIFIER}
         f.binding(cap)
@@ -49,14 +76,30 @@ class PhoneWorkspaceTest(unittest.TestCase):
         selection['observations'] = [observation]
         op = 'original-workspace-write'
         f.reserve(operation=op, plan={'target': cap, 'selections': [selection]})
-        pulled = handset.call('mesh_work_pull', pull_id='original-workspace-pull')['dispatch']
+        pulled = call('mesh_work_pull', pull_id='original-workspace-pull')['dispatch']
         self.assertEqual([op], [row['operation_id'] for row in pulled])
         args = {'operation_id': op, 'capability_id': cap, 'receipt_id': 'original-device-write'}
-        accepted = handset.report('accept', epoch=pulled[0]['epoch'], **args)
-        started = handset.report('start', epoch=accepted['epoch'], report_id='first-start', **args)
+        accepted = report('accept', 'original-workspace-accept', epoch=pulled[0]['epoch'], **args)
+        started = report('start', 'first-start', epoch=accepted['epoch'], **args)
         self.assertTrue(started['execute_once'])
-        repeated = handset.report('start', epoch=accepted['epoch'], report_id='same-operation-repeat', **args)
+        repeated = report('start', 'same-operation-repeat', epoch=accepted['epoch'], **args)
         self.assertFalse(repeated['execute_once'])
+        if scheduled:
+            verified = report('result', 'original-workspace-result', result=inputs, **args)
+            evidence = {'resource_quiescent': True, 'result_reference': verified['result_reference'],
+                        'sha256': digest, 'bytes': size, 'adapter_handle': 'harmony-native-v1', 'invocation_nonce': 'once'}
+            completed = report('settle', 'original-workspace-settlement', epoch=started['epoch'],
+                               outcome='completed', evidence=evidence, **args)
+            self.assertEqual('completed', completed['state'])
+            self.assertEqual(args['receipt_id'], completed['receipt_id'])
+            handset.call('mesh_node_update', control_id='foreground-capabilities', capabilities=['target', cap])
+            call('mesh_node_update', control_id='scheduled-finished', capabilities=[], online=False, agent_state='idle')
+            stale = call('mesh_connect', control_id='workspace-ready', capabilities=[cap])['session']
+            self.assertEqual('offline', stale['network']['state'])
+            with self.assertRaises(Conflict):
+                call('mesh_work_pull', pull_id='after-scheduled-finished')
+            self.assertIn(cap, handset.call('mesh_discover')['session']['managed_capabilities'])
+            self.assertTrue(f.registry.describe(cap)['available'])
         policy.unlink()
         self.assertFalse(handset.call(STATUS)['workspace']['enabled'])
-        self.assertEqual('running', f.bridge.inspect(f.actor, op)['state'])
+        self.assertEqual('completed' if scheduled else 'running', f.bridge.inspect(f.actor, op)['state'])

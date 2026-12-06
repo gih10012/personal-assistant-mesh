@@ -1,6 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
 
+export interface ResultCheck { attempted: number; confirmed: boolean; }
+
 export class MaintenanceRun {
   id: string = '';
   trigger: string = '';
@@ -23,6 +25,7 @@ export class MaintenanceJournal {
       name: 'amita_maintenance_v1.db', securityLevel: relationalStore.SecurityLevel.S2
     });
     await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_runs (id TEXT PRIMARY KEY, trigger TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, outcome TEXT NOT NULL, stop_requested INTEGER NOT NULL DEFAULT 0, active_version INTEGER NOT NULL DEFAULT 0, pending INTEGER NOT NULL DEFAULT 0, error_code INTEGER NOT NULL DEFAULT 0)');
+    await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_result_checks (receipt TEXT PRIMARY KEY, attempted INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0)');
     return new MaintenanceJournal(db);
   }
   async begin(id: string, trigger: string): Promise<void> {
@@ -54,6 +57,21 @@ export class MaintenanceJournal {
       }
       return runs;
     } finally { result.close(); }
+  }
+  async resultCheck(receipt: string): Promise<ResultCheck> {
+    const row = await this.db.querySql('SELECT attempted,confirmed FROM maintenance_result_checks WHERE receipt=?', [receipt]);
+    try {
+      return row.goToFirstRow() ? { attempted: row.getLong(0), confirmed: row.getLong(1) === 1 } :
+        { attempted: 0, confirmed: false };
+    } finally { row.close(); }
+  }
+  async attemptResult(receipt: string): Promise<void> {
+    await this.db.executeSql('INSERT OR IGNORE INTO maintenance_result_checks(receipt,attempted) VALUES(?,0)', [receipt]);
+    await this.db.executeSql('UPDATE maintenance_result_checks SET attempted=? WHERE receipt=? AND confirmed=0',
+      [Date.now(), receipt]);
+  }
+  async confirmResult(receipt: string): Promise<void> {
+    await this.db.executeSql('UPDATE maintenance_result_checks SET confirmed=1 WHERE receipt=?', [receipt]);
   }
   async close(): Promise<void> { await this.db.close(); }
 }

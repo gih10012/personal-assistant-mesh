@@ -11,7 +11,8 @@ ROUTE = '/v1/phone/maintenance/observation'
 FORMAT = 'amita-phone-maintenance-observation/1'
 PREFIX = 'amita.phone.maintenance.observation:'
 OUTCOMES = frozenset(('check_finished', 'pending_foreground', 'unconfirmed_old_data_retained',
-                      'original_results_confirmed', 'queued_chat_confirmed'))
+                      'original_results_confirmed', 'queued_chat_confirmed',
+                      'workspace_original_receipt_confirmed', 'workspace_original_outcome_unconfirmed'))
 FIELDS = {'session_id', 'run_id', 'started_at_ms', 'finished_at_ms', 'native_version_code',
           'data_version', 'outcome'}
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -54,7 +55,7 @@ def observe(service, value):
     if not isinstance(value, dict) or set(value) != {'node_id'}:
         raise ValueError('phone_maintenance_observation_lookup_shape')
     node_id = _identifier(value['node_id'], 'phone_node_id')
-    if not any(node['node_id'] == node_id and 'phone:maintenance' in node['scope']
+    if not any(node['node_id'] == node_id and 'phone:node' in node['scope']
                for node in service.installed['nodes']):
         raise PermissionError('phone_maintenance_observation_unknown_node')
     with service.store.transaction() as db:

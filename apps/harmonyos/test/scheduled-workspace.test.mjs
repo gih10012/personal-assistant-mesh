@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import test from 'node:test';
+import { requireValue } from '../entry/src/main/ets/core/Protocol.ts';
+
+registerHooks({ resolve(specifier, context, next) {
+  return next(specifier === './Protocol' ? './Protocol.ts' : specifier, context);
+} });
+const work = await import('../entry/src/main/ets/core/WorkProtocol.ts');
+
+function load(file, name, host) {
+  const source = readFileSync(new URL('../entry/src/main/ets/' + file, import.meta.url), 'utf8')
+    .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/^export (default )?/gm, '');
+  return new Function(...Object.keys(host), stripTypeScriptTypes(source) + `\nreturn ${name};`)(...Object.values(host));
+}
+
+test('system callback settles the new workspace write and leaves a foreground unknown operation fenced', async () => {
+  const node = 'scheduled-phone';
+  const cap = node + ':workspace-files-v1';
+  const session = node + ':workspace-scheduled-v1';
+  const original = { format: 'mesh-phone-client/1', resource_url: 'https://mesh.example.test/phone/node',
+    node_id: node, session_id: 'original-owner-session', mesh_id: 'mesh', authority_id: 'authority' };
+  const blob = body => ({ bytes: Buffer.byteLength(body), base64: Buffer.from(body).toString('base64'),
+    sha256: createHash('sha256').update(body).digest('hex') });
+  const path = 'inbox.txt';
+  const dispatch = { operation_id: 'scheduled-original', capability_id: cap, provider: 'node:' + node,
+    state: 'pending', epoch: 1, receipt_id: null, task_id: 'task', task_epoch: 7, deadline: 1090,
+    selection: { capability_id: cap, epoch: 1, action: 'file.write.workspace',
+      scope: { task_id: 'task', task_epoch: 7, path }, workload: { input: blob('assigned'), path } } };
+  const fenced = { ...dispatch, operation_id: 'foreground-unconfirmed' };
+  const foreground = work.freshWorkSnapshot(node);
+  foreground.config = original;
+  foreground.records.push({ operation_id: fenced.operation_id, capability_id: cap, state: 'unknown',
+    task_id: 'task', task_epoch: 7, receipt_id: 'original-foreground-receipt' });
+  const expectedForeground = structuredClone(foreground);
+  let remote = structuredClone(dispatch);
+  let scheduled = null;
+  let locked = false;
+  let now = 1000000;
+  let sequence = 0;
+  let executions = 0;
+  let localRun;
+  let finish;
+  const done = new Promise(resolve => { finish = resolve; });
+  const base = fields => ({ format: 'mesh-interactive-node/1', mesh_id: 'mesh', ...fields });
+  const presence = [];
+  const result = blob('write verified');
+  class Transport {
+    stop() {}
+    async request(_config, nodeId, action, args) {
+      assert.equal(nodeId, node);
+      if (action === 'mesh_phone_workspace_status') {
+        assert.equal(args.session_id, original.session_id);
+        return base({ workspace: { format: 'amita-phone-workspace/1', enabled: true, capability_id: cap, epoch: 1 } });
+      }
+      assert.equal(args.session_id, session);
+      if (action === 'mesh_connect' || action === 'mesh_node_update') {
+        presence.push(args);
+        assert.deepEqual(args.capabilities, args.online ? [cap] : []);
+        return base({ session: { session_id: session, node_id: node, network: {
+          state: args.online ? 'online' : 'offline', expires_at: now / 1000 + 30 } } });
+      }
+      if (action === 'mesh_work_pull') {
+        return base({ dispatch: [fenced, ...(remote.state === 'pending' ? [dispatch] : [])] });
+      }
+      assert.equal(action, 'mesh_work_report');
+      const command = args.provider;
+      assert.equal(command.arguments.operation_id, dispatch.operation_id);
+      if (command.action === 'inspect') {
+        return base({ provider: { operation_id: dispatch.operation_id, task_id: dispatch.task_id, task_epoch: 7,
+          plan: { selections: [dispatch.selection] }, dispatch: [remote] } });
+      }
+      assert.equal(args.report_id, command.arguments.receipt_id + ':' + command.action);
+      if (command.action === 'accept') {
+        remote = { ...remote, state: 'accepted', epoch: 2, receipt_id: command.arguments.receipt_id };
+      } else if (command.action === 'start') {
+        remote = { ...remote, state: 'running', epoch: 3, execute_once: true };
+      } else if (command.action === 'result') {
+        assert.deepEqual(command.arguments.result, result);
+        return base({ provider: { result_reference: 'phone-result:' + result.sha256, ...result } });
+      } else {
+        assert.equal(command.action, 'settle');
+        assert.equal(command.arguments.evidence.invocation_nonce, scheduled.records[0].invocation_nonce);
+        remote = { ...remote, state: 'completed', epoch: 4,
+          settlement: { outcome: 'completed', evidence: command.arguments.evidence } };
+      }
+      return base({ provider: remote });
+    }
+  }
+  const util = { generateRandomUUID: () => 'sequence-' + ++sequence };
+  const timer = (callback, delay) => {
+    if (delay < 10000) { now += delay; callback(); }
+    return ++sequence;
+  };
+  const ScheduledWorkspace = load('maintenance/ScheduledWorkspace.ets', 'ScheduledWorkspace', {
+    ...work, requireValue, util, PhoneWorkTransport: Transport, Date: { now: () => now }, setTimeout: timer,
+    NodeCredentialStore: class {}, TrustedRuntimeConfig: class { async load() { return null; } },
+    WORKSPACE_PERMISSION: 'owner-workspace-v1',
+    readWorkJournal: (_, background) => structuredClone(background ? scheduled : foreground),
+    saveWorkJournal: (_, background, value) => { assert.equal(background, true); scheduled = structuredClone(value); },
+    tryWorkspaceWorkLock: () => { assert.equal(locked, false); locked = true; return 4; },
+    releaseWorkspaceWorkLock: fd => { assert.equal(fd, 4); locked = false; },
+    ownsWork: (snapshot, incoming) => snapshot.records.some(row => row.operation_id === incoming.operation_id &&
+      row.capability_id === incoming.capability_id),
+    executeWorkspaceFiles: async (_, id, value, allowed) => {
+      assert.equal(locked, true); assert.equal(id, node); assert.equal(allowed(), true);
+      assert.equal(value.selection.workload.path, path);
+      assert.equal(scheduled.records[0].state, 'attempted');
+      assert.equal(scheduled.records[0].receipt_id, remote.receipt_id);
+      executions++;
+      return result;
+    }
+  });
+  const MaintenanceSupervisor = load('maintenance/MaintenanceSupervisor.ets', 'MaintenanceSupervisor', {
+    util, ScheduledWorkspace, setTimeout: timer, clearTimeout: () => {}, Date: { now: () => now },
+    MaintenanceJournal: { open: async () => ({ begin: async (_, trigger) => assert.equal(trigger, 'system_work_scheduler'),
+      finish: async (id, outcome) => { localRun = { id, outcome }; }, close: async () => {} }) },
+    UpdateDB: { open: async () => ({ state: async () => ({ trust: '', active: 0, pending: '' }), close: async () => {} }) },
+    SelfMaintenanceClient: class { async isEnabled() { return false; } },
+    MaintenanceReceipt: class {
+      async report(id, started, finished, version, outcome) {
+        finish({ id, started, finished, version, outcome });
+      }
+    }
+  });
+  const Callback = load('maintenance/AmitaMaintenanceWork.ets', 'AmitaMaintenanceWork', {
+    WorkSchedulerExtensionAbility: class { context = {}; }, UPDATE_WORK_ID: 3101, MaintenanceSupervisor
+  });
+  const extension = new Callback();
+  extension.onWorkStart({ workId: 3101 });
+  const reported = await done;
+  assert.equal(reported.outcome, 'workspace_original_receipt_confirmed');
+  assert.deepEqual(localRun, { id: reported.id, outcome: reported.outcome });
+  assert.equal(reported.started, 1000000);
+  assert.equal(reported.finished, now);
+  assert.equal(reported.version, 0);
+  assert.equal(locked, false);
+  assert.equal(executions, 1);
+  assert.equal(remote.state, 'completed');
+  assert.equal(scheduled.records[0].receipt_id, remote.receipt_id);
+  assert.deepEqual(foreground, expectedForeground);
+  assert.deepEqual(presence.map(item => item.online), [true, false]);
+});

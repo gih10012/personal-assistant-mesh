@@ -198,6 +198,30 @@ test('result and settlement ACK losses reconcile original bytes without reexecut
   }
 });
 
+test('background settles a durably acknowledged result without sending bytes or touching the local work journal', async () => {
+  const f = fixture();
+  const exchange = f.host.exchange;
+  f.host.exchange = async (action, args) => {
+    if (args.provider?.action === 'settle') throw new Error('connection went offline after result ACK');
+    return exchange(action, args);
+  };
+  const row = await f.engine.run(f.pending);
+  assert.equal(row.state, 'settlement_pending');
+  const saved = clone(row);
+  f.host.exchange = exchange;
+  f.host.save = async () => assert.fail('background must not write the foreground journal');
+  f.setAllowed(false);
+  const before = f.calls.length;
+  await f.engine.settleAcknowledgedResult(row);
+  await f.engine.settleAcknowledgedResult(row);
+  assert.deepEqual(f.calls.slice(before).map(call => call.args.provider.action), ['inspect', 'settle', 'inspect']);
+  assert.equal(f.calls[before + 1].args.report_id, row.receipt_id + ':settle');
+  assert.equal(f.remote.state, 'completed');
+  assert.equal(f.invocations, 1);
+  assert.deepEqual(row, saved);
+  await assert.rejects(f.engine.settleAcknowledgedResult({ ...row, result_reference: '' }), /acknowledged_result_required/);
+});
+
 test('permission withdrawal during admission prevents invocation; buffered file cannot borrow a new grant', async () => {
   const f = fixture(); f.revokeAt('start'); const row = await f.engine.run(f.pending);
   assert.equal(row.state, 'unknown'); assert.equal(f.invocations, 0);

@@ -374,6 +374,8 @@ class PhoneAuthority:
                 'subject': node['subject'], 'scopes': ['tasks:read', 'tasks:submit']}
 
     def _presence(self, db, node, *, live=False, capability=None):
+        if node.get('_workspace_scheduled'):
+            return self.workspace.scheduled_presence(db, node, live=live, capability=capability)
         if node.get('_control_service'):
             return self.control.presence(db, node, live=live, capability=capability)
         row = self.sessions._session(db, self._binding(node), node['session_id'], live=live)
@@ -384,6 +386,8 @@ class PhoneAuthority:
         return row
 
     def _presence_view(self, node, row):
+        if node.get('_workspace_scheduled'):
+            return self.workspace.scheduled_view(node, row)
         return self.control.view(node, row) if node.get('_control_service') else self.sessions._session_view(row)
 
     def node(self, token, envelope):
@@ -395,7 +399,7 @@ class PhoneAuthority:
         if isinstance(envelope, dict) and envelope.get('action') == phone_maintenance_observation.ACTION:
             if set(envelope) != {'action', 'arguments'}:
                 raise ValueError('invalid_phone_request')
-            node = self.principal(token, 'phone:maintenance')
+            node = self.principal(token, 'phone:node')
             return phone_maintenance_observation.report(self, node, envelope['arguments'])
         if isinstance(envelope, dict) and envelope.get('action') in (
                 'mesh_maintenance_submit', 'mesh_maintenance_status', 'mesh_maintenance_result'):
@@ -432,8 +436,9 @@ class PhoneAuthority:
         action, value = TOOLS.get(envelope['action']), envelope['arguments']
         if action is None or not isinstance(value, dict):
             raise PermissionError('phone_session_binding_required')
-        node = self.control.select(node, value.get('session_id'))
-        if not node.get('_control_service'):
+        scheduled = self.workspace.select_scheduled(node, value.get('session_id'))
+        node = scheduled if scheduled is not None else self.control.select(node, value.get('session_id'))
+        if scheduled is None and not node.get('_control_service'):
             original = node
             node = dict(node, capabilities=self.workspace.capabilities(original, installed=True))
             if action in ('connect', 'node_update') and set(value.get('capabilities', [])) - set(
@@ -441,6 +446,10 @@ class PhoneAuthority:
                 raise PermissionError('phone_session_capability_scope_required')
         with self.lock:
             if action in ('connect', 'node_update', 'discover'):
+                if scheduled is not None:
+                    if action == 'discover':
+                        raise PermissionError('phone_workspace_scheduled_route_required')
+                    return self.workspace.scheduled_control(node, action, value)
                 if node.get('_control_service'):
                     if action != 'discover':
                         return self.control.control(node, action, value)
@@ -555,7 +564,7 @@ class PhoneAuthority:
         elif capability_id == self.workspace.identity(node):
             allocation = self.api.allocations._allocation(db, operation_id)
             selection = next(s for s in json.loads(allocation['plan'])['selections'] if s['capability_id'] == capability_id)
-            self.workspace.validate_dispatch(db, node, allocation, selection)
+            self.workspace.validate_dispatch(db, self.workspace.owner_session(node), allocation, selection)
 
     def _provider(self, node, provider):
         if not isinstance(provider, dict) or set(provider) != {'action', 'arguments'}:
@@ -581,6 +590,8 @@ class PhoneAuthority:
             allocations._dispatch(db, args['operation_id'], args['capability_id'], actor)
             if action in ('accept', 'start'):
                 admission(db)
+            if action == 'result' and node.get('_workspace_scheduled'):
+                self._validate_installed_dispatch(db, node, args['operation_id'], args['capability_id'])
         if action == 'inspect':
             result = allocations.inspect(actor, args['operation_id'])
             # An operation can include several providers/sessions. Return only

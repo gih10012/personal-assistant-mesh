@@ -2,8 +2,8 @@ import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { NodeCredential, NodeCredentialStore } from '../security/NodeCredentialStore';
-import { Artifact, BACKGROUND_BYTES, DataManifest, ManifestEnvelope, SMALL_ARTIFACT_BYTES, UpdateTrust,
-  requireUpdate, validateTrust } from './Manifest';
+import { Artifact, BACKGROUND_BYTES, DataManifest, SMALL_ARTIFACT_BYTES, UpdateTrust,
+  manifestRoutes, requireUpdate, sameRelease, validateTrust } from './Manifest';
 import { UpdateDB, UpdateState } from './UpdateDB';
 import { UpdateFiles } from './UpdateFiles';
 import { verifyEnvelope } from './UpdateCrypto';
@@ -48,6 +48,17 @@ export class UpdateCoordinator {
       if (this.activeRequest === transport) { this.activeRequest = null; }
     }
   }
+  private async fetchManifest(trust: UpdateTrust, credential: NodeCredential): Promise<Uint8Array> {
+    const routes: string[] = manifestRoutes(trust);
+    for (let index: number = 0; index < routes.length; index++) {
+      try { return await this.get(routes[index], credential, 65536); }
+      catch (error) {
+        this.available();
+        if (index === routes.length - 1) { throw error as Error; }
+      }
+    }
+    throw new Error('update_manifest_routes_invalid');
+  }
   // Trusted in-process callers may reuse their existing update/self-maintenance
   // lease. No wire request supplies these objects or an owner string.
   async syncSmall(heldDB: UpdateDB | null = null, heldOwner: string = '', budgetMs: number = 90000,
@@ -70,17 +81,18 @@ export class UpdateCoordinator {
       validateTrust(trust, (credential as NodeCredential).nodeId);
       if (!trust.enabled) { return; }
       await db.checked(owner);
-      const bytes: Uint8Array = await this.get(trust.manifest_url, credential as NodeCredential, 65536);
+      const bytes: Uint8Array = await this.fetchManifest(trust, credential as NodeCredential);
       const raw: string = new util.TextDecoder('utf-8', { fatal: true }).decodeToString(bytes);
       const manifest: DataManifest = await verifyEnvelope(raw, trust, state.highest);
       if (manifest.version === state.active) {
-        requireUpdate(this.samePayload(raw, state.active_json), 'update_version_equivocation');
+        const active: DataManifest = await verifyEnvelope(state.active_json, trust, 0, true);
+        requireUpdate(sameRelease(manifest, active), 'update_version_equivocation');
         return;
       }
       if (state.pending.length > 0) {
         const pending: DataManifest = await verifyEnvelope(state.pending, trust, state.highest);
         requireUpdate(manifest.version >= pending.version &&
-          (manifest.version !== pending.version || this.samePayload(raw, state.pending)), 'update_pending_version_changed');
+          (manifest.version !== pending.version || sameRelease(manifest, pending)), 'update_pending_version_changed');
       }
       if (manifest.version === state.highest && state.active < state.highest) {
         // Explicit local rollback remains in force until a strictly newer version.
@@ -109,9 +121,6 @@ export class UpdateCoordinator {
         await db.close();
       }
     }
-  }
-  private samePayload(left: string, right: string): boolean {
-    return right.length > 0 && (JSON.parse(left) as ManifestEnvelope).payload === (JSON.parse(right) as ManifestEnvelope).payload;
   }
   async activateIfComplete(db: UpdateDB, owner: string, raw: string, manifest: DataManifest, files: UpdateFiles): Promise<boolean> {
     for (let index: number = 0; index < manifest.artifacts.length; index++) {

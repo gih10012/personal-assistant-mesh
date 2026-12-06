@@ -44,7 +44,11 @@ export default class EntryAbility extends UIAbility {
   }
   private async publish(): Promise<void> {
     if (this.maintenance !== null) {
-      try { AppStorage.setOrCreate<string>('meshUpdateStatus', JSON.stringify(await this.maintenance.status())); }
+      try {
+        const status = await this.maintenance.status();
+        this.shareRuntime?.signedDataChanged(status.activeVersion);
+        AppStorage.setOrCreate<string>('meshUpdateStatus', JSON.stringify(status));
+      }
       catch (_) { AppStorage.setOrCreate<string>('meshUpdateStatus', '{"state":"unavailable"}'); }
     }
   }
