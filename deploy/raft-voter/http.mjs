@@ -92,6 +92,7 @@ export async function handle(driver, request) {
   }
   need(exact(value, keys), 'management_fields');
   if (value.action === 'status') return driver.inspect();
+  if (value.action === 'compact') return driver.compact();
   if (value.action === 'enable' || value.action === 'disable') return driver.enable(value.action === 'enable');
   throw new Error('raft_voter_management_action');
 }

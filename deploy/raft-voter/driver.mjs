@@ -1,6 +1,7 @@
-import { bytes, encode64, entry, exact, hardState, isOwnerCommand, MEMBERS, message, MSG_HEARTBEAT, need, OWNER_ROLES, parseProposal, proposeWire, safe, withCommit } from './codec.mjs';
+import { bytes, encode64, entry, exact, hardState, isOwnerCommand, MEMBERS, message, MSG_HEARTBEAT, need, parseProposal, proposeWire, safe, snapshot, withCommit } from './codec.mjs';
 import { acknowledgement, envelope, exchangeRequest, peerMode, validAck, validateConfig, verify, verifyExchange } from './protocol.mjs';
-import { applyOwner, canonical, contentHash, originalReceipt, ownerRequestError, receiptMatches, recordReceipt } from './owner-fsm.mjs';
+import { applyProposal, contentHash, originalReceipt, ownerRequestError, receiptMatches } from './owner-fsm.mjs';
+import { checkpointData, installAppliedState, readCheckpoint, restoreCheckpoint, verifyAppliedState, verifyCheckpointPrefix } from './snapshot.mjs';
 
 const MAX_ENTRIES = 2048, MAX_LOG_BYTES = 1024 * 1024, MAX_OUTBOX = 256, MAX_STATE_BYTES = 4 * 1024 * 1024;
 const DAY_ROWS = 90000, DAY_EVENTS = 90000, REPLAY_WINDOW = 64;
@@ -16,48 +17,18 @@ function fresh(config) {
 function validateStable(stable) {
   need(exact(stable, ['hard_state', 'entries', 'snapshot', 'applied']) && Array.isArray(stable.entries) &&
     stable.entries.length <= MAX_ENTRIES && safe(stable.applied) === stable.applied, 'stable_shape');
-  bytes(stable.hard_state); bytes(stable.snapshot);
-  // This artifact cannot export/install our digest FSM snapshots or compact.
-  // Preserve a received snapshot in a hold; never guess its application state.
-  need(stable.snapshot.length === 0, 'snapshot_requires_qualified_port_export');
+  const base = bytes(stable.snapshot).length ? snapshot(stable.snapshot) : { index: 0, term: 0 };
   const hs = hardState(stable.hard_state);
-  need(hs.vote === 0 || MEMBERS.includes(hs.vote), 'static_vote_member');
-  let previous = 0, size = 0, appliedOwner = false;
+  need(hs.vote === 0 || (hs.term > 0 && MEMBERS.includes(hs.vote)), 'static_vote_member');
+  let previous = base.index, term = base.term, size = 0;
   for (const wire of stable.entries) {
     const record = entry(wire); size += wire.length;
-    need(record.index === previous + 1 && record.term <= hs.term, 'contiguous_bound_log');
-    previous = record.index;
-    if (record.index <= stable.applied && isOwnerCommand(record.proposal)) appliedOwner = true;
+    need(record.index === previous + 1 && record.term > 0 && record.term >= term, 'contiguous_bound_log');
+    previous = record.index; term = record.term;
   }
-  need(size <= MAX_LOG_BYTES && stable.applied <= hs.commit && hs.commit <= previous, 'stable_commit_applied_bounds');
-  return appliedOwner;
-}
-
-async function applyProposal(state, record) {
-  const proposal = record.proposal;
-  if (!proposal) return;
-  if (isOwnerCommand(proposal)) return applyOwner(state, proposal, record);
-  const previous = originalReceipt(state.receipts, proposal.operation_id);
-  if (previous) {
-    // The original typed request already owns this ID. A later opaque entry
-    // can neither overwrite that receipt nor stop unrelated typed transfers.
-    if (previous.format === undefined && previous.digest !== proposal.digest) return 'original_operation_digest_conflict';
-  } else recordReceipt(state.receipts, proposal.operation_id, { digest: proposal.digest, index: record.index, term: record.term });
-}
-
-async function verifyOwnerRestore(state, appliedOwner) {
-  if (!appliedOwner && state.replica_writer_reservation == null && OWNER_ROLES.every(role => state[role] == null) &&
-    !Object.values(state.receipts).some(r => r.format)) return;
-  // The pinned host retains the entire bounded log. A missing FSM row or
-  // receipt at an already-applied index must never be treated as virgin state.
-  const replay = { binding: state.binding, receipts: {} };
-  for (const wire of state.stable.entries.slice(0, state.stable.applied)) {
-    const reason = await applyProposal(replay, entry(wire));
-    need(!reason, reason);
-  }
-  need(OWNER_ROLES.every(role => canonical(replay[role] ?? null) === canonical(state[role] ?? null)) &&
-    replay.replica_writer_reservation === state.replica_writer_reservation &&
-    canonical(replay.receipts) === canonical(state.receipts), 'original_applied_owner_state_required');
+  need(size <= MAX_LOG_BYTES && term <= hs.term && base.index <= stable.applied &&
+    stable.applied <= hs.commit && hs.commit <= previous, 'stable_commit_applied_bounds');
+  return base.index;
 }
 
 export async function verifyHeldOutbox(state, config) {
@@ -65,8 +36,8 @@ export async function verifyHeldOutbox(state, config) {
     state.hold === 'durable_outbox_budget' && typeof state.enabled === 'boolean' &&
     Array.isArray(state.outbox) && state.outbox.length > MAX_OUTBOX && state.outbox.length <= MAX_OUTBOX + 16 &&
     JSON.stringify(state).length <= MAX_STATE_BYTES, 'original_bounded_outbox_hold_required');
-  const appliedOwner = validateStable(state.stable);
-  await verifyOwnerRestore(state, appliedOwner);
+  validateStable(state.stable);
+  await verifyAppliedState(state);
   return MAX_OUTBOX - 32;
 }
 
@@ -82,16 +53,20 @@ export class VoterDriver {
     const result = this.tail.then(() => { need(!this.dead, 'core_closed_reconstruct_required'); return action(); });
     this.tail = result.catch(() => {}); return result;
   }
+  snapshotCapable() {
+    return typeof this.Voter.prototype.prepare_compaction === 'function' && typeof this.Voter.prototype.compacted === 'function';
+  }
   async start() {
     return this.serial(async () => {
       this.state = await this.store.read() ?? fresh(this.config);
       need(this.state.format === 'amita-raft-host-state/1' && same(this.state.binding, binding(this.config)), 'original_group_member_binding');
-      const appliedOwner = validateStable(this.state.stable);
+      need(!this.state.stable.snapshot.length || this.snapshotCapable(), 'snapshot_requires_qualified_port_export');
+      validateStable(this.state.stable);
       need(Array.isArray(this.state.outbox) && this.state.outbox.length <= MAX_OUTBOX &&
         typeof this.state.enabled === 'boolean' && Object.keys(this.state.receipts).length <= MAX_ENTRIES,
       'bounded_original_state');
       need(!this.state.hold, `retained_hold_${this.state.hold}`);
-      await verifyOwnerRestore(this.state, appliedOwner);
+      await verifyAppliedState(this.state);
       this.durable = clone(this.state);
       this.core = new this.Voter(this.config.member, JSON.stringify(this.state.stable));
       if (await this.stopExpired()) return this.status();
@@ -110,6 +85,7 @@ export class VoterDriver {
   }
   event() { this.quota(); this.state.quota.events++; }
   async save() {
+    need(Object.keys(this.state.receipts).length <= MAX_ENTRIES, 'original_receipt_capacity');
     this.quota(); this.state.quota.rows++;
     need(JSON.stringify(this.state).length <= MAX_STATE_BYTES, 'state_budget_hold');
     try {
@@ -172,11 +148,20 @@ export class VoterDriver {
       if (event) this.state.pending = clone(event);
       const before = JSON.stringify(this.state.stable);
       if (ready.hard_state !== null) this.state.stable.hard_state = [...bytes(ready.hard_state)];
+      let installed = null;
       if (ready.snapshot !== null && bytes(ready.snapshot).length) {
-        // A nonempty snapshot is retained durably before any acknowledgement,
-        // but cannot release network messages without a qualified FSM restore.
+        if (!this.snapshotCapable()) {
+          this.state.stable.snapshot = [...bytes(ready.snapshot)];
+          return this.hold('snapshot_requires_qualified_port_export');
+        }
+        const checkpoint = readCheckpoint(ready.snapshot, this.state.binding);
+        need(checkpoint.index > this.state.stable.applied, 'snapshot_applied_regression');
+        verifyCheckpointPrefix(this.state, checkpoint);
+        const replay = await restoreCheckpoint(this.state.binding, checkpoint);
+        installAppliedState(this.state, replay);
         this.state.stable.snapshot = [...bytes(ready.snapshot)];
-        return this.hold('snapshot_requires_qualified_port_export');
+        this.state.stable.entries = [];
+        this.state.stable.applied = installed = checkpoint.index;
       }
       if (ready.entries.length) {
         const records = ready.entries.map(wire => ({ wire: [...bytes(wire)], parsed: entry(wire) }));
@@ -187,7 +172,7 @@ export class VoterDriver {
       }
       // Save actual HardState/log/snapshot before acknowledging Ready. Empty
       // Ready storage batches need no extra SQL write; messages still wait below.
-      validateStable(this.state.stable);
+      const base = validateStable(this.state.stable);
       if (JSON.stringify(this.state.stable) !== before) await this.save();
       const applied = JSON.parse(this.core.persisted(BigInt(ready.sequence)));
       need(Array.isArray(applied.committed) && Array.isArray(applied.messages), 'applied_shape');
@@ -195,11 +180,11 @@ export class VoterDriver {
         const index = safe(applied.commit_index);
         this.state.stable.hard_state = withCommit(this.state.stable.hard_state, index);
       }
-      let last = null;
+      let last = installed;
       for (const wire of applied.committed) {
         const record = entry(wire);
         need(record.index === this.state.stable.applied + 1 &&
-          same([...bytes(wire)], this.state.stable.entries[record.index - 1]), 'original_committed_entry');
+          same([...bytes(wire)], this.state.stable.entries[record.index - base - 1]), 'original_committed_entry');
         const reason = await applyProposal(this.state, record);
         if (reason) return this.hold(reason);
         // Empty leader/no-op entries advance applied too, atomically with FSM.
@@ -245,6 +230,11 @@ export class VoterDriver {
   // ACK deletion into the same durable save as receive (or the idle event).
   async deliver(from, packet, verified, ack) {
     need(this.state.enabled && !this.expired(), 'voter_disabled');
+    if (verified?.header.snapshot) {
+      need(this.snapshotCapable(), 'snapshot_requires_qualified_port_export');
+      const checkpoint = readCheckpoint(verified.header.snapshot, this.state.binding);
+      verifyCheckpointPrefix(this.state, checkpoint);
+    }
     const list = this.state.received[from], last = list.at(-1)?.sequence ?? 0;
     const head = this.state.outbox.find(row => row.to === from);
     if (ack) need(ack.sequence <= (head?.sequence ?? this.state.next[from]), 'ack_beyond_original_head');
@@ -323,9 +313,31 @@ export class VoterDriver {
       }
       const old = originalReceipt(this.state.receipts, proposal.operation_id);
       if (old) { need(receiptMatches(old, proposal, requestHash), 'original_operation_digest_conflict'); return clone(old); }
+      need(Object.keys(this.state.receipts).length < MAX_ENTRIES - 32, 'original_receipt_capacity');
       need(this.state.stable.entries.length < MAX_ENTRIES - 32, 'log_capacity_hold_no_compaction');
       await this.process({ kind: 'proposal', wire: [...proposeWire(this.config.member, proposal)] });
       return { status: 'submitted_not_commit_receipt', operation_id: proposal.operation_id };
+    });
+  }
+  async compact() {
+    return this.serial(async () => {
+      need(this.snapshotCapable() && !this.expired() && this.state.pending === null, 'idle_snapshot_candidate_required');
+      await verifyAppliedState(this.state);
+      const data = checkpointData(this.state), index = this.state.stable.applied;
+      try {
+        const batch = JSON.parse(this.core.prepare_compaction(BigInt(index), data));
+        const sequence = safe(batch.sequence), wire = [...bytes(batch.snapshot)];
+        const prepared = snapshot(wire);
+        need(sequence > 0 && prepared.index === index && same([...prepared.data], [...data]), 'original_compaction_batch');
+        this.state.stable.snapshot = wire;
+        this.state.stable.entries = this.state.stable.entries.filter(item => entry(item).index > index);
+        validateStable(this.state.stable);
+        await this.save();
+        this.core.compacted(BigInt(sequence));
+        return { applied: index, retained_entries: this.state.stable.entries.length, snapshot_bytes: wire.length };
+      } catch (error) {
+        this.closeCore(); throw error;
+      }
     });
   }
   async enable(value) {

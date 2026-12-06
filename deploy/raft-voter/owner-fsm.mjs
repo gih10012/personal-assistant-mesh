@@ -96,3 +96,15 @@ export async function applyOwner(state, command, record) {
   if (reason) receipt.reason = reason;
   recordReceipt(state.receipts, command.operation_id, receipt);
 }
+
+export async function applyProposal(state, record) {
+  const proposal = record.proposal;
+  if (!proposal) return;
+  if (isOwnerCommand(proposal)) return applyOwner(state, proposal, record);
+  const previous = originalReceipt(state.receipts, proposal.operation_id);
+  if (previous) {
+    // The original typed request already owns this ID. A later opaque entry
+    // can neither overwrite that receipt nor stop unrelated typed transfers.
+    if (previous.format === undefined && previous.digest !== proposal.digest) return 'original_operation_digest_conflict';
+  } else recordReceipt(state.receipts, proposal.operation_id, { digest: proposal.digest, index: record.index, term: record.term });
+}

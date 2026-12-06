@@ -5,10 +5,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { OAUTH_TRANSFER, OWNER_TRANSFER, REPLICA_RESERVE, REPLICA_SETTLE } from './codec.mjs';
+import { decode64, entry, message, OAUTH_TRANSFER, OWNER_TRANSFER, REPLICA_RESERVE, REPLICA_SETTLE } from './codec.mjs';
 import { VoterDriver, flusher } from './driver.mjs';
 import { authenticatedForward, handle } from './http.mjs';
-import { loadNodeVoter, pins } from './loader-node.mjs';
+import { loadNodeVoter, loadSnapshotCandidate, pins } from './loader-node.mjs';
+import { validAck } from './protocol.mjs';
 import { FileStore, sqliteStore } from './storage-node.mjs';
 
 // Independent producer for the public canonical JSON checkpoint contract.
@@ -41,11 +42,13 @@ function oauthTransfer(operation_id, previous, source, target) {
 test('controlled owner transfer survives interruption at durable apply', async t => {
   process.umask(0o077);
   const artifact = process.env.AMITA_RAFT_ARTIFACT ?? join(dirname(fileURLToPath(import.meta.url)), 'artifact');
-  const Voter = await loadNodeVoter(artifact);
+  const snapshotArtifact = process.env.AMITA_RAFT_SNAPSHOT_ARTIFACT;
+  const Voter = snapshotArtifact ? await loadSnapshotCandidate(snapshotArtifact) : await loadNodeVoter(artifact);
   const directory = mkdtempSync(join(tmpdir(), 'amita-owner-'));
   const members = [1, 2], drivers = new Map(), flushers = new Map();
   const operatorKey = digit(10), ownerKey = digit(11);
   let now = 1800000000000, interrupt = null, interrupted = null;
+  let failSnapshotSave = null, captureSnapshot = false, snapshotPacket;
   async function open(id) {
     const peers = [1, 2, 3].filter(other => other !== id);
     const config = { group, scope, member: id, operator_key: operatorKey, owner_command_key: ownerKey,
@@ -60,6 +63,11 @@ test('controlled owner transfer survives interruption at durable apply', async t
         interrupted = interrupt; interrupt = null;
         throw new Error('interrupted-before-durable-apply');
       }
+      if (id === 3 && image.stable.snapshot.length && failSnapshotSave ===
+        (image.pending ? 'install' : 'finish')) {
+        failSnapshotSave = null;
+        throw new Error('snapshot-fsync-interruption');
+      }
       await save(image);
     };
     const driver = new VoterDriver({ Voter, config, store, clock: () => now });
@@ -68,6 +76,10 @@ test('controlled owner transfer survives interruption at durable apply', async t
     flushers.set(id, flusher(driver, row => {
       const remote = drivers.get(row.to);
       if (!remote || remote.dead) throw new Error('peer offline');
+      if (captureSnapshot && row.to === 3 && message(decode64(row.wire)).snapshot) {
+        snapshotPacket ??= row;
+        throw new Error('pause before snapshot delivery');
+      }
       return remote.receive(row);
     }));
   }
@@ -95,10 +107,15 @@ test('controlled owner transfer survives interruption at durable apply', async t
     now += 5000; await drivers.get(1).tick(); await pump();
   }
   assert.equal(drivers.get(1).status().leader_hint, 1);
+  if (snapshotArtifact) { await open(3); members.push(3); await pump(); }
   const legacy = { format: 'amita-quorum-digest/1', operation_id: 'opaque', digest: digit(8) };
   await manage(1, 'propose', { proposal: legacy }, operatorKey); await pump();
   assert.equal((await manage(2, 'receipt', { operation_id: 'opaque' })).receipt.digest, legacy.digest);
   assert.equal((await manage(2, 'owner')).current, null);
+  if (snapshotArtifact) {
+    assert.equal((await manage(3, 'receipt', { operation_id: legacy.operation_id })).receipt.digest, legacy.digest);
+    await drivers.get(3).close(); members.pop();
+  }
 
   const genesis = { owner: null, epoch: 0, head: { index: 0, sha256: digit(0) } };
   const seed = transfer('first-controlled-transfer', genesis, 'vps', 'laptop');
@@ -153,6 +170,61 @@ test('controlled owner transfer survives interruption at durable apply', async t
   await manage(1, 'propose', { proposal: wrongRoleHead }); await pump();
   assert.equal((await manage(2, 'receipt', { operation_id: wrongRoleHead.operation_id })).receipt.reason,
     'owner_predecessor_conflict');
+
+  if (snapshotArtifact) {
+    // Check the old digest and both independent grants while the reservation is open.
+    const source = drivers.get(2), original = source.status();
+    await assert.rejects(manage(2, 'compact', {}, ownerKey), /existing_operator_binding_required/);
+    const compacted = await manage(2, 'compact', {}, operatorKey);
+    assert.equal(compacted.applied, original.applied);
+    const image = await source.store.read();
+    assert.ok(image.stable.entries.every(wire => entry(wire).index > original.applied));
+    assert.deepEqual(source.status().receipts, original.receipts);
+    const damaged = structuredClone(image);
+    delete damaged.receipts[legacy.operation_id];
+    const broken = new VoterDriver({ Voter, config: source.config, store: { read: async () => damaged } });
+    await assert.rejects(broken.start(), /original_applied_owner_state_required/);
+
+    // An actual lagging voter resumes its ordered queue. Pause the exact MsgSnapshot
+    // produced by the leader so both interrupted saves can use its original packet.
+    await manage(1, 'compact', {}, operatorKey);
+    captureSnapshot = true;
+    await open(3); members.push(3);
+    for (let i = 0; i < 16 && !snapshotPacket; i++) {
+      now += 5000; await drivers.get(1).tick(); await pump();
+    }
+    assert.ok(snapshotPacket, 'leader must send the stored checkpoint to the lagging voter');
+    const packet = snapshotPacket, leader = drivers.get(packet.from);
+    const snap = [...message(decode64(packet.wire)).snapshot];
+    assert.deepEqual(snap, image.stable.snapshot);
+    const prior = await drivers.get(3).store.read();
+    for (const boundary of ['install', 'finish']) {
+      failSnapshotSave = boundary;
+      await assert.rejects(drivers.get(3).receive(packet), /snapshot-fsync-interruption/);
+      const stopped = await drivers.get(3).store.read();
+      if (boundary === 'install') assert.deepEqual(stopped, prior);
+      else {
+        assert.deepEqual(stopped.stable.snapshot, snap);
+        assert.equal(stopped.pending.sequence, packet.sequence);
+        assert.deepEqual(stopped.receipts, original.receipts);
+        assert.deepEqual(stopped.received[packet.from], prior.received[packet.from]);
+      }
+      await drivers.get(3).close();
+      await open(3);
+    }
+    const target = drivers.get(3), restored = target.status();
+    assert.deepEqual(restored.receipts, original.receipts);
+    assert.deepEqual(restored.replica_writer, original.replica_writer);
+    assert.deepEqual(restored.oauth_writer, original.oauth_writer);
+    assert.equal(restored.replica_writer_reservation, reserve.operation_id);
+    assert.equal(restored.applied, original.applied);
+    assert.ok(await validAck(leader.config, packet, await target.receive(packet)));
+    assert.equal((await target.store.read()).received[packet.from].at(-1).sequence, packet.sequence);
+    assert.ok((await target.outbound()).some(row => message(decode64(row.wire)).type === 4));
+    captureSnapshot = false; await pump();
+    assert.ok(!(await leader.outbound()).some(row => row.to === 3 && row.sequence === packet.sequence));
+    await target.close(); drivers.delete(3); members.pop();
+  }
 
   // Restart and a period without a settlement response leave the same open
   // reservation on disk, while the independent OAuth transfer has applied.
@@ -244,5 +316,6 @@ test('controlled owner transfer survives interruption at durable apply', async t
   await local.store.save(incomplete);
   await local.close();
   await assert.rejects(open(2), /original_applied_owner_state_required/);
-  t.diagnostic('WASM sha256 ' + pins.files['wasm/amita_raft_portability_bg.wasm']);
+  if (snapshotArtifact) t.diagnostic('Pinned f6587b3 snapshot WASM: leader-emitted catch-up, both interrupted syncs, original-packet ACK and suffix restart passed');
+  else t.diagnostic('WASM sha256 ' + pins.files['wasm/amita_raft_portability_bg.wasm']);
 });

@@ -1,7 +1,8 @@
 // Pinned raft-proto 0.7.0/proto/proto/eraftpb.proto wire boundary. No Raft algorithm here.
 export const MEMBERS = Object.freeze([1, 2, 3]);
 export const MAX_WIRE = 32768;
-export const MSG_HEARTBEAT = 8;
+export const MSG_SNAPSHOT = 7, MSG_HEARTBEAT = 8;
+export const MAX_SNAPSHOT_DATA = 24 * 1024;
 export function need(value, reason) { if (!value) throw new Error(`raft_voter_${reason}`); }
 export function exact(value, keys) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
@@ -70,18 +71,38 @@ export function entry(wire) {
   if (value.data.length) value.proposal = parseProposal(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(value.data)));
   return value;
 }
+export function snapshot(wire) {
+  const rows = fields(wire);
+  need(rows.every(row => [1, 2].includes(row.number)), 'snapshot_fields');
+  const data = blob(rows, 1), meta = fields(blob(rows, 2));
+  const index = uint(meta, 2), term = uint(meta, 3);
+  need(data.length > 0 && data.length <= MAX_SNAPSHOT_DATA && index > 0 && term > 0 &&
+    meta.every(row => [1, 2, 3].includes(row.number)), 'snapshot_metadata');
+  const conf = fields(blob(meta, 1)), voters = [];
+  for (const field of conf) {
+    need(field.number === 1 && [0, 2].includes(field.kind), 'static_snapshot_voters');
+    if (field.kind === 0) voters.push(safe(field.value));
+    else voters.push(...field.value); // Static IDs 1, 2, 3 use one-byte packed varints.
+  }
+  need(voters.length === MEMBERS.length && MEMBERS.every(id => voters.includes(id)), 'static_snapshot_voters');
+  return { index, term, data };
+}
 export function message(wire, { remote = false } = {}) {
   const rows = fields(wire), type = uint(rows, 1), to = uint(rows, 2), from = uint(rows, 3);
   need(rows.every(row => row.number >= 1 && row.number <= 16), 'unknown_message_fields');
   need(MEMBERS.includes(to) && MEMBERS.includes(from), 'static_message_members');
-  need([2, 3, 4, 5, 6, MSG_HEARTBEAT, 9, 17, 18].includes(type), 'unsupported_message_snapshot_or_local_type');
+  need([2, 3, 4, 5, 6, MSG_SNAPSHOT, MSG_HEARTBEAT, 9, 17, 18].includes(type), 'unsupported_message_snapshot_or_local_type');
   if (remote) need(from !== to, 'remote_loopback_message');
-  for (const number of [4, 5, 6, 8, 13, 14, 15]) uint(rows, number);
-  need(blob(rows, 9).length === 0 && blob(rows, 12).length === 0, 'snapshot_or_context_not_supported');
+  for (const number of [4, 5, 6, 8, 11, 13, 14, 15]) uint(rows, number);
+  const snap = blob(rows, 9);
+  if (type === MSG_SNAPSHOT) {
+    need(uint(rows, 4) >= snapshot(snap).term && !rows.some(row => row.number === 7), 'snapshot_sender_term');
+  } else need(!snap.length, 'snapshot_message_type');
+  need(blob(rows, 12).length === 0, 'context_not_supported');
   for (const row of rows.filter(row => row.number === 7)) {
     need(row.kind === 2, 'entry_wire_type'); entry(row.value);
   }
-  return { type, to, from, term: uint(rows, 4) };
+  return { type, to, from, term: uint(rows, 4), ...(type === MSG_SNAPSHOT ? { snapshot: snap } : {}) };
 }
 export function hardState(wire) {
   const rows = fields(wire);

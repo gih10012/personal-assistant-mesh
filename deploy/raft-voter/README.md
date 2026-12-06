@@ -12,8 +12,7 @@ qualified production quorum or business-effect fencing.
 ## Runtime and persistence
 
 `driver.mjs` is the same pure ESM driver on Node and a SQLite Durable Object.
-Members are exactly `[1,2,3]`. There are no independent CAS witnesses. The
-generated API has no propose/status/compact export: `codec.mjs` encodes actual
+Members are exactly `[1,2,3]`. The driver uses `codec.mjs` to encode actual
 upstream protobuf `MsgPropose`/normal entries, checked against the
 [pinned official proto](https://github.com/tikv/raft-rs/blob/v0.7.0/proto/proto/eraftpb.proto).
 The Rust RawNode performs elections, replication, term/vote rules and majority
@@ -54,12 +53,41 @@ signed too. Replay permits only the identical original packet in a bounded
 outbox 256 packets, uncompressed log 2048 entries/1 MiB, state 4 MiB. Limits stop
 the affected candidate; there is no paid fallback or business-state cleanup.
 
-The unchanged port cannot compact or bind digest FSM snapshot metadata. Remote
-snapshot/configuration-change messages are rejected and not ACKed; an unexpected
-nonempty Ready snapshot is retained durably in a hold before `persisted()` can
-release messages. u64 values are parsed as BigInt and limited to JavaScript's
-exact integer range before passing the old JSON API. A proper upstream port
-snapshot/compaction and u64 schema remain required before unbounded operation.
+The hosted artifact requires an uncompacted store and rejects peer snapshots.
+The host limits u64 values to JavaScript's exact integer range. Both artifact
+paths require normal entries and the same static voter set.
+
+## Local Node snapshot candidate
+
+Set `snapshot_artifact_directory` in the private Node config to the absolute
+directory containing the `ARTIFACTS.json` manifest and `wasm/` from the local
+`f6587b3` build. Select a single artifact directory per voter. The loader pins
+the source commit, generated JS, ESM package metadata and WASM independently of
+the supplied manifest. Use this build on every member of the isolated group
+before compacting a voter. The hosted builder uses the original `9ed4aa8` artifact.
+
+Send an operator-authenticated `POST /raft/manage` with the member's
+`{group,scope,member,action:"compact"}`. A successful response gives the applied
+index, remaining suffix entry count and protobuf snapshot size. The voter
+prepares a checkpoint at a newer applied index and synchronizes the snapshot
+and retained suffix before acknowledging compaction to the core. A lagging
+voter can receive that checkpoint on the original authenticated peer queue.
+The recipient checks its applied history and synchronizes the replacement log,
+FSM and applied index before advancing Ready. A second durable save finishes
+the original peer operation and queues the Raft response before a transport ACK.
+
+The checkpoint preserves original operation receipts, both writer grants and
+an open replica-writer reservation. The FSM payload is limited to 24 KiB and
+includes the first committed proposal for each original operation ID. If the
+full history exceeds that limit, `compact` returns
+`raft_voter_complete_checkpoint_exceeds_snapshot_budget`. This candidate
+requires enough space for the complete receipt history at every checkpoint.
+
+In a source checkout, point `AMITA_RAFT_SNAPSHOT_ARTIFACT` at that build and
+use `node --test deploy/raft-voter/owner-smoke.mjs` in the coordinated Click
+window. The fixture pauses a leader-emitted snapshot at a lagging voter,
+interrupts both durable saves, and verifies the original ACK and suffix replay
+after restart.
 
 ## Controlled business writer transfers
 
@@ -108,10 +136,10 @@ across both formats.
 
 `action: "owner"` returns the member's locally durable applied current state
 and applied index. A historical grant remains queryable after its successor.
-The voter stores the current compact checkpoint, receipt, applied index and
-peer outbox atomically. Reconstruction checks the complete retained applied
-log against the owner state and receipts before continuing. A missing row
-requires recovery of the original store. Existing snapshot limits apply.
+The voter stores the current grant, receipt, applied index and peer outbox
+atomically. Reconstruction replays the snapshot and applied log suffix to
+verify grants, reservations and receipts. The hosted build replays the
+complete applied log. A missing row requires recovery of the original store.
 
 These commands commit control data. Assemble the proposal from signed disk
 witnesses using the workflow below. A local read may lag the quorum. Business
@@ -506,8 +534,8 @@ the mutation and the transfer mutually exclusive in the same Raft state machine.
 The focused pinned-WASM test covers an unresolved reservation across restart,
 a rejected successor transfer, an interrupted settlement save, and the eventual
 successor grant. Measure log and hosted-voter budget before choosing a
-production reservation rate. The current voter log has a hard capacity limit
-and no compaction. Native processes, upstream OAuth requests and channel effects
+production reservation rate. The hosted artifact has a hard log capacity
+limit. Native processes, upstream OAuth requests and channel effects
 retain their original per-operation reconciliation rules.
 
 ## Candidate assembly
@@ -581,10 +609,11 @@ and its configured proxy behavior.
 
 `POST /raft/peer` accepts only the exact signed peer envelope. `POST /raft/manage`
 requires `Authorization: Bearer <existing operator key>` and exact
-`{group,scope,member,action}`. Actions are `status`, `enable`, `disable`; `propose`
-additionally requires `proposal` in the digest-only schema above. A proposal ACK
-means submitted locally, never committed. Read the original operation's receipt
-in status for actual local durable application. S2 must separately bind that
+`{group,scope,member,action}`. Use `status`, `enable` or `disable` with the
+hosted build, or `compact` with the pinned snapshot build. `propose` requires
+the additional `proposal` field and the credential for its schema. A proposal
+ACK confirms local submission. Read the original operation's receipt in status
+for actual local durable application. S2 must separately bind that
 commit to its existing term, data copies, original operations and effect fences.
 
 ### Outbound-only hosted voter

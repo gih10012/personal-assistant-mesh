@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path';
 import { need } from './codec.mjs';
 import { VoterDriver, flusher, pollExchanges } from './driver.mjs';
 import { FileStore, sqliteStore } from './storage-node.mjs';
-import { loadNodeVoter } from './loader-node.mjs';
+import { loadNodeVoter, loadSnapshotCandidate } from './loader-node.mjs';
 import { handle } from './http.mjs';
 import { nodeTransport } from './transport-node.mjs';
 
@@ -19,8 +19,12 @@ need(local.listen && (local.listen.socket && isAbsolute(local.listen.socket) ||
 'loopback_or_private_uds_only');
 if (local.listen.socket) need(!existsSync(local.listen.socket), 'original_socket_exists_do_not_replace');
 const send = nodeTransport(local.voter, local.tls_race_hosts);
+const snapshots = Object.hasOwn(local, 'snapshot_artifact_directory');
+need(!snapshots || !Object.hasOwn(local, 'artifact_directory'), 'single_voter_artifact_selection');
+const Voter = snapshots ?
+  await loadSnapshotCandidate(local.snapshot_artifact_directory) : await loadNodeVoter(local.artifact_directory);
 const store = local.storage === 'sqlite' ? await sqliteStore(local.state_directory) : new FileStore(local.state_directory);
-const driver = new VoterDriver({ Voter: await loadNodeVoter(local.artifact_directory), store, config: local.voter });
+const driver = new VoterDriver({ Voter, store, config: local.voter });
 await driver.start();
 const flush = flusher(driver, send);
 let timer = null, stopping = false;

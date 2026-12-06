@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { need } from './codec.mjs';
 
@@ -27,6 +27,29 @@ export function inspectArtifact(root) {
 }
 export async function loadNodeVoter(root = join(dirname(fileURLToPath(import.meta.url)), 'artifact')) {
   inspectArtifact(root);
+  return loadBindings(root);
+}
+
+// Explicit local candidate, built from f6587b3 with the matching wasm-bindgen CLI.
+// Pin executable inputs independently of the supplied local build manifest.
+export async function loadSnapshotCandidate(root) {
+  need(typeof root === 'string' && isAbsolute(root), 'absolute_snapshot_artifact_directory');
+  const manifest = JSON.parse(regular(join(root, 'ARTIFACTS.json'), 65536));
+  need(manifest?.source?.commit === 'f6587b3d5636dd477b72369bc1d81de6ecb28849' &&
+    Array.isArray(manifest.artifacts), 'snapshot_candidate_source');
+  const files = {
+    'wasm/package.json': '89c47db7851f89caec72da4f215ebc21cf1e294aeef3b45d2583562d846ab035',
+    'wasm/amita_raft_portability.js': '78f513598c6dbfbe7a07f81f1811d55833bc9870f6763f41bdddcd924c5e8e14',
+    'wasm/amita_raft_portability_bg.wasm': '4bfcd4104341102d6b743dd2c86d312560f7e8c0ca01d87a43495708d057067b',
+  };
+  for (const [name, hash] of Object.entries(files)) {
+    const data = regular(join(root, name));
+    need(digest(data) === hash && manifest.artifacts.some(row => row.path === name &&
+      row.sha256 === hash && row.bytes === data.length), 'pinned_snapshot_candidate_changed');
+  }
+  return loadBindings(root);
+}
+async function loadBindings(root) {
   const generated = await import(pathToFileURL(join(resolve(root), 'wasm/amita_raft_portability.js')).href);
   generated.initSync({ module: new WebAssembly.Module(regular(join(root, 'wasm/amita_raft_portability_bg.wasm'))) });
   return generated.Voter;
