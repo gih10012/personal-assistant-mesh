@@ -11,6 +11,12 @@ Leader 的 PID 和原有未知记录。Claw 已使用原入口身份接回东京
 原私有 Unix 入口完成 `initialize`。原账号和会话仍由原运行环境管理。
 [官方发布](https://github.com/openai/codex/releases/tag/rust-v0.174.0)
 
+电脑、东京和 Cloudflare 的待命投票器已逐个更新空闲交换逻辑。只读交换可
+复用已持久确认的回执，保留在途消息与原 ACK；新增入站或有效出队仍先落盘。
+同一 Workerd SQLite 验收中，32 次空闲交换从 32 次写入降到 0 次。实地滚动
+后读回原任期、索引和回执。三地持续投票及业务写入权自动接管仍待推进。
+[交换预算和验证](../deploy/raft-voter/README.md#hosted-resource-budget)
+
 2026-12-06 电脑实际 Wi-Fi 上的近缘监听已用专用对端证书通过探活。BlueZ
 在同一窗口登记、清理短时地址广告。两项功能共用独立近缘配置，原终端服务
 未修改。真机 BLE 收包、双设备直连以及与 HID 的并行验收待完成。
