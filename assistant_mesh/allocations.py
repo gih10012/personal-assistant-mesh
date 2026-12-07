@@ -14,7 +14,7 @@ import hashlib
 import json
 
 from .resources import _epoch, _finite, _json, _name, _safe_metadata, _ttl
-from .store import Conflict
+from .store import Conflict, PHONE_WORKSPACE_HANDOFF_KEY
 
 
 MAX_QUANTA = (1 << 63) - 1
@@ -374,14 +374,17 @@ class Allocations:
                 raise Conflict('measurement_predicate_not_satisfied')
         return row['sample_time'] + max_age
 
-    def _resolve(self, db, actor, task_id, task_epoch, plan, now, previous=None):
-        task, deadline, leader_epoch = self._task(db, actor, task_id, task_epoch, now,
-                                                None if previous is None else previous['leader_epoch'])
+    def _resolve(self, db, actor, task_id, task_epoch, plan, now, previous=None, task_fence=None):
+        task, deadline, leader_epoch = task_fence or self._task(
+            db, actor, task_id, task_epoch, now, None if previous is None else previous['leader_epoch'])
         caps, bindings, uses, selections = {}, [], {}, {}
         for selection in plan['selections']:
             cap = self.registry._find(db, selection['capability_id'])
             if cap['epoch'] != selection['epoch'] or not self.registry._live(cap, now):
                 raise Conflict('allocation_capability_stale')
+            if (task_fence is None and cap['kind'] == 'device.workspace'
+                    and isinstance(selection['scope'], dict) and 'operation_id' in selection['scope']):
+                raise PermissionError('phone_workspace_scheduled_handoff_required')
             caps[cap['id']] = cap
             selections[cap['id']] = selection
             deadline = min(deadline, self._authorize(db, actor, cap, selection, now))
@@ -445,42 +448,56 @@ class Allocations:
         return resolved, deadline
 
     def reserve(self, actor, operation_id, task_id, task_epoch, plan, lease_seconds=60):
+        with self.store.transaction() as db:
+            return self._reserve_in_db(db, actor, operation_id, task_id, task_epoch, plan, lease_seconds)
+
+    def _handoff_bound(self, db, operation_id):
+        if self.store._meta(db, PHONE_WORKSPACE_HANDOFF_KEY + operation_id) is not None:
+            return True
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phone_workspace_handoffs'").fetchone():
+            return db.execute('SELECT 1 FROM phone_workspace_handoffs WHERE operation_id=?', (operation_id,)).fetchone() is not None
+        return False
+
+    def _reserve_in_db(self, db, actor, operation_id, task_id, task_epoch, plan, lease_seconds=60, *, task_fence=None):
         _name(actor, 'actor')
         _name(operation_id, 'operation_id')
         _name(task_id, 'task_id')
         _epoch(task_epoch)
         plan, seconds = self._plan(plan), _ttl(lease_seconds)
         fingerprint = _digest([actor, operation_id, task_id, task_epoch, plan, seconds])
-        with self.store.transaction() as db:
-            now = self.store.clock()
-            old = db.execute('SELECT * FROM managed_allocations WHERE operation_id=?', (operation_id,)).fetchone()
-            if old:
-                if old['actor'] != actor:
-                    raise PermissionError('allocation_principal_mismatch')
-                if old['fingerprint'] != fingerprint:
-                    raise Conflict('allocation_operation_content_conflict')
-                # reserve is a managed task action even for an idempotent retry.
-                # Historical/unknown outcomes remain readable through inspect.
-                self._task(db, actor, task_id, task_epoch, now, old['leader_epoch'])
-                return dict(self._view(db, old), reservation_created=False)
-            self._expire_in_db(db, now)
-            resolved, valid_until = self._resolve(db, actor, task_id, task_epoch, plan, now)
-            for demand in resolved['demands']:
-                pool = self._pool(db, demand['pool_id'])
-                capacity = json.loads(pool['dimensions'])[demand['dimension']]['capacity']
-                if self._held(db, demand['pool_id'], demand['dimension']) + demand['quantity'] > capacity:
-                    raise Conflict('resource_pool_capacity_exhausted')
-            deadline = min(now + seconds, valid_until)
-            db.execute('INSERT INTO managed_allocations VALUES(?,?,?,?,?,?,?,?,?,\'reserved\',1,?,?,?)',
-                       (operation_id, fingerprint, actor, task_id, task_epoch, resolved['task_node'], resolved['leader_epoch'],
-                        _metadata(plan, 'allocation_plan'), _metadata(resolved, 'allocation_resolved'), deadline, now, now))
-            for demand in resolved['demands']:
-                db.execute('INSERT INTO managed_allocation_demands VALUES(?,?,?,?,?,?)',
-                           (operation_id, demand['pool_id'], demand['pool_epoch'], demand['dimension'], demand['quantity'], demand['unit']))
-            for identity, provider in resolved['providers'].items():
-                db.execute('INSERT INTO managed_dispatch VALUES(?,?,?,\'pending\',1,NULL,NULL,?,?)', (operation_id, identity, provider, now, now))
-            self._audit(db, actor, 'reserve', operation_id, {'task_id': task_id, 'task_epoch': task_epoch})
-            return dict(self._view(db, self._allocation(db, operation_id)), reservation_created=True)
+        now = self.store.clock()
+        if task_fence is None and self._handoff_bound(db, operation_id):
+            raise Conflict('phone_workspace_operation_already_bound')
+        old = db.execute('SELECT * FROM managed_allocations WHERE operation_id=?', (operation_id,)).fetchone()
+        if old:
+            if old['actor'] != actor:
+                raise PermissionError('allocation_principal_mismatch')
+            if old['fingerprint'] != fingerprint:
+                raise Conflict('allocation_operation_content_conflict')
+            # reserve is a managed task action even for an idempotent retry.
+            # Historical/unknown outcomes remain readable through inspect.
+            self._task(db, actor, task_id, task_epoch, now, old['leader_epoch'])
+            return dict(self._view(db, old), reservation_created=False)
+        self._expire_in_db(db, now)
+        resolved, valid_until = self._resolve(db, actor, task_id, task_epoch, plan, now, task_fence=task_fence)
+        for demand in resolved['demands']:
+            pool = self._pool(db, demand['pool_id'])
+            capacity = json.loads(pool['dimensions'])[demand['dimension']]['capacity']
+            if self._held(db, demand['pool_id'], demand['dimension']) + demand['quantity'] > capacity:
+                raise Conflict('resource_pool_capacity_exhausted')
+        deadline = min(now + seconds, valid_until)
+        if deadline <= now:
+            raise Conflict('allocation_not_admissible')
+        db.execute('INSERT INTO managed_allocations VALUES(?,?,?,?,?,?,?,?,?,\'reserved\',1,?,?,?)',
+                   (operation_id, fingerprint, actor, task_id, task_epoch, resolved['task_node'], resolved['leader_epoch'],
+                    _metadata(plan, 'allocation_plan'), _metadata(resolved, 'allocation_resolved'), deadline, now, now))
+        for demand in resolved['demands']:
+            db.execute('INSERT INTO managed_allocation_demands VALUES(?,?,?,?,?,?)',
+                       (operation_id, demand['pool_id'], demand['pool_epoch'], demand['dimension'], demand['quantity'], demand['unit']))
+        for identity, provider in resolved['providers'].items():
+            db.execute('INSERT INTO managed_dispatch VALUES(?,?,?,\'pending\',1,NULL,NULL,?,?)', (operation_id, identity, provider, now, now))
+        self._audit(db, actor, 'reserve', operation_id, {'task_id': task_id, 'task_epoch': task_epoch})
+        return dict(self._view(db, self._allocation(db, operation_id)), reservation_created=True)
 
     @staticmethod
     def _allocation(db, identity):
@@ -498,11 +515,17 @@ class Allocations:
             raise PermissionError('managed_provider_principal_mismatch')
         return row
 
-    def _admission(self, db, allocation, now):
+    def _admission(self, db, allocation, now, admission_check=None):
         if allocation['state'] not in ('reserved', 'accepted', 'running') or allocation['deadline'] <= now:
             raise Conflict('allocation_not_admissible')
+        task_fence = None
+        if self._handoff_bound(db, allocation['operation_id']):
+            handoff = getattr(self.store, '_phone_workspace_handoff', None)
+            if handoff is None or not callable(admission_check):
+                raise PermissionError('phone_workspace_scheduled_handoff_required')
+            task_fence = handoff.admission_fence(db, allocation, now)
         self._resolve(db, allocation['actor'], allocation['task_id'], allocation['task_epoch'],
-                      json.loads(allocation['plan']), now, json.loads(allocation['resolved']))
+                      json.loads(allocation['plan']), now, json.loads(allocation['resolved']), task_fence)
 
     @staticmethod
     def _dispatch_view(row):
@@ -564,7 +587,7 @@ class Allocations:
             if dispatch['epoch'] != epoch or dispatch['state'] != 'pending':
                 raise Conflict('stale_dispatch_epoch')
             allocation, now = self._allocation(db, operation_id), self.store.clock()
-            self._admission(db, allocation, now)
+            self._admission(db, allocation, now, admission_check)
             if admission_check is not None:
                 admission_check(db)
             if db.execute('SELECT 1 FROM managed_dispatch WHERE provider=? AND receipt_id=?', (actor, receipt_id)).fetchone():
@@ -590,7 +613,7 @@ class Allocations:
             if dispatch['epoch'] != epoch:
                 raise Conflict('stale_dispatch_epoch')
             allocation, now = self._allocation(db, operation_id), self.store.clock()
-            self._admission(db, allocation, now)
+            self._admission(db, allocation, now, admission_check)
             if admission_check is not None:
                 admission_check(db)
             db.execute("UPDATE managed_dispatch SET state='running',epoch=epoch+1,updated=? WHERE operation_id=? AND capability_id=?", (now, operation_id, capability_id))
@@ -642,6 +665,9 @@ class Allocations:
             unsettled = db.execute("SELECT 1 FROM managed_dispatch WHERE operation_id=? AND state NOT IN ('completed','stopped')", (operation_id,)).fetchone()
             if not unsettled:
                 db.execute("UPDATE managed_allocations SET state='completed',epoch=epoch+1,updated=? WHERE operation_id=?", (now, operation_id))
+                handoff = getattr(self.store, '_phone_workspace_handoff', None)
+                if handoff is not None:
+                    handoff.settled(db, operation_id, now)
             self._audit(db, actor, 'settle', operation_id, {'capability_id': capability_id, 'outcome': outcome,
                                                         'verification': 'provider_reported'})
             return self._dispatch_view(self._dispatch(db, operation_id, capability_id, actor))

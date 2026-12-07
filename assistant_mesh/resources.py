@@ -297,6 +297,12 @@ class Registry:
 
     def observe(self, actor, id, metric, value, unit, source, sample_time=None,
                 evidence=None, verification='declared', epoch=None, observation_id=None):
+        with self.store.transaction() as db:
+            return self._observe_in_db(db, actor, id, metric, value, unit, source, sample_time,
+                                       evidence, verification, epoch, observation_id)
+
+    def _observe_in_db(self, db, actor, id, metric, value, unit, source, sample_time=None,
+                       evidence=None, verification='declared', epoch=None, observation_id=None):
         actor, identity = _name(actor, 'actor'), _name(id, 'capability_id')
         metric, unit, source = _name(metric, 'metric'), _name(unit, 'unit', 100), _name(source, 'source', 2000)
         if verification not in ('declared', 'verified'):
@@ -309,31 +315,30 @@ class Registry:
         sampled = self.store.clock() if sample_time is None else _finite(sample_time, 'sample_time')
         if sampled < 0 or sampled > self.store.clock() + 60:
             raise ValueError('invalid_sample_time')
-        with self.store.transaction() as db:
-            row = self._find(db, identity)
-            if row['epoch'] != _epoch(epoch):
-                raise Conflict('stale_capability_epoch')
-            if row['revoked'] or row['deadline'] <= self.store.clock():
-                raise Conflict('capability_lease_not_live')
-            if actor != row['principal'] and actor not in self.trusted_verifiers:
-                raise PermissionError('observation_principal_mismatch')
-            if verification == 'verified' and actor == row['principal']:
-                raise PermissionError('self_verification_not_allowed')
-            body = [actor, identity, epoch, metric, safe['value'], unit, safe['source'], sampled, safe['evidence'], verification]
-            fingerprint = hashlib.sha256(_json(body, 'observation').encode('utf8')).hexdigest()
-            observation_id = fingerprint if observation_id is None else _name(observation_id, 'observation_id')
-            previous = db.execute('SELECT * FROM capability_metrics WHERE id=?', (observation_id,)).fetchone()
-            if previous:
-                if previous['fingerprint'] != fingerprint:
-                    raise Conflict('observation_id_content_conflict')
-                return self._metric_view(previous, row['epoch'])
-            db.execute('INSERT INTO capability_metrics VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                       (observation_id, fingerprint, identity, epoch, metric, _json(safe['value'], 'metric_value'), unit,
-                        safe['source'], actor, sampled, self.store.clock(), _json(safe['evidence'], 'metric_evidence'),
-                        verification, int(redacted)))
-            self._audit(db, actor, 'observe', identity, {'observation_id': observation_id, 'metric': metric, 'verification': verification})
-            result = db.execute('SELECT * FROM capability_metrics WHERE id=?', (observation_id,)).fetchone()
-            return self._metric_view(result, row['epoch'])
+        row = self._find(db, identity)
+        if row['epoch'] != _epoch(epoch):
+            raise Conflict('stale_capability_epoch')
+        if row['revoked'] or row['deadline'] <= self.store.clock():
+            raise Conflict('capability_lease_not_live')
+        if actor != row['principal'] and actor not in self.trusted_verifiers:
+            raise PermissionError('observation_principal_mismatch')
+        if verification == 'verified' and actor == row['principal']:
+            raise PermissionError('self_verification_not_allowed')
+        body = [actor, identity, epoch, metric, safe['value'], unit, safe['source'], sampled, safe['evidence'], verification]
+        fingerprint = hashlib.sha256(_json(body, 'observation').encode('utf8')).hexdigest()
+        observation_id = fingerprint if observation_id is None else _name(observation_id, 'observation_id')
+        previous = db.execute('SELECT * FROM capability_metrics WHERE id=?', (observation_id,)).fetchone()
+        if previous:
+            if previous['fingerprint'] != fingerprint:
+                raise Conflict('observation_id_content_conflict')
+            return self._metric_view(previous, row['epoch'])
+        db.execute('INSERT INTO capability_metrics VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (observation_id, fingerprint, identity, epoch, metric, _json(safe['value'], 'metric_value'), unit,
+                    safe['source'], actor, sampled, self.store.clock(), _json(safe['evidence'], 'metric_evidence'),
+                    verification, int(redacted)))
+        self._audit(db, actor, 'observe', identity, {'observation_id': observation_id, 'metric': metric, 'verification': verification})
+        result = db.execute('SELECT * FROM capability_metrics WHERE id=?', (observation_id,)).fetchone()
+        return self._metric_view(result, row['epoch'])
 
     def link(self, actor, id, source, target, relation='depends_on', spec=None,
              lease_seconds=90, epoch=None):
@@ -426,25 +431,28 @@ class Registry:
         return _json(scope, 'scope', 8192)
 
     def request_grant(self, actor, id, action, scope, request_id=None, reason=''):
+        with self.store.transaction() as db:
+            return self._request_grant_in_db(db, actor, id, action, scope, request_id, reason)
+
+    def _request_grant_in_db(self, db, actor, id, action, scope, request_id=None, reason=''):
         actor, identity, action = _name(actor, 'actor'), _name(id, 'capability_id'), _name(action, 'action')
         encoded_scope = self._scope(scope)
         if not isinstance(reason, str) or len(reason.encode('utf8')) > 2000:
             raise ValueError('invalid_reason')
         request_id = uuid.uuid4().hex if request_id is None else _name(request_id, 'request_id')
-        with self.store.transaction() as db:
-            row = self._find(db, identity)
-            if not self._live(row):
-                raise Conflict('capability_not_available')
-            fingerprint = hashlib.sha256(_json([actor, identity, row['epoch'], action, scope, reason], 'grant_request').encode('utf8')).hexdigest()
-            previous = db.execute('SELECT * FROM capability_grant_requests WHERE id=?', (request_id,)).fetchone()
-            if previous:
-                if previous['fingerprint'] != fingerprint:
-                    raise Conflict('grant_request_id_content_conflict')
-                return self._request_view(previous)
-            db.execute('INSERT INTO capability_grant_requests VALUES(?,?,?,?,?,?,?,?,?,?)',
-                       (request_id, fingerprint, actor, identity, row['epoch'], action, encoded_scope, reason, 'pending', self.store.clock()))
-            self._audit(db, actor, 'request_grant', identity, {'request_id': request_id, 'action': action, 'scope': scope})
-            return self._request_view(db.execute('SELECT * FROM capability_grant_requests WHERE id=?', (request_id,)).fetchone())
+        row = self._find(db, identity)
+        if not self._live(row):
+            raise Conflict('capability_not_available')
+        fingerprint = hashlib.sha256(_json([actor, identity, row['epoch'], action, scope, reason], 'grant_request').encode('utf8')).hexdigest()
+        previous = db.execute('SELECT * FROM capability_grant_requests WHERE id=?', (request_id,)).fetchone()
+        if previous:
+            if previous['fingerprint'] != fingerprint:
+                raise Conflict('grant_request_id_content_conflict')
+            return self._request_view(previous)
+        db.execute('INSERT INTO capability_grant_requests VALUES(?,?,?,?,?,?,?,?,?,?)',
+                   (request_id, fingerprint, actor, identity, row['epoch'], action, encoded_scope, reason, 'pending', self.store.clock()))
+        self._audit(db, actor, 'request_grant', identity, {'request_id': request_id, 'action': action, 'scope': scope})
+        return self._request_view(db.execute('SELECT * FROM capability_grant_requests WHERE id=?', (request_id,)).fetchone())
 
     @staticmethod
     def _request_view(row):
@@ -462,31 +470,34 @@ class Registry:
         return result
 
     def grant(self, owner, request_id, expires_seconds=300, grant_id=None):
+        with self.store.transaction() as db:
+            return self._grant_in_db(db, owner, request_id, expires_seconds, grant_id)
+
+    def _grant_in_db(self, db, owner, request_id, expires_seconds=300, grant_id=None):
         if owner != self.owner_principal:
             raise PermissionError('owner_approval_required')
         _name(request_id, 'request_id')
         seconds = _ttl(expires_seconds)
         grant_id = _name(('grant-' + request_id) if grant_id is None else grant_id, 'grant_id', 256)
-        with self.store.transaction() as db:
-            request = db.execute('SELECT * FROM capability_grant_requests WHERE id=?', (request_id,)).fetchone()
-            if not request:
-                raise ValueError('grant_request_not_found')
-            row = self._find(db, request['capability_id'])
-            if not self._live(row) or row['epoch'] != request['capability_epoch']:
-                raise Conflict('grant_request_capability_stale')
-            previous = db.execute('SELECT * FROM capability_grants WHERE request_id=? OR id=?', (request_id, grant_id)).fetchone()
-            if previous:
-                if previous['request_id'] != request_id or previous['id'] != grant_id:
-                    raise Conflict('grant_id_content_conflict')
-                # Retrying approval does not extend or reactivate the grant.
-                return self._grant_view(previous, self.store.clock())
-            now = self.store.clock()
-            db.execute('INSERT INTO capability_grants VALUES(?,?,?,?,?,?,?,?,?,0,?)',
-                       (grant_id, request_id, request['principal'], row['id'], row['epoch'], request['action'],
-                        request['scope'], owner, now + seconds, now))
-            db.execute("UPDATE capability_grant_requests SET status='approved' WHERE id=?", (request_id,))
-            self._audit(db, owner, 'grant', row['id'], {'grant_id': grant_id, 'request_id': request_id, 'principal': request['principal'], 'deadline': now + seconds})
-            return self._grant_view(db.execute('SELECT * FROM capability_grants WHERE id=?', (grant_id,)).fetchone(), now)
+        request = db.execute('SELECT * FROM capability_grant_requests WHERE id=?', (request_id,)).fetchone()
+        if not request:
+            raise ValueError('grant_request_not_found')
+        row = self._find(db, request['capability_id'])
+        if not self._live(row) or row['epoch'] != request['capability_epoch']:
+            raise Conflict('grant_request_capability_stale')
+        previous = db.execute('SELECT * FROM capability_grants WHERE request_id=? OR id=?', (request_id, grant_id)).fetchone()
+        if previous:
+            if previous['request_id'] != request_id or previous['id'] != grant_id:
+                raise Conflict('grant_id_content_conflict')
+            # Retrying approval does not extend or reactivate the grant.
+            return self._grant_view(previous, self.store.clock())
+        now = self.store.clock()
+        db.execute('INSERT INTO capability_grants VALUES(?,?,?,?,?,?,?,?,?,0,?)',
+                   (grant_id, request_id, request['principal'], row['id'], row['epoch'], request['action'],
+                    request['scope'], owner, now + seconds, now))
+        db.execute("UPDATE capability_grant_requests SET status='approved' WHERE id=?", (request_id,))
+        self._audit(db, owner, 'grant', row['id'], {'grant_id': grant_id, 'request_id': request_id, 'principal': request['principal'], 'deadline': now + seconds})
+        return self._grant_view(db.execute('SELECT * FROM capability_grants WHERE id=?', (grant_id,)).fetchone(), now)
 
     def authorize(self, actor, id, action, scope, grant_id=None, request_id=None):
         actor, identity, action = _name(actor, 'actor'), _name(id, 'capability_id'), _name(action, 'action')

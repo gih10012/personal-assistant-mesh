@@ -12,6 +12,9 @@ from pathlib import Path
 from . import operation_isolation as isolation
 
 _UNSPECIFIED = object()
+PHONE_WORKSPACE_WAIT = 'waiting_remote'
+PHONE_WORKSPACE_HANDOFF_TASK_KEY = 'amita.phone.workspace.task:'
+PHONE_WORKSPACE_HANDOFF_KEY = 'amita.phone.workspace.handoff:'
 
 
 class Conflict(ValueError):
@@ -20,6 +23,7 @@ class Conflict(ValueError):
 
 class Store:
     _operation_isolation_version = 1
+    _phone_workspace_wait_version = 1
 
     def __init__(self, path, clock=time.time, recover_inflight=True, notification_policy=None, node_id=None):
         # Only this extra managed notification route is configured here.
@@ -540,6 +544,9 @@ class Store:
             # Coordination state cannot prove that native work settled.
             # Only an explicit worker checkpoint after runtime teardown can
             # clear this guard; waiting for children is not such evidence.
+        handoff = getattr(self, '_phone_workspace_handoff', None)
+        if status == 'completed' and handoff and handoff.park_finished_worker(db, row, next_checkpoint, now):
+            return {'ok': True}
         hook = getattr(self, '_conversation_final_in_db', None)
         if hook is not None:
             hook(db, row, node, epoch, checkpoint, result, status)
@@ -799,6 +806,14 @@ class Store:
         return self._control_task_in_db(db, task_id, command, self.clock)
 
     @staticmethod
+    def _phone_workspace_handoff_operation(db, task_id):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phone_workspace_handoffs'").fetchone():
+            row = db.execute('SELECT operation_id FROM phone_workspace_handoffs WHERE task_id=? AND active=1 LIMIT 1', (task_id,)).fetchone()
+            if row is not None:
+                return row['operation_id']
+        return Store._meta(db, PHONE_WORKSPACE_HANDOFF_TASK_KEY + task_id)
+
+    @staticmethod
     def _control_task_in_db(db, task_id, command, clock):
         """One control transition for owner chat and operator API.
 
@@ -823,7 +838,13 @@ class Store:
             # or skip an already active dependency/wake interval.
             return {'id': task_id, 'status': row['status']}
         status, deadline = 'pending', None
-        if row['status'] == 'paused' and row['paused_status'] == 'waiting_children':
+        if (Store._phone_workspace_handoff_operation(db, task_id) is not None
+                and (row['status'] == PHONE_WORKSPACE_WAIT
+                     or row['status'] == 'paused' and row['paused_status'] == PHONE_WORKSPACE_WAIT)):
+            if row['status'] == PHONE_WORKSPACE_WAIT:
+                return {'id': task_id, 'status': PHONE_WORKSPACE_WAIT}
+            status = PHONE_WORKSPACE_WAIT
+        elif row['status'] == 'paused' and row['paused_status'] == 'waiting_children':
             active = db.execute("SELECT 1 FROM tasks WHERE parent_id=? AND status NOT IN ('completed','failed','needs_review') LIMIT 1", (task_id,)).fetchone()
             if active:
                 status = 'waiting_children'

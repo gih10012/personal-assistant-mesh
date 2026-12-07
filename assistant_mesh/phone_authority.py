@@ -113,6 +113,8 @@ class PhoneAuthority:
         self.installed = self._config()
         from .phone_workspace import PhoneWorkspace
         self.workspace = PhoneWorkspace(self)
+        from .phone_workspace_handoff import PhoneWorkspaceHandoffs
+        self.workspace_handoff = PhoneWorkspaceHandoffs(self.workspace)
         self._install_bindings(self.installed)
         self.control = PhoneControl(self)
         for node in self.installed['nodes']:
@@ -138,6 +140,7 @@ class PhoneAuthority:
             db.execute('''CREATE TABLE IF NOT EXISTS phone_report_ids(
                 node_id TEXT NOT NULL,report_id TEXT NOT NULL,fingerprint TEXT NOT NULL,
                 PRIMARY KEY(node_id,report_id))''')
+        self.store._phone_workspace_handoff = self.workspace_handoff
 
     def _config(self, value=None):
         value = _private_json(self.config_path) if value is None else value
@@ -436,7 +439,10 @@ class PhoneAuthority:
         action, value = TOOLS.get(envelope['action']), envelope['arguments']
         if action is None or not isinstance(value, dict):
             raise PermissionError('phone_session_binding_required')
-        scheduled = self.workspace.select_scheduled(node, value.get('session_id'))
+        provider = value.get('provider')
+        reconcile = (action == 'work_report' and isinstance(provider, dict)
+                     and provider.get('action') in ('inspect', 'unknown', 'result', 'settle'))
+        scheduled = self.workspace.select_scheduled(node, value.get('session_id'), reconcile=reconcile)
         node = scheduled if scheduled is not None else self.control.select(node, value.get('session_id'))
         if scheduled is None and not node.get('_control_service'):
             original = node
@@ -479,7 +485,11 @@ class PhoneAuthority:
                     raise ValueError('invalid_phone_pull')
                 _identifier(value['pull_id'], 'phone_pull')
                 with self.store.transaction() as db:
-                    self._presence(db, node, live=True)
+                    session = self._presence(db, node, live=True)
+                    caps = self._presence_view(node, session)['managed_capabilities']
+                if not node.get('_control_service') and self.workspace.identity(node) in caps:
+                    self.workspace.materialize(node)
+                    self.workspace_handoff.materialize(node)
                 pending = self.api.allocations.pending('node:' + node['node_id'])
                 eligible, rejected = [], []
                 with self.store.transaction() as db:
@@ -489,13 +499,13 @@ class PhoneAuthority:
                         if dispatch['capability_id'] not in caps:
                             continue
                         try:
-                            self._validate_installed_dispatch(db, node, dispatch['operation_id'], dispatch['capability_id'])
+                            self._validate_installed_dispatch(db, node, dispatch['operation_id'], dispatch['capability_id'], admit=True)
                         except (ValueError, PermissionError):
                             rejected.append({'operation_id': dispatch['operation_id'],
                                              'capability_id': dispatch['capability_id'],
                                              'reason': 'installed_control_contract_required'})
                             continue
-                        eligible.append(dispatch)
+                        eligible.append(self.workspace.client_dispatch(dispatch))
                 return {'format': FORMAT, 'mesh_id': self.sessions.mesh_id, 'work': None,
                         'pull_id': value['pull_id'], 'dispatch': eligible,
                         'rejected_dispatch': rejected, 'execution_authorized': False}
@@ -503,7 +513,8 @@ class PhoneAuthority:
                 raise ValueError('invalid_phone_report')
             _identifier(value['report_id'], 'phone_report')
             with self.store.transaction() as db:
-                self._presence(db, node)
+                if not (node.get('_workspace_scheduled') and reconcile):
+                    self._presence(db, node)
                 fingerprint = hashlib.sha256(_json(value).encode()).hexdigest()
                 old = db.execute('SELECT fingerprint FROM phone_report_ids WHERE node_id=? AND report_id=?',
                                  (node['node_id'], value['report_id'])).fetchone()
@@ -558,13 +569,18 @@ class PhoneAuthority:
         self.control.validate_selection(node, selection, db=db, actor=allocation['actor'],
                                         task_id=allocation['task_id'], task_epoch=allocation['task_epoch'])
 
-    def _validate_installed_dispatch(self, db, node, operation_id, capability_id):
+    def _validate_installed_dispatch(self, db, node, operation_id, capability_id, *, admit=False):
         if node.get('_control_service'):
             self._validate_control_dispatch(db, node, operation_id, capability_id)
         elif capability_id == self.workspace.identity(node):
             allocation = self.api.allocations._allocation(db, operation_id)
+            if self.workspace_handoff.get(db, operation_id) is not None:
+                self.workspace_handoff.validate_allocation(db, node, allocation, admit=admit)
+                return
             selection = next(s for s in json.loads(allocation['plan'])['selections'] if s['capability_id'] == capability_id)
-            self.workspace.validate_dispatch(db, self.workspace.owner_session(node), allocation, selection)
+            owner = self.workspace.owner_session(node)
+            self.workspace.validate_dispatch(db, owner, allocation, selection)
+            self.workspace.validate_assignment(db, owner, allocation, admit=admit)
 
     def _provider(self, node, provider):
         if not isinstance(provider, dict) or set(provider) != {'action', 'arguments'}:
@@ -583,7 +599,7 @@ class PhoneAuthority:
             raise PermissionError('phone_session_capability_scope_required')
         def admission(db):
             self._presence(db, node, live=True, capability=args['capability_id'])
-            self._validate_installed_dispatch(db, node, args['operation_id'], args['capability_id'])
+            self._validate_installed_dispatch(db, node, args['operation_id'], args['capability_id'], admit=True)
         # An allocation may have multiple providers: never expose another
         # provider's operation through an arbitrary capability ID.
         with self.store.transaction() as db:
@@ -600,7 +616,7 @@ class PhoneAuthority:
             view = {key: result[key] for key in ('operation_id', 'task_id', 'task_epoch', 'state', 'deadline')}
             view.update({
                 'dispatch': [d for d in result['dispatch'] if d['capability_id'] in node['capabilities']],
-                'plan': {'selections': [s for s in result['plan']['selections']
+                'plan': {'selections': [self.workspace.client_selection(s) for s in result['plan']['selections']
                                         if s['capability_id'] in node['capabilities']]}})
             return view
         if action == 'result':
@@ -644,10 +660,10 @@ class PhoneAuthority:
 
     def read_result(self, actor, operation_id, capability_id):
         """Private caller-side read using the original allocation authority."""
-        self.api.allocations.inspect(actor, operation_id)
         with self.store.transaction() as db:
             allocation = self.api.allocations._allocation(db, operation_id)
-            if actor not in (allocation['actor'], self.api.allocations.owner_principal):
+            if (actor not in (allocation['actor'], self.api.allocations.owner_principal)
+                    and not self.workspace_handoff.result_caller(db, actor, allocation)):
                 raise PermissionError('phone_result_caller_required')
             row = db.execute('SELECT * FROM phone_result_blobs WHERE operation_id=? AND capability_id=?',
                              (operation_id, capability_id)).fetchone()

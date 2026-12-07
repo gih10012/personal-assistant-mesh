@@ -150,6 +150,24 @@ and report the actual authorization and release callbacks. Use the original
 attempt record after process death. Run this on the original handset with a
 different app visible to establish what system permission UI actually appears.
 
+The authenticated original Worker can queue an assignment while the phone is
+offline with `POST /v1/phone/workspace/assignment`. Send `operation_id`,
+`task_id`, `task_epoch` and the same `selection` object as the observation
+request, including the existing exact grant. The receiver saves the request in
+its original Store. Up to 32 requests can wait for the bound phone. The grant
+bounds how long an assignment can wait. The original task and Leader generation
+must still be current when the phone pulls. The phone can pull from its primary
+workspace session or a WorkScheduler window. A pull supplies the live
+observation and uses the existing pool and allocation checks to reserve the
+original operation. HarmonyOS determines when the scheduled window opens.
+
+The original Worker can read the saved request state with
+`POST /v1/phone/workspace/assignment/status` and `{"operation_id":"ORIGINAL_OP"}`.
+Retry submission with the same payload and operation ID. Once reserved, the
+operation follows the existing allocation and result protocol, including
+reconciliation of an unknown outcome. An expired allocation retains its
+original operation ID. Both assignment routes are private receiver RPCs.
+
 ## Real enrollment window
 
 1. The phone generates and preserves its own real node_id. Bind a real original
