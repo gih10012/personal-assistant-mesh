@@ -4,9 +4,10 @@ This is a Store subclass, not a replacement ledger, poller or LLM harness.
 Only NEW input and NEW implicit notices enter its separate native scope.
 The original Store owns tasks, native sessions, cursor and outbox transactions.
 """
+from contextlib import contextmanager
 import hashlib
 import json
-import math
+import threading
 
 from .store import Conflict
 
@@ -15,6 +16,11 @@ PROTOCOL = 'mesh-entrance/1'
 ROLE_REVISION = 'owner-entrance-20261016-duplex-v1'
 CONTRACT_SHA256 = '931ea1ee0f51216092766604d6e91c4f5c3d648c6facab92f5572532bb890401'
 _CONTROL = ('/answer ', '/approve ', '/deny ', '/steer ', '/pause ', '/resume ')
+_SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
+_DAY_MS = 24 * 60 * 60 * 1000
+_TEMPLATE_NOTICES = ('ack', 'media', 'status', 'control')
+_RESULT_TEMPLATES = frozenset('任务结束：' + state for state in (
+    'completed', 'failed', 'waiting_auth', 'waiting_backend', 'needs_review'))
 _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS entrance_events(
         event_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,
@@ -91,6 +97,23 @@ def _metadata(message, **options):
     return message_metadata(message, **options)
 
 
+def _platform_milliseconds(raw):
+    if type(raw) is int or isinstance(raw, str) and 0 < len(raw) <= 18 and all('0' <= digit <= '9' for digit in raw):
+        milliseconds = int(raw)
+        if 0 < milliseconds <= 253402300799999:
+            return milliseconds
+    return None
+
+
+def _shanghai_day(milliseconds):
+    return (milliseconds + _SHANGHAI_OFFSET_MS) // _DAY_MS
+
+
+def _original_milliseconds(metadata):
+    original = metadata.get('original_time') or {}
+    return _platform_milliseconds(original.get('raw')) if original.get('known') else None
+
+
 def entrance_store_class(original_store, policy, media=None):
     """Owner-selected class factory; HTTP/task text cannot enable this route.
 
@@ -135,13 +158,16 @@ def entrance_store_class(original_store, policy, media=None):
                 if previous['fingerprint'] != fingerprint:
                     raise Conflict('entrance_original_event_changed')
                 return previous['task_id']
-            now, task_id = self.clock() if received_at is None else received_at, 'entrance-' + event_id
+            now = self.clock() if received_at is None else received_at
+            task_id = None if kind == 'history' else 'entrance-' + event_id
             db.execute('INSERT INTO entrance_events(event_id,conversation_id,direction,kind,source_ref,'
                 'fingerprint,metadata,text,attachments,received_at,task_id,reply_to) '
                 'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', (event_id, selected['conversation_id'], direction,
                 kind, source_ref, fingerprint, canonical(metadata), text, canonical(attachments),
                 now, task_id, reply_to))
             self._entrance_register_attachments(db, source_ref, attachments)
+            if task_id is None:
+                return None
             envelope = {'protocol': PROTOCOL, 'role_revision': ROLE_REVISION,
                 'event_id': event_id, 'kind': kind, 'message': metadata,
                 'text': text, 'attachments': attachments}
@@ -171,6 +197,7 @@ def entrance_store_class(original_store, policy, media=None):
                     or not isinstance(cursor, str)):
                 raise ValueError('invalid_updates')
             count = 0
+            ordinary = []
             for message in messages:
                 if (message.get('from_user_id') != owner or message.get('to_user_id') != bot
                         or message.get('group_id') or message.get('message_type') != 1):
@@ -184,21 +211,35 @@ def entrance_store_class(original_store, policy, media=None):
                 text = _text(message)
                 if text.startswith(_CONTROL) or text.startswith('ClawBot 自动刷新'):
                     continue  # incumbent control, interaction and refresh rules
+                ordinary.append((message, identity, text, _platform_milliseconds(message.get('create_time_ms'))))
+            if not ordinary:
+                return super()._ingest_in_db(db, messages, cursor, owner, bot)
+            _, previous_known = self._latest_inbound(db)
+            newest_known = max([previous_known] + [created or 0 for _, _, _, created in ordinary])
+            for message, identity, text, created in ordinary:
+                # The same platform event may appear twice in a single poll.
+                old = db.execute('SELECT body FROM inbox WHERE id=?', (identity,)).fetchone()
+                if old is not None:
+                    if digest(json.loads(old[0])) != digest(message):
+                        raise Conflict('entrance_original_message_changed')
+                    continue
                 now = self.clock()
                 db.execute('INSERT INTO inbox VALUES(?,?,?)', (identity, json.dumps(message), now))
                 context = message.get('context_token')
-                created = message.get('create_time_ms')
                 # Missing platform time is unknown, never replaced with now.
-                if context and isinstance(created, (int, float)) and not isinstance(created, bool):
+                if context and created is not None:
                     previous = self._meta(db, 'owner_context', {})
-                    if math.isfinite(created) and created >= previous.get('created', 0):
+                    if created >= previous.get('created', 0):
                         self._set(db, 'owner_context', {'token': context, 'version': identity,
                                                        'created': created})
                 cutoff = self._meta(db, 'activate_after_ms', 0)
-                if cutoff and isinstance(created, (int, float)) and created < cutoff:
+                if cutoff and created is not None and created < cutoff:
                     continue  # first-activation server backlog is archive only
+                today = _shanghai_day(int(now * 1000))
+                archive = (created is not None and _shanghai_day(created) < today
+                           and _shanghai_day(newest_known) >= today)
                 options = dict(source_ref=identity, received_at=now, processed_at=None,
-                    request_id=identity, task_id='entrance-' + identity,
+                    request_id=identity, task_id=None if archive else 'entrance-' + identity,
                     reply_to=message.get('reply_to_message_id'),
                     conversation_id=selected['conversation_id'])
                 if media is not None:
@@ -210,7 +251,10 @@ def entrance_store_class(original_store, policy, media=None):
                         'state': 'not_configured', 'understanding_verified': False}
                         for index, item in enumerate(message.get('item_list', []))
                         if isinstance(item, dict) and item.get('type') != 1]
-                self._entrance_record(db, identity, 'message', identity, text, metadata,
+                if archive:
+                    metadata = dict(metadata, history_only=True, original_role='user',
+                                    archive_reason='previous_day_before_new_owner_message')
+                self._entrance_record(db, identity, 'history' if archive else 'message', identity, text, metadata,
                                       attachments, received_at=now)
                 count += 1
             # Already intercepted ordinary rows are skipped, but the original
@@ -254,6 +298,20 @@ def entrance_store_class(original_store, policy, media=None):
                               "OR ?='review-'||id", (request_id, request_id)).fetchone()
             return self._entrance_notice(db, request_id, text, task[0] if task else None)
 
+        def enqueue_media(self, request_id, items):
+            # The frozen core's media method omits the explicit-owner flag.
+            # Preserve its validation/serialization while keeping direct media
+            # on the channel, just like the core's explicit text enqueue.
+            if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict) or items[0].get('type') not in (2, 4, 5):
+                raise ValueError('invalid_media_items')
+            serialized = json.dumps(items, sort_keys=True, separators=(',', ':'))
+            if len(serialized.encode()) > 65536:
+                raise ValueError('media_reference_too_large')
+            with self.transaction() as db:
+                self._enqueue(db, request_id, serialized, explicit=True)
+                db.execute('UPDATE outbox SET media_items=? WHERE id=?', (serialized, request_id))
+            return request_id
+
         def _entrance_task(self, db, task_id, node, epoch, require_entrance=True):
             task = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
             if not self._task_is_live(db, task, node, epoch):
@@ -262,29 +320,92 @@ def entrance_store_class(original_store, policy, media=None):
                 raise PermissionError('entrance_task_required')
             return task
 
+        def _latest_inbound(self, db):
+            latest, latest_time, newest_known = None, float('-inf'), 0
+            rows = db.execute("SELECT event_id,metadata,received_at,decision FROM entrance_events WHERE kind='message' "
+                              "AND direction='inbound' AND conversation_id=? ORDER BY rowid",
+                              (selected['conversation_id'],))
+            for row in rows:
+                created = _original_milliseconds(json.loads(row['metadata']))
+                if created is not None:
+                    newest_known = max(newest_known, created)
+                if row['decision'] and json.loads(row['decision']).get('kind') == 'retained_history':
+                    continue
+                ordering_time = created if created is not None else row['received_at'] * 1000
+                if ordering_time >= latest_time:
+                    latest, latest_time = row['event_id'], ordering_time
+            return latest, newest_known
+
         def _entrance_current(self, db):
-            last = db.execute("SELECT event_id FROM entrance_events WHERE kind='message' "
-                'AND conversation_id=? ORDER BY rowid DESC LIMIT 1',
-                (selected['conversation_id'],)).fetchone()
+            last, _ = self._latest_inbound(db)
             unhandled = db.execute("SELECT event_id FROM entrance_events WHERE direction<>'outbound' "
-                'AND decision IS NULL ORDER BY rowid DESC LIMIT 1').fetchone()
+                'AND conversation_id=? AND task_id IS NOT NULL AND decision IS NULL '
+                'ORDER BY rowid DESC LIMIT 1', (selected['conversation_id'],)).fetchone()
             replied = db.execute("SELECT event_id,outbound_request_id FROM entrance_events "
                 "WHERE direction='outbound' ORDER BY rowid DESC LIMIT 1").fetchone()
             return {'now_utc_seconds': self.clock(), 'display_timezone': 'Asia/Shanghai',
-                'latest_inbound_event_id': last[0] if last else None,
+                'latest_inbound_event_id': last,
                 'latest_unhandled_event_id': unhandled[0] if unhandled else None,
                 'last_reply_request_id': replied['outbound_request_id'] if replied else None,
                 'role_revision': ROLE_REVISION, 'native_tools_intercepted': False}
 
-        def claim(self, node):
-            task = super().claim(node)
-            if task is None:
-                task = self._entrance_fresh_after_closed_failure(node)
+        def _retain_entrance_backlog(self, db, node, task_ids=None):
+            if task_ids is not None and not isinstance(task_ids, (list, tuple, set, frozenset)):
+                return  # The original selector validates its explicit set.
+            now = self.clock()
+            member = db.execute('SELECT capabilities FROM nodes WHERE id=? AND seen>?',
+                                (node, now - 60)).fetchone()
+            if member is None or selected['capability'] not in json.loads(member[0]):
+                return
+            midnight = (_shanghai_day(int(now * 1000)) * _DAY_MS - _SHANGHAI_OFFSET_MS) // 1000
+            rows = db.execute("""SELECT e.event_id,e.task_id,e.kind,e.source_ref,e.text,e.metadata,e.received_at,
+                    t.checkpoint
+                FROM tasks t JOIN entrance_events e ON e.task_id=t.id
+                WHERE t.status='pending' AND t.epoch=0 AND t.attempts=0 AND t.required=?
+                AND e.conversation_id=? AND e.task_id='entrance-'||e.event_id
+                AND e.decision IS NULL AND e.processed_at IS NULL AND e.outbound_request_id IS NULL
+                AND ((e.kind='message' AND e.direction='inbound'
+                    AND EXISTS (SELECT 1 FROM inbox WHERE id=e.source_ref))
+                  OR (e.kind='notification' AND e.direction='internal' AND e.received_at<?))""",
+                (json.dumps([selected['capability']]), selected['conversation_id'], midnight)).fetchall()
+            for row in rows:
+                if task_ids is not None and row['task_id'] not in task_ids:
+                    continue
+                if json.loads(row['checkpoint']) != {}:
+                    continue
+                metadata = json.loads(row['metadata'])
+                if row['kind'] == 'message':
+                    original = _original_milliseconds(metadata)
+                    # A prior-day local receipt can establish that a message
+                    # was already here, without inventing a platform timestamp.
+                    observed = original if original is not None else row['received_at'] * 1000
+                    if observed >= midnight * 1000:
+                        continue
+                    reason = 'previous_day_owner_message'
+                else:
+                    request_id = row['source_ref']
+                    prefix, _, source_id = request_id.partition('-')
+                    source_task = metadata.get('source_task_id')
+                    task_id, _, epoch = source_id.rpartition('-')
+                    result_template = (prefix == 'result' and row['text'] in _RESULT_TEMPLATES
+                                       and source_task == task_id and db.execute(
+                        "SELECT 1 FROM tasks WHERE id=? AND CAST(epoch AS TEXT)=? AND COALESCE(result,'')=''",
+                        (source_task, epoch)).fetchone() is not None)
+                    inbox_template = (prefix in _TEMPLATE_NOTICES and db.execute(
+                        'SELECT 1 FROM inbox WHERE id=?', (source_id,)).fetchone() is not None)
+                    if not (result_template or inbox_template):
+                        continue
+                    reason = 'previous_day_notification_template'
+                decision = {'kind': 'retained_history', 'reason': reason, 'recorded_at': now}
+                db.execute('UPDATE entrance_events SET decision=? WHERE event_id=?',
+                           (canonical(decision), row['event_id']))
+                db.execute("UPDATE tasks SET status='completed' WHERE id=?", (row['task_id'],))
+
+        def _prepare_entrance_claim(self, db, task):
             if task is not None and task['scope'] == selected['scope']:
-                with self.transaction() as db:
-                    db.execute('UPDATE entrance_events SET processed_at=COALESCE(processed_at,?) '
-                               'WHERE task_id=?', (self.clock(), task['id']))
-                    task['context']['entrance_current'] = self._entrance_current(db)
+                db.execute('UPDATE entrance_events SET processed_at=COALESCE(processed_at,?) '
+                           'WHERE task_id=?', (self.clock(), task['id']))
+                task['context']['entrance_current'] = self._entrance_current(db)
             return task
 
         def _entrance_fresh_after_closed_failure(self, node):
@@ -300,6 +421,7 @@ def entrance_store_class(original_store, policy, media=None):
                 member = db.execute('SELECT * FROM nodes WHERE id=? AND seen>?', (node, now - 60)).fetchone()
                 if not member or selected['capability'] not in json.loads(member['capabilities']):
                     return None
+                self._retain_entrance_backlog(db, node)
                 if db.execute("SELECT 1 FROM tasks WHERE scope=? AND status='running' AND deadline>?",
                               (selected['scope'], now)).fetchone():
                     return None
@@ -345,7 +467,7 @@ def entrance_store_class(original_store, policy, media=None):
                 native['state'] = state
                 task['sessions'], task['session'] = {'codex': native}, native
                 task['memories'], task['children'] = [], []
-                return task
+                return self._prepare_entrance_claim(db, task)
 
         def _entrance_history(self, db, arguments):
             source = arguments.get('source', 'events')
@@ -615,4 +737,44 @@ def entrance_store_class(original_store, policy, media=None):
                 db.execute('UPDATE entrance_send_observations SET completed_at=?,outcome=?,platform_message_id=? '
                     'WHERE request_id=?', (self.clock(), status, str(message) if message is not None else None, request_id))
 
-    return EntranceStore
+    if callable(getattr(original_store, '_claim_in_db', None)):
+        class TransactionalEntranceStore(EntranceStore):
+            def _claim_in_db(self, db, node, task_ids=None):
+                self._retain_entrance_backlog(db, node, task_ids)
+                task = super()._claim_in_db(db, node, task_ids=task_ids)
+                return self._prepare_entrance_claim(db, task)
+
+            def claim(self, node, task_ids=None):
+                task = super().claim(node, task_ids=task_ids)
+                if task is None and task_ids is None:
+                    return self._entrance_fresh_after_closed_failure(node)
+                return task
+
+        return TransactionalEntranceStore
+
+    class LegacyEntranceStore(EntranceStore):
+        _claim_writer = threading.local()
+
+        @contextmanager
+        def transaction(self):
+            claim = getattr(self._claim_writer, 'claim', None)
+            if claim is not None and claim[0] is self:
+                yield claim[1]
+            else:
+                with super().transaction() as db:
+                    yield db
+
+        def claim(self, node):
+            # The frozen Store opens transactions for election and selection.
+            # Share their writer with the gate so a poll cannot race selection.
+            with self.transaction() as db:
+                self._retain_entrance_backlog(db, node)
+                previous = getattr(self._claim_writer, 'claim', None)
+                self._claim_writer.claim = (self, db)
+                try:
+                    task = self._prepare_entrance_claim(db, super().claim(node))
+                finally:
+                    self._claim_writer.claim = previous
+            return task if task is not None else self._entrance_fresh_after_closed_failure(node)
+
+    return LegacyEntranceStore

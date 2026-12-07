@@ -145,6 +145,28 @@ class EntranceTests(unittest.TestCase):
             'observed_latest_message_id': newer}, identity='current-reply')
         self.assertEqual(1, len(self.rows('outbox')))
 
+    def test_previous_day_backlog_is_history_when_todays_input_arrives(self):
+        today = dict(self.message('today', '看今天的新问题'), create_time_ms=int(self.now * 1000))
+        old = dict(self.message('yesterday', '昨天的问题'), create_time_ms=str(int(self.now * 1000) - 86400000))
+        self.store.ingest([today, old, old], 'original-cursor', 'owner', 'bot')
+        self.assertEqual({message_identity(today), message_identity(old)}, {row['id'] for row in self.rows('inbox')})
+        self.assertEqual(['entrance-' + message_identity(today)], [row['id'] for row in self.rows('tasks')])
+        archived = next(row for row in self.rows('entrance_events') if row['event_id'] == message_identity(old))
+        self.assertEqual('history', archived['kind'])
+        self.assertIsNone(archived['task_id'])
+        meta = json.loads(archived['metadata'])
+        self.assertEqual(old['create_time_ms'], meta['original_time']['raw'])
+        self.assertEqual([], self.rows('outbox'))
+        history = self.action(self.store.claim('entry'), 'history', {})
+        self.assertEqual(message_identity(today), history['latest_inbound_event_id'])
+
+    def test_late_same_day_input_keeps_platform_message_order(self):
+        later = self.receive(dict(self.message('later'), create_time_ms=int(self.now * 1000)))
+        self.receive(dict(self.message('earlier'), create_time_ms=int(self.now * 1000) - 1000))
+        self.assertEqual(2, len(self.rows('tasks')))
+        with self.store.transaction() as db:
+            self.assertEqual(later, self.store._entrance_current(db)['latest_inbound_event_id'])
+
     def test_handoff_is_explicit_same_original_id_verified_pending_not_execution(self):
         event_id = self.receive()
         task = self.store.claim('entry')
@@ -175,6 +197,19 @@ class EntranceTests(unittest.TestCase):
         self.assertEqual([], self.rows('outbox'))
         self.store.enqueue('authorized-direct', 'Leader direct owner communication')
         self.assertEqual('authorized-direct', self.rows('outbox')[0]['id'])
+
+    def test_explicit_media_goes_to_channel_once_without_internal_notice(self):
+        store_class = entrance_store_class(Store, POLICY, self.media)
+        store = store_class(self.root / 'current.sqlite', clock=lambda: self.now)
+        items = [{'type': 2, 'image_item': {'media': {'aes_key': 'fixture-only'}}}]
+        for _ in range(2):
+            self.assertEqual('explicit-image', store.enqueue_media('explicit-image', items))
+        self.assertEqual('pending', store.send_status('explicit-image')['status'])
+        with store.transaction() as db:
+            self.assertEqual(1, db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM entrance_events').fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM tasks').fetchone()[0])
+        self.assertEqual(items, json.loads(store.next_send()['media_items']))
 
     def test_media_materializes_shared_adapter_bytes_without_exposing_raw_reference(self):
         identity = self.receive(self.message('image', items=[{'type': 2, 'image_item': {

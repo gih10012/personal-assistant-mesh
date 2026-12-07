@@ -16,7 +16,8 @@ class PhoneConversationTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         store_type = _load_store(_patched_source(_original_source()))
-        self.store = entrance_store_class(store_type, POLICY)(Path(directory.name) / 'chat.sqlite')
+        self.store = entrance_store_class(store_type, POLICY)(
+            Path(directory.name) / 'chat.sqlite', clock=lambda: 1700000002)
         self.scope = validate_policy(POLICY)
         self.store.heartbeat('entry', [self.scope['capability']])
         self.chat = PhoneChat(self.store)
