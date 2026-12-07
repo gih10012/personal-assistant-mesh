@@ -49,6 +49,7 @@ export class VoterDriver {
     this.Voter = Voter; this.store = store; this.config = validateConfig(config); this.clock = clock;
     this.allowCompaction = allowCompaction === true;
     this.state = null; this.durable = null; this.core = null; this.tail = Promise.resolve(); this.dead = false;
+    this.readOnlyExchanges = { day: '', events: 0 };
   }
   serial(action) {
     const result = this.tail.then(() => { need(!this.dead, 'core_closed_reconstruct_required'); return action(); });
@@ -79,12 +80,21 @@ export class VoterDriver {
       return this.status();
     });
   }
-  quota() {
+  quotaForToday() {
     const day = new Date(this.clock()).toISOString().slice(0, 10);
-    if (this.state.quota.day !== day) this.state.quota = { day, rows: 0, events: 0 };
-    need(this.state.quota.rows < DAY_ROWS - 8 && this.state.quota.events < DAY_EVENTS, 'daily_free_budget_hold');
+    const quota = this.state.quota.day === day ? this.state.quota : { day, rows: 0, events: 0 };
+    need(quota.rows < DAY_ROWS - 8 && quota.events < DAY_EVENTS, 'daily_free_budget_hold');
+    return quota;
   }
+  quota() { this.state.quota = this.quotaForToday(); }
   event() { this.quota(); this.state.quota.events++; }
+  countReadOnlyExchange() {
+    const quota = this.quotaForToday();
+    const events = this.readOnlyExchanges.day === quota.day ? this.readOnlyExchanges.events : 0;
+    // Deny at the instance budget without writing a row or stopping live delivery.
+    need(quota.events + events < DAY_EVENTS, 'daily_free_budget_hold');
+    this.readOnlyExchanges = { day: quota.day, events: events + 1 };
+  }
   async save() {
     need(Object.keys(this.state.receipts).length <= MAX_ENTRIES, 'original_receipt_capacity');
     this.quota(); this.state.quota.rows++;
@@ -120,6 +130,7 @@ export class VoterDriver {
       owner_read_consistency: 'local_durable_applied',
       receipts: clone(state.receipts), queued_messages: state.outbox.length,
       pending_original_input: state.pending !== null, hold: state.hold, quota: clone(state.quota),
+      read_only_exchanges_since_start: { ...this.readOnlyExchanges },
       snapshot_capable: this.snapshotCapable(),
       compaction_enabled: this.allowCompaction && this.snapshotCapable(),
       core_closed: this.dead, business_fencing: false, ha_qualified: false };
@@ -229,9 +240,9 @@ export class VoterDriver {
       this.closeCore(); throw error;
     }
   }
-  // The caller holds serial() and has verified both signatures. Fold a matching
-  // ACK deletion into the same durable save as receive (or the idle event).
-  async deliver(from, packet, verified, ack) {
+  // The caller holds serial() and has verified the supplied packet and ACK.
+  // Fold a matching ACK deletion into the same durable save as receive.
+  async deliver(from, packet, verified, ack, { readOnlyExchange = false } = {}) {
     need(this.state.enabled && !this.expired(), 'voter_disabled');
     if (verified?.header.snapshot) {
       need(this.snapshotCapable(), 'snapshot_requires_qualified_port_export');
@@ -241,12 +252,30 @@ export class VoterDriver {
     const list = this.state.received[from], last = list.at(-1)?.sequence ?? 0;
     const head = this.state.outbox.find(row => row.to === from);
     if (ack) need(ack.sequence <= (head?.sequence ?? this.state.next[from]), 'ack_beyond_original_head');
-    if (packet && packet.sequence <= last) {
+    const newPacket = packet && packet.sequence > last;
+    const retireHead = ack && head?.sequence === ack.sequence;
+    if (packet && !newPacket) {
       need(list.some(row => row.sequence === packet.sequence && row.hash === verified.hash), 'replay_content_or_window');
     } else if (packet) need(packet.sequence === last + 1, 'ordered_peer_sequence_required');
+
+    const durable = this.durable;
+    if (readOnlyExchange && !newPacket && !retireHead && durable.enabled &&
+      !this.state.pending && !durable.pending && !this.state.hold && !durable.hold) {
+      const durableHead = durable.outbox.find(row => row.to === from);
+      // A retry can only observe an ACK already earned by the original save.
+      // An ACK for the currently durable head still needs a durable dequeue.
+      const ackAlreadyRetired = !ack || (durableHead ? ack.sequence < durableHead.sequence : ack.sequence <= durable.next[from]);
+      const packetAlreadyReceived = !packet || durable.received[from].some(row =>
+        row.sequence === packet.sequence && row.hash === verified.hash);
+      if (ackAlreadyRetired && packetAlreadyReceived) {
+        this.countReadOnlyExchange();
+        return packet ? acknowledgement(this.config, packet) : null;
+      }
+    }
+
     this.event();
-    if (ack && head?.sequence === ack.sequence) this.state.outbox.splice(this.state.outbox.indexOf(head), 1);
-    if (packet && packet.sequence > last) {
+    if (retireHead) this.state.outbox.splice(this.state.outbox.indexOf(head), 1);
+    if (newPacket) {
       if (verified.header.type === 3 || verified.header.type === MSG_HEARTBEAT) this.state.leader_hint = from;
       await this.process({ kind: 'peer', sender: from, sequence: packet.sequence,
         hash: verified.hash, wire: [...verified.wire] });
@@ -261,11 +290,11 @@ export class VoterDriver {
     const verified = await verifyExchange(this.config, request, this.clock());
     return this.serial(async () => {
       need(request.expires_ms > this.clock(), 'exchange_expiry');
-      const ack = await this.deliver(request.from, request.packet, verified, request.ack);
+      const ack = await this.deliver(request.from, request.packet, verified, request.ack, { readOnlyExchange: true });
       // The signed request can retrieve only this exact successor, even if an
       // old poll is replayed after another request has advanced the outbox.
       const sequence = (request.ack?.sequence ?? 0) + 1;
-      const packet = this.state.outbox.find(row => row.to === request.from && row.sequence === sequence);
+      const packet = this.durable.outbox.find(row => row.to === request.from && row.sequence === sequence);
       return { format: 'amita-raft-exchange-result/1', ack, packet: packet ? clone(packet) : null };
     });
   }
@@ -290,7 +319,7 @@ export class VoterDriver {
         'exchange_result_binding');
       verified = await verify(this.config, result.packet);
     }
-    return this.serial(() => this.deliver(request.to, result.packet, verified, result.ack));
+    return this.serial(() => this.deliver(request.to, result.packet, verified, result.ack, { readOnlyExchange: true }));
   }
   async tick({ alarmWrite = false } = {}) {
     return this.serial(async () => {

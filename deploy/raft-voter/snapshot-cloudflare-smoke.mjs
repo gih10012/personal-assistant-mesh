@@ -115,6 +115,17 @@ test('Workerd SQLite restores a leader snapshot and its original owner state aft
     await holder.enable(true);
   }
   const leader = holders.get(1);
+  const idleBefore = (await manage('status')).quota;
+  const idleExchanges = 32;
+  for (let i = 0; i < idleExchanges; i++) {
+    const holder = holders.get(1 + i % 2);
+    const request = await exchangeRequest(holder.config, 3, null, null, Date.now());
+    assert.deepEqual(await post('/raft/exchange', request), { format: 'amita-raft-exchange-result/1', ack: null, packet: null });
+  }
+  const idleAfter = await manage('status');
+  assert.deepEqual(idleAfter.quota, idleBefore, 'signed empty exchanges must write zero SQLite rows or durable events');
+  assert.equal(idleAfter.read_only_exchanges_since_start.events, idleExchanges);
+
   const flushers = [...holders.values()].map(holder => flusher(holder, row => holders.get(row.to).receive(row)));
   async function betweenHolders() {
     for (let round = 0; round < 32; round++) {
@@ -128,7 +139,7 @@ test('Workerd SQLite restores a leader snapshot and its original owner state aft
     await leader.tick();
     await betweenHolders();
   }
-  let transmittedSnapshot;
+  let transmittedSnapshot, exchangeWrites;
   async function exchange() {
     for (let round = 0; round < 64; round++) {
       // The holders advance a simulation clock for elections. Workerd verifies real request expiry.
@@ -136,6 +147,29 @@ test('Workerd SQLite restores a leader snapshot and its original owner state aft
       const request = await exchangeRequest(leader.config, 3, packet, ack, Date.now());
       const result = await post('/raft/exchange', request);
       await leader.finishExchange(request, result);
+      if (packet && result.packet && !exchangeWrites) {
+        const beforeReplay = await manage('status');
+        assert.deepEqual(await post('/raft/exchange', request), result);
+        const afterReplay = await manage('status');
+        assert.deepEqual(afterReplay.quota, beforeReplay.quota, 'durable packet replay must write zero rows');
+
+        const { ack: receivedAck } = await leader.prepareExchange(3);
+        assert.equal(receivedAck.sequence, result.packet.sequence);
+        const dequeue = await exchangeRequest(leader.config, 3, null, receivedAck, Date.now());
+        const dequeued = await post('/raft/exchange', dequeue);
+        const afterDequeue = await manage('status');
+        assert.equal(afterDequeue.quota.rows - afterReplay.quota.rows, 1, 'live head must be durably retired');
+        assert.equal(afterDequeue.queued_messages, afterReplay.queued_messages - 1);
+        assert.deepEqual(await post('/raft/exchange', dequeue), dequeued);
+        const afterRetiredAck = await manage('status');
+        assert.deepEqual(afterRetiredAck.quota, afterDequeue.quota, 'retired ACK replay must write zero rows');
+        assert.deepEqual(await post('/raft/exchange', request), { ...result, packet: null },
+          'replaying the original signed cursor cannot return a later packet');
+        exchangeWrites = { idle_exchanges: idleExchanges, idle_rows_written: idleAfter.quota.rows - idleBefore.rows,
+          replayed_packet_rows_written: afterReplay.quota.rows - beforeReplay.quota.rows,
+          live_dequeue_rows_written: afterDequeue.quota.rows - afterReplay.quota.rows,
+          retired_ack_rows_written: afterRetiredAck.quota.rows - afterDequeue.quota.rows };
+      }
       if (packet) {
         const checkpoint = message(decode64(packet.wire)).snapshot;
         if (checkpoint) transmittedSnapshot = Buffer.from(checkpoint);
@@ -172,6 +206,7 @@ test('Workerd SQLite restores a leader snapshot and its original owner state aft
     await exchange();
   }
   assert.ok(transmittedSnapshot, 'leader did not send its checkpoint to the lagging Durable Object');
+  assert.ok(exchangeWrites, 'no original packet and ACK were replayed');
   assert.ok(transmittedSnapshot.equals(Buffer.from((await leader.store.read()).stable.snapshot)),
     'leader sent bytes different from its stored checkpoint');
 
@@ -202,4 +237,5 @@ test('Workerd SQLite restores a leader snapshot and its original owner state aft
   assert.equal(localCheckpoint.applied, restoredSuffix.applied);
   assert.equal(localCheckpoint.retained_entries, 0);
   assert.ok(localCheckpoint.snapshot_bytes > transmittedSnapshot.length);
+  console.log(JSON.stringify(exchangeWrites));
 });

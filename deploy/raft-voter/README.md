@@ -682,6 +682,13 @@ next sequence. Receipt and queue changes share the existing durable save
 barrier. Lost responses, restarts and replay reuse the original sequences.
 Only a matching signed ACK retires a queued packet.
 
+A validated exchange can read the durable state without saving when the packet
+is absent or matches the retained original sequence and hash, and the ACK is
+absent or its original packet is already retired. This includes a retry that
+returns the same durable successor. A new packet or an ACK for the live queue
+head still goes through the durable save. The check runs in the same serial
+queue as writes and requires the enabled voter and a valid qualification window.
+
 The Node voter's private `exchange_poll_batch` map sets a per-tick limit of
 2–8 exchanges for explicitly listed polling peer IDs. For example,
 `"exchange_poll_batch": {"2": 4}` allows up to four exchanges on voter 2's poll
@@ -813,13 +820,31 @@ before enabling continuous production ticks. The approximate two-minute Goal
 remains an unfulfilled real deployment/failover requirement.
 
 For two outbound-only holders polling every five seconds, the steady full-day
-estimate is 34,560 Worker requests and 51,840 DO invocations including 17,280
-alarms. With one durable event save per poll, one save per tick and one alarm
-write per tick, the estimate is 69,120 rows written. Elections, log changes,
-activations and extra Ready batches can add writes. Startup, status and rejected
-traffic also draw on shared account quotas. The default one packet each way per
-holder tick limits recovery throughput. A sustained backlog of distinct
-heartbeats or other messages can still reach the 256-packet outbox limit.
+estimate is 34,560 requests across the Worker ingress and 34,560 exchange
+invocations at the DO. A campaigning DO adds 17,280 alarm invocations per
+day. The vote-only candidate has no recurring alarm. Every poll still uses
+request capacity through the ingress and DO even when it writes no rows.
+Verify Workers, Pages if used, and DO request accounting and shared account
+headroom independently of the SQL write budget. Startup, status, retries,
+rejected ingress, and other services also consume platform capacity.
+
+In isolated vote-only Workerd/SQLite, 32 signed empty polls from the two holders
+used 32 SQL rows and 32 durable events before the change. The same 32 polls used
+zero rows and zero durable events after the change. Replaying a durable packet
+and replaying an already retired ACK each used zero rows. Dequeuing the live
+head used one row. An idle route polled every five seconds would avoid 17,280
+SQL rows per day. Measure actual write rates with leader heartbeats, elections,
+log updates and catch-up before continuous operation. The 256-packet outbox
+and the one-packet default per holder poll still bound catch-up.
+
+Status reports accepted read-only exchanges for the recorded UTC day in
+`read_only_exchanges_since_start`. The 90,000-event budget checks this in-memory
+count alongside the existing event count for read-only admission. Rejection at
+the limit costs no SQL row, and read-only counts do not reduce the mutating
+delivery allowance. Reconstruction resets that instance count. Its scope is
+local to a driver, so account-level request ceilings still depend on ingress and
+platform limits. This local test does not establish the deployed CPU, request
+or write budget, or production failover and business-writer qualification.
 
 The earlier digest-only laptop/VPS/Cloudflare trial observed a term-1 VPS leader
 followed by a term-2 laptop leader in 96.325 seconds. The subsequent typed
