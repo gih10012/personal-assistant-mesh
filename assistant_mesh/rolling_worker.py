@@ -30,18 +30,40 @@ class RunnerSession:
         self.connected = False
         self.stop = threading.Event()
         self.lock = threading.Lock()
+        self.quiescence_generation = 0
 
     def call(self, action, body=None):
+        with self.lock:
+            generation = self.quiescence_generation
         try:
             result = request(self.socket_path, action, body, self.runner, self.token)
         except (OSError, ValueError):
-            self.connected = False
+            self._observe(action, generation, None)
             raise
-        with self.lock:
-            self.connected = True
-            self.state = result.get('state', self.state)
-            self.busy = result.get('busy', self.busy)
+        self._observe(action, generation, result)
         return result
+
+    def _observe(self, action, generation, result):
+        with self.lock:
+            if action == 'quiescent':
+                # An in-flight heartbeat can predate the transition. Observe
+                # it again before resuming from an uncertain control reply.
+                self.quiescence_generation += 1
+            elif generation != self.quiescence_generation:
+                return
+            self.connected = result is not None
+            if result is not None:
+                self.state = result.get('state', self.state)
+                self.busy = result.get('busy', self.busy)
+
+    def quiesce_if_idle(self):
+        with self.lock:
+            if not self.connected or self.state not in ('draining', 'retained') or self.busy:
+                return
+        try:
+            self.call('quiescent')
+        except (OSError, ValueError):
+            pass  # A new heartbeat will show whether the transition committed.
 
     def start(self):
         self.call('ready')
@@ -218,8 +240,7 @@ def run_worker(factory, session=None):
     session.start()
     try:
         while not session.wait_active():
-            if session.state in ('draining', 'retained') and not session.busy:
-                session.call('quiescent')
+            session.quiesce_if_idle()
             if session.state == 'stopped' or session.stop.is_set():
                 return 0
         worker = factory()
@@ -233,8 +254,7 @@ def run_worker(factory, session=None):
                 except (OSError, ValueError):
                     worker.stop.wait(0.2)
                     continue
-            if session.connected and session.state in ('draining', 'retained') and not session.busy:
-                session.call('quiescent')
+            session.quiesce_if_idle()
             if session.connected and session.state == 'stopped':
                 return 0
             if not session.connected or session.state != 'active' or gate.unknown or session.busy:

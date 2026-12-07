@@ -336,6 +336,35 @@ class Worker:
 run_worker(Worker)
 '''
 
+QUIESCENT_TIMEOUT_CHILD = r'''
+import sys
+from assistant_mesh import rolling_worker
+
+original_request = rolling_worker.request
+commit_before_timeout = sys.argv[2] == 'committed'
+quiescent_attempts = 0
+observed_after_timeout = False
+
+def drop_quiescent_reply(socket_path, action, body, runner, token):
+    global quiescent_attempts, observed_after_timeout
+    args = (socket_path, action, body, runner, token)
+    if action == 'quiescent':
+        quiescent_attempts += 1
+        if quiescent_attempts == 1:
+            if commit_before_timeout:
+                original_request(*args)
+            raise TimeoutError('isolated quiescent reply timeout')
+        assert observed_after_timeout and not commit_before_timeout
+    result = original_request(*args)
+    if action == 'heartbeat' and quiescent_attempts:
+        observed_after_timeout = True
+    return result
+
+rolling_worker.request = drop_quiescent_reply
+''' + CHILD + r'''
+Path(sys.argv[3]).write_text(str(quiescent_attempts))
+'''
+
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux process adapter')
 class RollingRuntimeProcessTests(unittest.TestCase):
@@ -401,7 +430,9 @@ class RollingRuntimeProcessTests(unittest.TestCase):
         return request(self.socket, 'activate', {'operation': operation, 'runner': runner})
 
     def test_real_cli_standby_roll_rollback_and_parent_restart_keep_control_durable(self):
-        old, old_marker = self.stage('old')
+        old_marker = self.root / 'old.marker'
+        old, _ = self.stage('old', [sys.executable, '-c', QUIESCENT_TIMEOUT_CHILD,
+                                    str(old_marker), 'uncommitted', str(self.root / 'old.exit')])
         self.wait(lambda: self.row(old)['state'] == 'standby')
         self.assertFalse(old_marker.exists())  # Factory/account/model path not entered.
         self.activate(old, 'activate-old')
@@ -444,6 +475,18 @@ class RollingRuntimeProcessTests(unittest.TestCase):
             stderr=subprocess.PIPE, universal_newlines=True, timeout=5)
         self.assertEqual(0, cli.returncode, cli.stderr)
         self.assertEqual('not_checked', json.loads(cli.stdout)['model_availability'])
+
+    def test_standby_observes_committed_owner_drain_after_quiescent_timeout(self):
+        marker = self.root / 'drained.marker'
+        exited = self.root / 'drained.exit'
+        runner, _ = self.stage('drained', [sys.executable, '-c', QUIESCENT_TIMEOUT_CHILD,
+                                          str(marker), 'committed', str(exited)])
+        self.wait(lambda: self.row(runner)['state'] == 'standby')
+        request(self.socket, 'drain', {'operation': 'owner-drain', 'runner': runner})
+        self.wait(exited.exists)
+        self.assertEqual('1', exited.read_text())
+        self.assertEqual('stopped', self.row(runner)['state'])
+        self.assertFalse(marker.exists())
 
     def test_failed_standby_and_duplicate_stage_do_not_disrupt_active_runner(self):
         old, marker = self.stage('old')

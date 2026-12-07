@@ -306,6 +306,9 @@ class RuntimeStore:
                     db.execute('''UPDATE runners SET pid=?,birth=?,ready=1,
                         state='standby',heartbeat=? WHERE id=?''', (peer_pid, identity, time.time(), runner))
             else:
+                if action == 'heartbeat' and row['ready'] and row['state'] == 'stopped':
+                    # The original runner may have lost its cooperative exit reply.
+                    return {'state': 'stopped', 'busy': row['work'] is not None, 'protocol': PROTOCOL}
                 if not row['ready'] or row['state'] not in LIVE_STATES:
                     raise ValueError('runtime_runner_not_registered')
                 db.execute('UPDATE runners SET heartbeat=? WHERE id=?', (time.time(), runner))
