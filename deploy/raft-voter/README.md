@@ -325,6 +325,49 @@ This mount leaves the channel and general writer runtime stopped. Worker
 authority and quiescence, other mutations, external dispatch and HA qualification
 require their own integration.
 
+### Admit one original operator root task
+
+Use the same activated ledger and signed startup policy. The creation guard
+uses `format: amita-business-writer-http-create/1` and replaces the pause
+guard's `task_id` field with the original typed `task` object.
+
+```json
+{
+  "format": "amita-business-task-create/1",
+  "task_id": "original-task",
+  "request_id": "original-request",
+  "input": "Original operator task",
+  "required": ["leader"],
+  "context": {}
+}
+```
+
+Set the original reserve command's `mutation_sha256` to the canonical digest
+of the complete task object. Capture and persist the local source pin with
+`business_writer_commit.capture_task_create_source(activation, transfer,
+reservation, task, local_holder=holder)`. Install the exact task, reserve
+command and source pin in the private guard. Its operator routes are
+`POST /v1/tasks` with `id`, `request_id`, `operation_id`, `input`, `required`
+and `context`, and `POST /v1/task/status` with the three original IDs.
+
+The CLI payload file holds `input`, `required` and `context`.
+
+```sh
+python3 -m assistant_mesh.cli --config /private/operator.json task-create \
+  --task-id original-task --request-id original-request --operation-id original-create \
+  --payload-file /private/task-content.json
+python3 -m assistant_mesh.cli --config /private/operator.json task-status \
+  --task-id original-task --request-id original-request --operation-id original-create
+```
+
+The first SQLite transaction claims the original task and request IDs with
+the durable start marker. The second transaction creates the pending root
+task and commits its receipt with the journal updates. An interrupted start
+retains both IDs and reports `unknown`. A committed receipt supplies
+`evidence_sha256` for the separately submitted Raft settlement. Local
+`inspect_task_create` and `prevent_task_create` reconcile or record terminal
+nonexecution using the same activation, reservation, task object and source pin.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.

@@ -28,11 +28,11 @@ class API:
         self.config = config
         self.activated_ledger_guard = None
         if 'activated_ledger_guard' in config:
-            from .business_writer_http import ActivatedTaskPause
+            from .business_writer_http import ActivatedTaskMutation
             self.peers = [(read_secret(peer['token_file']), peer) for peer in config['peers']]
             if len({secret for secret, _ in self.peers}) != len(self.peers):
                 raise ValueError('ambiguous_activated_ledger_credential')
-            self.activated_ledger_guard = ActivatedTaskPause(config)
+            self.activated_ledger_guard = ActivatedTaskMutation(config)
             return
         from .channel_authority import validate_config as validate_carrier_config, validate_peer as validate_carrier_peer
         carrier_config = validate_carrier_config(config['channel_carrier']) if 'channel_carrier' in config else None
@@ -235,6 +235,8 @@ class API:
         if method == 'POST' and path == '/v1/task/update' and worker:
             return self.store.update_task(payload['id'], node, payload['epoch'], payload.get('checkpoint'), payload.get('result'), payload.get('status'))
         if method == 'POST' and path == '/v1/tasks' and role == 'operator':
+            if 'operation_id' in payload:
+                raise ValueError('business_writer_activated_guard_required')
             return {'id': self.store.create_task(payload['input'], payload.get('required'), payload.get('parent_id'), payload.get('id'), payload.get('context'))}
         if method == 'POST' and path == '/v1/task/control' and role == 'operator':
             if 'operation_id' in payload:

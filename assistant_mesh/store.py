@@ -230,6 +230,10 @@ class Store:
         Internal composition only: identity/permissions belong to the caller.
         Do not open a nested transaction or commit this connection here.
         """
+        return self._insert_task_in_db(db, text, required, parent_id, task_id, context, clock=self.clock)
+
+    @staticmethod
+    def _task_content(text, required, context):
         if not isinstance(text, str) or not text.strip() or len(text.encode('utf8')) > 65536:
             raise ValueError('invalid_task_input')
         required = required or ['leader']
@@ -246,6 +250,11 @@ class Store:
             if not objective or len(objective) > 4000:
                 raise ValueError('invalid_goal_objective')
             context.setdefault('goal', {'objective': objective, 'status': 'active'})
+        return required, context
+
+    @classmethod
+    def _insert_task_in_db(cls, db, text, required, parent_id, task_id, context, *, clock):
+        required, context = cls._task_content(text, required, context)
         task_id = task_id or uuid.uuid4().hex
         previous = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
         if previous:
@@ -255,9 +264,9 @@ class Store:
             return task_id
         if parent_id and not db.execute('SELECT 1 FROM tasks WHERE id=?', (parent_id,)).fetchone():
             raise ValueError('parent_not_found')
-        scope = self.session_scope(context)
+        scope = cls.session_scope(context)
         db.execute('INSERT INTO tasks(id,parent_id,input,required,status,created,context,scope) VALUES(?,?,?,?,?,?,?,?)',
-                   (task_id, parent_id, text, json.dumps(required), 'pending', self.clock(), json.dumps(context), scope))
+                   (task_id, parent_id, text, json.dumps(required), 'pending', clock(), json.dumps(context), scope))
         return task_id
 
     def ingest(self, messages, cursor, owner, bot):

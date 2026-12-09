@@ -1,4 +1,4 @@
-"""Atomic, local-only task-pause evidence in a pinned activated business ledger."""
+"""Original task mutation evidence in a pinned activated business ledger."""
 from contextlib import closing
 import json
 import os
@@ -16,6 +16,7 @@ from .store import Store
 
 
 PAUSE = 'amita-business-task-pause/1'
+CREATE = 'amita-business-task-create/1'
 STARTED = 'amita-business-writer-started/1'
 COMMITTED = 'amita-business-writer-commit/1'
 NOT_EXECUTED = 'amita-business-writer-nonexecution/1'
@@ -29,10 +30,24 @@ def _identity(path):
     return info.st_dev, info.st_ino
 
 
-def _binding(activation, transfer, reservation, task_id, local_holder):
+def _task_create(mutation):
+    if (not isinstance(mutation, dict)
+            or set(mutation) != {'format', 'task_id', 'request_id', 'input', 'required', 'context'}
+            or mutation['format'] != CREATE
+            or not all(_identifier(mutation[key]) for key in ('task_id', 'request_id'))
+            or not isinstance(mutation['required'], list) or not isinstance(mutation['context'], dict)):
+        raise ValueError('business_writer_task_create_invalid')
+    mutation = json.loads(canonical(mutation))
+    _, context = Store._task_content(mutation['input'], mutation['required'], mutation['context'])
+    Store.session_scope(context)
+    return mutation
+
+
+def _binding(activation, transfer, reservation, mutation, local_holder):
     _validate(transfer, reservation)
-    if (reservation['format'] != RESERVE or not _identifier(task_id)
-            or digest(dict(format=PAUSE, task_id=task_id)) != reservation['mutation_sha256']
+    create = mutation['format'] == CREATE
+    if (reservation['format'] != RESERVE or not _identifier(mutation['task_id'])
+            or digest(mutation) != reservation['mutation_sha256']
             or reservation['grant']['owner'] != local_holder):
         raise ValueError('business_writer_reserved_task_binding_conflict')
     path = Path(activation['database'])
@@ -43,9 +58,11 @@ def _binding(activation, transfer, reservation, task_id, local_holder):
             or digest(_expected(transfer, receipt)[1]) != digest(receipt) or receipt['grant'] != reservation['grant']):
         raise ValueError('business_writer_local_activation_conflict')
     binding = dict(role=reservation['role'], group=reservation['group'], scope=reservation['scope'],
-                   operation_id=reservation['operation_id'], grant=reservation['grant'], task_id=task_id,
+                   operation_id=reservation['operation_id'], grant=reservation['grant'], task_id=mutation['task_id'],
                    activation_sha256=digest(activation), mutation_sha256=reservation['mutation_sha256'],
                    reservation_sha256=digest(reservation))
+    if create:
+        binding['request_id'] = mutation['request_id']
     return path, binding
 
 
@@ -78,11 +95,48 @@ def _require_source(original_source, source):
 
 def capture_task_pause_source(activation, transfer, reservation, task_id, *, local_holder):
     """Pin the original writer file when preparing the operation, before its first dispatch."""
-    path, binding = _binding(activation, transfer, reservation, task_id, local_holder)
+    return _capture_source(activation, transfer, reservation, dict(format=PAUSE, task_id=task_id), local_holder)
+
+
+def capture_task_create_source(activation, transfer, reservation, mutation, *, local_holder):
+    """Pin the activated ledger for the exact original root task creation."""
+    return _capture_source(activation, transfer, reservation, _task_create(mutation), local_holder)
+
+
+def _capture_source(activation, transfer, reservation, mutation, local_holder):
+    path, binding = _binding(activation, transfer, reservation, mutation, local_holder)
     inode = _identity(path)
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode)
+        if mutation['format'] == CREATE:
+            _existing(db, binding)
     return _source(binding, inode)
+
+
+def _create_keys(binding):
+    return tuple('raft-task-create-' + key + '-' + digest(binding[key]) for key in ('request_id', 'task_id'))
+
+
+def _create_claim(binding):
+    return dict(format='amita-business-task-create-identity/1', binding=binding)
+
+
+def _check_create_identity(db, binding, started):
+    keys = _create_keys(binding)
+    rows = db.execute('SELECT fingerprint,response FROM agent_actions WHERE id IN (?,?)', keys).fetchall()
+    if started:
+        claim = _create_claim(binding)
+        fingerprint, response = digest(claim), canonical(claim)
+        if len(rows) != len(keys) or any(row['fingerprint'] != fingerprint or row['response'] != response for row in rows):
+            raise ValueError('business_writer_task_create_identity_conflict')
+    elif rows or db.execute('SELECT 1 FROM tasks WHERE id=?', (binding['task_id'],)).fetchone():
+        raise ValueError('business_writer_task_create_identity_conflict')
+
+
+def _result(binding):
+    if 'request_id' in binding:
+        return dict(id=binding['task_id'], request_id=binding['request_id'], status='pending')
+    return dict(id=binding['task_id'], status='paused')
 
 
 def _existing(db, binding):
@@ -95,6 +149,8 @@ def _existing(db, binding):
             raise ValueError('business_writer_original_operation_conflict')
         records[row['id']] = value
     first = records.get(start_id)
+    if 'request_id' in binding:
+        _check_create_identity(db, binding, first is not None)
     if first is not None and first['format'] == NOT_EXECUTED:
         source = first.get('source')
         if (commit_id in records or first.get('outcome') != 'not_executed' or not isinstance(source, dict)
@@ -106,7 +162,7 @@ def _existing(db, binding):
         receipt = records[commit_id]
         if (start_id not in records or receipt.get('started_sha256') != digest(records[start_id])
                 or receipt.get('outcome') != 'committed'
-                or receipt.get('result') != dict(id=binding['task_id'], status='paused')):
+                or receipt.get('result') != _result(binding)):
             raise ValueError('business_writer_original_commit_evidence_conflict')
         return dict(status='committed', receipt=receipt, evidence_sha256=digest(receipt))
     if start_id in records:
@@ -121,9 +177,19 @@ def _record(db, key, value):
 
 def inspect_task_pause(activation, transfer, reservation, task_id, *, local_holder, original_source=None):
     """Read the original local outcome; absence cannot establish nonexecution."""
-    path, binding = _binding(activation, transfer, reservation, task_id, local_holder)
+    return _inspect(activation, transfer, reservation, dict(format=PAUSE, task_id=task_id),
+                    local_holder, original_source)
+
+
+def inspect_task_create(activation, transfer, reservation, mutation, *, local_holder, original_source):
+    """Reconcile the original root task and request without contacting voters."""
+    return _inspect(activation, transfer, reservation, _task_create(mutation), local_holder, original_source)
+
+
+def _inspect(activation, transfer, reservation, mutation, local_holder, original_source):
+    path, binding = _binding(activation, transfer, reservation, mutation, local_holder)
     inode = _identity(path)
-    if original_source is not None:
+    if mutation['format'] == CREATE or original_source is not None:
         _require_source(original_source, _source(binding, inode))
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode, historical=True)
@@ -133,26 +199,52 @@ def inspect_task_pause(activation, transfer, reservation, task_id, *, local_hold
 def commit_task_pause(activation, transfer, reservation, task_id, *, local_holder,
                       voters, command_member, owner_token_file, timeout=15, original_source=None):
     """Confirm, claim once, then atomically pause and append the original outcome."""
-    return _decide_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder, execute=True,
-                              original_source=original_source, voters=voters, command_member=command_member,
-                              owner_token_file=owner_token_file, timeout=timeout)
+    return _decide(activation, transfer, reservation, dict(format=PAUSE, task_id=task_id), local_holder=local_holder,
+                   execute=True, original_source=original_source, voters=voters, command_member=command_member,
+                   owner_token_file=owner_token_file, timeout=timeout)
 
 
 def prevent_task_pause(activation, transfer, reservation, task_id, *, original_source, local_holder,
                        voters, command_member, owner_token_file, timeout=15):
     """Permanently exclude the original mutation if the pinned source has never started it."""
-    return _decide_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder, execute=False,
-                              original_source=original_source, voters=voters, command_member=command_member,
-                              owner_token_file=owner_token_file, timeout=timeout)
+    return _decide(activation, transfer, reservation, dict(format=PAUSE, task_id=task_id), local_holder=local_holder,
+                   execute=False, original_source=original_source, voters=voters, command_member=command_member,
+                   owner_token_file=owner_token_file, timeout=timeout)
 
 
-def _decide_task_pause(activation, transfer, reservation, task_id, *, local_holder, execute, original_source,
-                       voters, command_member, owner_token_file, timeout):
-    activation, transfer, reservation = json.loads(canonical([activation, transfer, reservation]))
-    path, binding = _binding(activation, transfer, reservation, task_id, local_holder)
+def commit_task_create(activation, transfer, reservation, mutation, *, local_holder, original_source,
+                       voters, command_member, owner_token_file, timeout=15):
+    """Admit the exact root task, then commit its row and receipt together."""
+    return _decide(activation, transfer, reservation, _task_create(mutation), local_holder=local_holder,
+                   execute=True, original_source=original_source, voters=voters, command_member=command_member,
+                   owner_token_file=owner_token_file, timeout=timeout)
+
+
+def prevent_task_create(activation, transfer, reservation, mutation, *, local_holder, original_source,
+                        voters, command_member, owner_token_file, timeout=15):
+    """Record that the original root task creation will never start on this ledger."""
+    return _decide(activation, transfer, reservation, _task_create(mutation), local_holder=local_holder,
+                   execute=False, original_source=original_source, voters=voters, command_member=command_member,
+                   owner_token_file=owner_token_file, timeout=timeout)
+
+
+def _apply(db, mutation, binding):
+    if mutation['format'] == PAUSE:
+        return Store._control_task_in_db(db, binding['task_id'], 'pause', time.time)
+    if db.execute('SELECT 1 FROM tasks WHERE id=?', (binding['task_id'],)).fetchone():
+        raise ValueError('business_writer_task_create_identity_conflict')
+    Store._insert_task_in_db(db, mutation['input'], mutation['required'], None, binding['task_id'],
+                             mutation['context'], clock=time.time)
+    return _result(binding)
+
+
+def _decide(activation, transfer, reservation, mutation, *, local_holder, execute, original_source,
+            voters, command_member, owner_token_file, timeout):
+    activation, transfer, reservation, mutation = json.loads(canonical([activation, transfer, reservation, mutation]))
+    path, binding = _binding(activation, transfer, reservation, mutation, local_holder)
     inode = _identity(path)
     source = _source(binding, inode)
-    if not execute or original_source is not None:
+    if not execute or mutation['format'] == CREATE or original_source is not None:
         _require_source(original_source, source)
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode, historical=True)
@@ -175,6 +267,10 @@ def _decide_task_pause(activation, transfer, reservation, task_id, *, local_hold
         previous = _existing(db, binding)
         if previous is not None:
             return previous
+        if mutation['format'] == CREATE:
+            claim = _create_claim(binding)
+            for key in _create_keys(binding):
+                _record(db, key, claim)
         if execute:
             started = dict(observation, format=STARTED)
             _record(db, start_id, started)
@@ -182,7 +278,7 @@ def _decide_task_pause(activation, transfer, reservation, task_id, *, local_hold
             # Only the caller that inserted the durable start may execute.
             db.execute('BEGIN IMMEDIATE')
             _pin(db, path, activation, inode)
-            result = Store._control_task_in_db(db, task_id, 'pause', time.time)
+            result = _apply(db, mutation, binding)
             receipt = dict(format=COMMITTED, binding=binding, started_sha256=digest(started), outcome='committed', result=result)
             _record(db, commit_id, receipt)
         else:

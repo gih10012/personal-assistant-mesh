@@ -1,17 +1,19 @@
-"""Mount one original operator task pause without starting a business writer."""
+"""Mount one original operator task mutation on an activated ledger."""
 from pathlib import Path
 import re
 import sqlite3
 
 from .business_checkpoint import _read_snapshot
+from .business_journal import digest
 from .business_writer_activation import ACTIVATION, ActivatedLedger
-from .business_writer_commit import inspect_task_pause
+from .business_writer_commit import commit_task_create, inspect_task_create, inspect_task_pause
 from .business_writer_grant import _client_set
 from .business_writer_startup import _configuration, _evidence, _path, _proof
 from .config import private_json
 
 
 FORMAT = 'amita-business-writer-http-pause/1'
+CREATE_FORMAT = 'amita-business-writer-http-create/1'
 
 
 def reject_unfenced_database(database):
@@ -24,12 +26,14 @@ def reject_unfenced_database(database):
                 raise ValueError('business_writer_activated_guard_required')
 
 
-class ActivatedTaskPause:
+class ActivatedTaskMutation:
     def __init__(self, config):
         guard = private_json(_path(config['activated_ledger_guard']))
-        if (not isinstance(guard, dict) or set(guard) != {
-                'format', 'startup_policy', 'task_id', 'reservation', 'original_source', 'command_member',
-                'owner_token_file'} or guard['format'] != FORMAT or not isinstance(guard['original_source'], dict)):
+        common = {'format', 'startup_policy', 'reservation', 'original_source', 'command_member', 'owner_token_file'}
+        self.format = guard.get('format') if isinstance(guard, dict) else None
+        if (self.format not in (FORMAT, CREATE_FORMAT)
+                or set(guard) != common | ({'task'} if self.format == CREATE_FORMAT else {'task_id'})
+                or not isinstance(guard['original_source'], dict)):
             raise ValueError('business_writer_http_guard_invalid')
         startup = private_json(_path(guard['startup_policy']))
         paths = _configuration(startup)
@@ -46,28 +50,50 @@ class ActivatedTaskPause:
         member = guard['command_member']
         if type(member) is not int or member not in _client_set(voters):
             raise ValueError('business_writer_command_member_invalid')
-        self.operation = activation, transfer, guard['reservation'], guard['task_id']
         self.source = dict(local_holder=holder, original_source=guard['original_source'])
         self.admission = dict(voters=voters, command_member=member,
                               owner_token_file=_path(guard['owner_token_file']))
-        inspect_task_pause(*self.operation, **self.source)
-        self.identity = dict(id=guard['task_id'], operation_id=guard['reservation']['operation_id'])
+        if self.format == CREATE_FORMAT:
+            task = guard['task']
+            self._configure(activation, transfer, guard['reservation'], task, inspect_task_create,
+                            commit_task_create, '/v1/tasks')
+            self.identity = dict(id=task['task_id'], request_id=task['request_id'],
+                                 operation_id=guard['reservation']['operation_id'])
+            self.payload = dict(self.identity, input=task['input'], required=task['required'], context=task['context'])
+        else:
+            self._configure(activation, transfer, guard['reservation'], guard['task_id'], inspect_task_pause,
+                            ActivatedLedger.commit_reserved_task_pause, '/v1/task/control')
+            self.identity = dict(id=guard['task_id'], operation_id=guard['reservation']['operation_id'])
+            self.payload = dict(self.identity, command='pause')
+
+    def _configure(self, activation, transfer, reservation, value, inspect, commit, route):
+        self.operation = activation, transfer, reservation, value
+        self.inspect = inspect
+        self.commit = commit
+        self.route = route
+        self.inspect(*self.operation, **self.source)
 
     def dispatch(self, method, path, payload, peer):
-        control = path == '/v1/task/control'
+        control = path == self.route
         if peer.get('role') != 'operator' or method != 'POST' or not (control or path == '/v1/task/status'):
             raise PermissionError('business_writer_http_route_not_authorized')
-        if payload != (dict(self.identity, command='pause') if control else self.identity):
+        if digest(payload) != digest(self.payload if control else self.identity):
             raise ValueError('business_writer_http_original_operation_required')
         try:
             if control:
-                result = ActivatedLedger.commit_reserved_task_pause(*self.operation, **self.source, **self.admission)
+                result = self.commit(*self.operation, **self.source, **self.admission)
             else:
-                result = inspect_task_pause(*self.operation, **self.source)
-            return dict(result, format=FORMAT)
+                result = self.inspect(*self.operation, **self.source)
+            if self.format == CREATE_FORMAT and result['status'] == 'unknown':
+                result.update(self.identity)
+            return dict(result, format=self.format)
         except (OSError, sqlite3.Error, ValueError) as error:
             operation_id = self.identity['operation_id']
             reason = ('majority_reservation_unconfirmed'
                       if str(error) == 'business_writer_mutation_unconfirmed:' + operation_id
                       else 'activated_ledger_operation_unavailable')
-            return dict(format=FORMAT, status='unknown', operation_id=operation_id, reason=reason)
+            identity = self.identity if self.format == CREATE_FORMAT else {'operation_id': operation_id}
+            return dict(identity, format=self.format, status='unknown', reason=reason)
+
+
+ActivatedTaskPause = ActivatedTaskMutation

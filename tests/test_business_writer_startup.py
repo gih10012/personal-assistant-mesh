@@ -23,7 +23,7 @@ from assistant_mesh.business_recovery import prepare_recovery
 from assistant_mesh.business_writer_activation import activate_ledger
 from assistant_mesh.business_writer_grant import Client, _expected
 from assistant_mesh.business_writer_handoff import assemble_transfer, sign_source, sign_target
-from assistant_mesh.business_writer_http import FORMAT as HTTP_FORMAT
+from assistant_mesh.business_writer_http import CREATE_FORMAT as HTTP_CREATE_FORMAT, FORMAT as HTTP_FORMAT
 from assistant_mesh.business_writer_reservation import RESERVE
 from assistant_mesh.server import API, serve
 from tests.test_business_replication import BusinessReplicationTests
@@ -241,6 +241,147 @@ class BusinessWriterStartupTests(unittest.TestCase):
 
     def fingerprint(self):
         return hashlib.sha256(self.database.read_bytes()).hexdigest()
+
+    def test_guarded_operator_creates_the_original_root_task(self):
+        def save(name, value):
+            path = self.root / name
+            path.write_text(value)
+            path.chmod(0o600)
+            return str(path)
+
+        operator = save('create-operator', 'test operator ' + '0' * 32)
+        viewer = save('create-viewer', 'test viewer ' + '0' * 32)
+        owner = save('create-voter-owner', 'test owner ' + '0' * 32)
+        voters = dict(voters=[dict(member=member, control_url='http://127.0.0.1:' + str(8000 + member),
+                                   token_file=operator) for member in (1, 2)])
+        Path(self.config['voter_config']).write_text(canonical(voters))
+        policy = save('create-startup.json', canonical(self.config))
+        activation = json.loads(Path(self.config['activation']).read_text())
+        identity = dict(id='root-original', request_id='request-original', operation_id='create-original')
+        content = dict(input='/plan Original operator task', required=['leader'], context={'option': True})
+        task = dict(content, format=commit.CREATE, task_id=identity['id'], request_id=identity['request_id'])
+
+        def reserve(mutation, operation_id):
+            return dict({key: self.proposal[key] for key in ('role', 'group', 'scope')}, format=RESERVE,
+                        grant=self.config['sole_live_grant'], operation_id=operation_id, mutation_sha256=digest(mutation))
+
+        def admission(reservation):
+            return dict(receipt=activation['receipt'], status='reservation_confirmed',
+                        replica_writer_reservation=reservation['operation_id'], members=[1, 2],
+                        command_receipt=dict(reservation, format='amita-replica-writer-reservation-receipt/1',
+                                             index=3, term=1, status='applied', request_sha256=digest(reservation)),
+                        barrier=dict(format='amita-quorum-digest/1', operation_id='create-barrier', index=4, term=1,
+                                     digest=digest(['create-barrier', digest(self.proposal), digest(reservation)])))
+
+        def original_source(reservation, mutation):
+            return commit.capture_task_create_source(activation, self.proposal, reservation, mutation,
+                                                     local_holder='target')
+
+        reservation = reserve(task, identity['operation_id'])
+        source = original_source(reservation, task)
+        guard = save('create-guard.json', canonical(dict(format=HTTP_CREATE_FORMAT, startup_policy=policy, task=task,
+                     reservation=reservation, original_source=source, command_member=1, owner_token_file=owner)))
+        config = dict(port=0, peers=[dict(role='operator', token_file=operator), dict(role='viewer', token_file=viewer)],
+                      database=str(self.database), activated_ledger_guard=guard)
+        payload = dict(identity, **content)
+        status = '/v1/task/status'
+        unknown = dict(identity, format=HTTP_CREATE_FORMAT, status='unknown')
+        uncertain = ValueError('business_writer_mutation_unconfirmed:' + identity['operation_id'])
+        ready = Queue()
+        before = self.fingerprint()
+        with patch('assistant_mesh.server.Store', side_effect=AssertionError('unfenced Store opened')), \
+                patch('assistant_mesh.server._start_channel', side_effect=AssertionError('channel started')), \
+                patch.object(commit, 'confirm_replica_mutation', side_effect=[uncertain, admission(reservation)]) as confirm:
+            thread = Thread(target=serve, args=(config, lambda server, *_: ready.put(server)), daemon=True)
+            thread.start()
+            server = ready.get(timeout=5)
+            try:
+                url = 'http://127.0.0.1:' + str(server.server_port)
+                client = Client(dict(control_url=url, token_file=operator))
+                viewed = Client(dict(control_url=url, token_file=viewer))
+                for peer, body, code in ((viewed, payload, 403),
+                                         (client, dict(payload, parent_id='child'), 400),
+                                         (client, dict(payload, request_id='different'), 400),
+                                         (client, dict(payload, context={'option': 1}), 400)):
+                    with self.assertRaises(HTTPError) as denied:
+                        peer.request('/v1/tasks', body)
+                    self.assertEqual(denied.exception.code, code)
+                self.assertEqual(client.request(status, identity), unknown)
+                confirm.assert_not_called()
+                self.assertEqual(client.request('/v1/tasks', payload),
+                                 dict(unknown, reason='majority_reservation_unconfirmed'))
+                self.assertEqual(before, self.fingerprint())
+
+                cli_config = save('create-client.json', canonical(dict(control_url=url, token_file=operator)))
+                payload_file = save('create-content.json', canonical(content))
+
+                def cli(command, *extra):
+                    return json.loads(subprocess.run(
+                        (sys.executable, '-m', 'assistant_mesh.cli', '--config', cli_config, command, '--task-id',
+                         identity['id'], '--request-id', identity['request_id'], '--operation-id',
+                         identity['operation_id'], *extra), text=True, capture_output=True, timeout=10, check=True).stdout)
+
+                committed = cli('task-create', '--payload-file', payload_file)
+                self.assertEqual(committed['receipt']['result'],
+                                 dict(id=identity['id'], request_id=identity['request_id'], status='pending'))
+                self.assertEqual(committed['receipt']['binding']['mutation_sha256'], digest(task))
+                self.assertEqual(committed['evidence_sha256'], digest(committed['receipt']))
+                self.assertEqual(cli('task-status'), committed)
+                self.assertEqual(client.request('/v1/tasks', payload), committed)
+                self.assertEqual(confirm.call_count, 2)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+        with sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True) as db:
+            row = db.execute('SELECT parent_id,input,required,context,status FROM tasks WHERE id=?',
+                             (identity['id'],)).fetchone()
+            self.assertEqual(row[:2], (None, content['input']))
+            self.assertEqual(json.loads(row[2]), content['required'])
+            self.assertEqual(json.loads(row[3]), dict(content['context'], mode='plan'))
+            self.assertEqual(row[4], 'pending')
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM " + PREFIX +
+                "events WHERE table_name='tasks' AND operation='upsert'").fetchone()[0], 1)
+
+        for change in (dict(task_id='other-task'), dict(request_id='other-request')):
+            with self.assertRaisesRegex(ValueError, 'task_create_identity_conflict'):
+                modified = dict(task, **change)
+                original_source(reserve(modified, 'other-operation'), modified)
+
+        # If receipt insertion fails after the task insert, only the original
+        # start and identity claims survive. No retry may recreate the task.
+        interrupted = dict(task, task_id='interrupted-task', request_id='interrupted-request')
+        pending = reserve(interrupted, 'interrupted-create')
+        args = activation, self.proposal, pending, interrupted
+        source_args = dict(local_holder='target', original_source=original_source(pending, interrupted))
+        admission_args = dict(voters=voters, command_member=1, owner_token_file=owner)
+        record = commit._record
+
+        def failed_receipt(db, key, value):
+            if value['format'] == commit.COMMITTED:
+                raise sqlite3.OperationalError('fixture write failure')
+            record(db, key, value)
+
+        with patch.object(commit, 'confirm_replica_mutation', return_value=admission(pending)), \
+                patch.object(commit, '_record', side_effect=failed_receipt):
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'fixture write failure'):
+                commit.commit_task_create(*args, **source_args, **admission_args)
+        with patch.object(commit, 'confirm_replica_mutation', side_effect=AssertionError('unknown reached a voter')):
+            retained = dict(status='unknown', operation_id=pending['operation_id'])
+            self.assertEqual(commit.commit_task_create(*args, **source_args, **admission_args), retained)
+            self.assertEqual(commit.inspect_task_create(*args, **source_args), retained)
+        with sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True) as db:
+            self.assertIsNone(db.execute('SELECT id FROM tasks WHERE id=?', (interrupted['task_id'],)).fetchone())
+
+        withdrawn = dict(task, task_id='withdrawn-task', request_id='withdrawn-request')
+        pending = reserve(withdrawn, 'withdrawn-create')
+        args = activation, self.proposal, pending, withdrawn
+        source_args['original_source'] = original_source(pending, withdrawn)
+        with patch.object(commit, 'confirm_replica_mutation', return_value=admission(pending)) as confirm:
+            excluded = commit.prevent_task_create(*args, **source_args, **admission_args)
+            self.assertEqual(excluded['status'], 'not_executed')
+            self.assertEqual(commit.commit_task_create(*args, **source_args, **admission_args), excluded)
+            confirm.assert_called_once()
 
     def test_verified_preflight_opens_no_writer_and_preserves_unknown_history(self):
         before = self.fingerprint()
