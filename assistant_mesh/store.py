@@ -24,6 +24,7 @@ class Conflict(ValueError):
 class Store:
     _operation_isolation_version = 1
     _phone_workspace_wait_version = 1
+    _phone_screen_probe_wait_version = 1
 
     def __init__(self, path, clock=time.time, recover_inflight=True, notification_policy=None, node_id=None):
         # Only this extra managed notification route is configured here.
@@ -547,6 +548,9 @@ class Store:
         handoff = getattr(self, '_phone_workspace_handoff', None)
         if status == 'completed' and handoff and handoff.park_finished_worker(db, row, next_checkpoint, now):
             return {'ok': True}
+        probe = getattr(self, '_phone_screen_probe', None)
+        if status == 'completed' and probe and probe.handoff.park_finished_worker(db, row, next_checkpoint, now):
+            return {'ok': True}
         hook = getattr(self, '_conversation_final_in_db', None)
         if hook is not None:
             hook(db, row, node, epoch, checkpoint, result, status)
@@ -814,6 +818,20 @@ class Store:
         return Store._meta(db, PHONE_WORKSPACE_HANDOFF_TASK_KEY + task_id)
 
     @staticmethod
+    def _phone_screen_probe_handoff_operation(db, task_id):
+        # The existing replicated request JSON is the durable source of truth;
+        # no process-local index or renewed worker lease owns this wait.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phone_screen_probes'").fetchone():
+            row = db.execute('''SELECT operation_id FROM phone_screen_probes
+                WHERE json_extract(request,'$.mode')='durable'
+                AND json_extract(request,'$.task_id')=?
+                AND json_extract(request,'$.cancelled_at') IS NULL
+                AND json_extract(request,'$.settled_at') IS NULL LIMIT 1''', (task_id,)).fetchone()
+            if row is not None:
+                return row['operation_id']
+        return None
+
+    @staticmethod
     def _control_task_in_db(db, task_id, command, clock):
         """One control transition for owner chat and operator API.
 
@@ -838,7 +856,8 @@ class Store:
             # or skip an already active dependency/wake interval.
             return {'id': task_id, 'status': row['status']}
         status, deadline = 'pending', None
-        if (Store._phone_workspace_handoff_operation(db, task_id) is not None
+        if ((Store._phone_workspace_handoff_operation(db, task_id) is not None
+                or Store._phone_screen_probe_handoff_operation(db, task_id) is not None)
                 and (row['status'] == PHONE_WORKSPACE_WAIT
                      or row['status'] == 'paused' and row['paused_status'] == PHONE_WORKSPACE_WAIT)):
             if row['status'] == PHONE_WORKSPACE_WAIT:

@@ -12,7 +12,7 @@ from assistant_mesh.ingress import Ingress
 from assistant_mesh.ingress_backend import LocalIngressBackend
 from assistant_mesh.ingress_results import IngressResults
 from assistant_mesh.phone_authority import PhoneAuthority
-from assistant_mesh.phone_screen_probe import (FORMAT, PENDING_ACTION, REQUEST_ROUTE, STATUS_ROUTE, WINDOW_ACTION,
+from assistant_mesh.phone_screen_probe import (FORMAT, PENDING_ACTION, POOL_BIND_ROUTE, REQUEST_ROUTE, STATUS_ROUTE, WINDOW_ACTION,
     install_dispatch, selection_for)
 from assistant_mesh.resources import Registry
 from assistant_mesh.session_nodes import LocalSessionNodes
@@ -139,6 +139,28 @@ class PhoneScreenProbeTests(unittest.TestCase):
         self.assertFalse(self.window('onWorkStop')['window_open'])
         self.assertFalse(self.window()['window_open'])
         self.assertIsNone(self.worker(STATUS_ROUTE, {'operation_id': self.operation})['observation'])
+        self.assertEqual(0, self.f.row_count('managed_allocations'))
+
+    def test_owner_can_bind_only_declared_single_session_capacity_while_phone_is_offline(self):
+        self.background()
+        pool = self.f.bridge.define_pool('operator', self.phone.cap + ':foreground',
+                                        {'screen.read.concurrent': {'capacity': 1, 'unit': 'session'}})
+        args = {'node_id': 'cloud', 'pool_epoch': pool['epoch']}
+        with self.assertRaises(PermissionError):
+            self.worker(POOL_BIND_ROUTE, args)
+        with self.assertRaisesRegex(Conflict, 'binding_capability_stale'):
+            self.f.bridge.bind_pool('operator', self.phone.cap, 1, pool['id'], pool['epoch'],
+                                    'screen.read.concurrent', 1, 'session')
+        with self.assertRaisesRegex(ValueError, 'invalid_installed_capability_check'):
+            self.f.bridge.bind_pool('operator', self.phone.cap, 1, pool['id'], pool['epoch'],
+                                    'screen.read.concurrent', 1, 'session', installed_capability_check=True)
+        owner = {'role': 'operator'}
+        bound = self.api.dispatch('POST', POOL_BIND_ROUTE, args, owner)
+        self.assertEqual(pool['id'], bound['pool_id'])
+        self.assertEqual(0, bound['new_spend_minor'])
+        self.assertEqual(bound, self.api.dispatch('POST', POOL_BIND_ROUTE, args, owner))
+        self.assertFalse(self.f.registry.describe(self.phone.cap)['available'])
+        self.assertEqual(0, self.f.row_count('phone_screen_probes'))
         self.assertEqual(0, self.f.row_count('managed_allocations'))
 
     def test_failed_callback_reservation_does_not_leave_a_live_observation_or_window(self):

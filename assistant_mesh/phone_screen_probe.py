@@ -21,6 +21,7 @@ WINDOW_ACTION = 'mesh_screen_probe_window'
 PENDING_ACTION = 'mesh_screen_probe_pending'
 REQUEST_ROUTE = '/v1/phone/screen-probe/request'
 STATUS_ROUTE = '/v1/phone/screen-probe/status'
+POOL_BIND_ROUTE = '/v1/phone/screen-probe/pool-bind'
 VERIFIER = 'source:phone-screen-probe'
 METRIC = 'phone.screen-probe.reachable'
 WINDOW_SECONDS = 30
@@ -40,13 +41,16 @@ def scope_for(task_id, task_epoch, operation_id, session_id, input_sha256):
             'session_id': session_id, 'purpose': PURPOSE, 'input_sha256': input_sha256}
 
 
-def selection_for(task_id, task_epoch, operation_id, session_id, capability_id, capability_epoch, grant_id):
+def selection_for(task_id, task_epoch, operation_id, session_id, capability_id, capability_epoch, grant_id=None):
     raw = canonical(WORKLOAD).encode()
     digest = hashlib.sha256(raw).hexdigest()
-    return {'capability_id': capability_id, 'epoch': capability_epoch, 'action': 'inspect',
+    selection = {'capability_id': capability_id, 'epoch': capability_epoch, 'action': 'inspect',
             'scope': scope_for(task_id, task_epoch, operation_id, session_id, digest),
             'workload': {'input': {'bytes': len(raw), 'sha256': digest,
-                                   'base64': base64.b64encode(raw).decode('ascii')}}, 'grant_id': grant_id}
+                                   'base64': base64.b64encode(raw).decode('ascii')}}}
+    if grant_id is not None:
+        selection['grant_id'] = grant_id
+    return selection
 
 
 def validate_selection(node, selection, body, *, db, registry, actor, task_id, task_epoch):
@@ -79,6 +83,8 @@ class PhoneScreenProbe:
                 closed_at REAL,observation TEXT)''')
             self.close_windows(db, self.store.clock())
         authority.api.resources.trusted_verifiers = frozenset(authority.api.resources.trusted_verifiers) | {VERIFIER}
+        from .phone_screen_probe_handoff import PhoneScreenProbeHandoffs
+        self.handoff = PhoneScreenProbeHandoffs(self)
 
     @staticmethod
     def close_windows(db, now):
@@ -96,10 +102,8 @@ class PhoneScreenProbe:
         result['observation'] = json.loads(result['observation']) if result['observation'] else None
         return result
 
-    def _live_request(self, db, row, now):
+    def _installed(self, db, row):
         request = row['request']
-        if request['expires_at'] <= now:
-            raise Conflict('phone_screen_probe_request_expired')
         node = self.authority.screen_share._current_node(row['node_id'])
         adapter = node.get('installed_control_adapter', {})
         if (not adapter.get('enabled') or not adapter.get('screen_share_enabled')
@@ -113,13 +117,24 @@ class PhoneScreenProbe:
                 or cap['principal'] != 'node:' + row['node_id'] or cap['kind'] != KIND
                 or json.loads(cap['spec']) != spec(adapter) or cap['revoked'] or cap['health'] == 'failed'):
             raise PermissionError('phone_screen_probe_original_capability_required')
+        return node, cap
+
+    def _live_request(self, db, row, now):
+        request = row['request']
+        if request['expires_at'] <= now:
+            raise Conflict('phone_screen_probe_request_expired')
+        node, cap = self._installed(db, row)
+        selection = self.handoff.selection(row)
         control = self.authority.control.select(node, request['session_id'])
         body = self.authority.control.validate_selection(control, selection, db=db, actor=request['actor'],
                     task_id=request['task_id'], task_epoch=request['task_epoch'])
         grant_deadline = validate_selection(control, selection, body, db=db, registry=self.authority.api.resources,
                     actor=request['actor'], task_id=request['task_id'], task_epoch=request['task_epoch'])
         allocations = self.authority.api.allocations
-        _, task_deadline, _ = allocations._task(db, request['actor'], request['task_id'], request['task_epoch'], now)
+        if self.handoff.durable(row):
+            _, task_deadline, _ = self.handoff.fence(db, row, now, dispatched=True)
+        else:
+            _, task_deadline, _ = allocations._task(db, request['actor'], request['task_id'], request['task_epoch'], now)
         deadline = min(request['expires_at'], grant_deadline, task_deadline)
         bindings = db.execute('SELECT * FROM capability_pool_bindings WHERE capability_id=?', (cap['id'],)).fetchall()
         if not bindings:
@@ -157,7 +172,7 @@ class PhoneScreenProbe:
                 self._caller(prior, actor)
                 if prior['fingerprint'] != fingerprint:
                     raise Conflict('phone_screen_probe_operation_content_changed')
-                return self._view(prior, now)
+                return self._view(db, prior, now)
             if (type(payload['expires_at']) not in (int, float) or not math.isfinite(payload['expires_at'])
                     or not now < payload['expires_at'] <= now + 120):
                 raise ValueError('phone_screen_probe_bounded_expiry_required')
@@ -178,23 +193,25 @@ class PhoneScreenProbe:
                 raise Conflict('phone_screen_probe_request_queue_full')
             db.execute('INSERT INTO phone_screen_probes(operation_id,node_id,request,fingerprint,expires_at) VALUES(?,?,?,?,?)',
                        (operation, node['node_id'], canonical(request), fingerprint, deadline))
-            return self._view(row, now)
+            return self._view(db, row, now)
 
     @staticmethod
     def _caller(row, actor):
         if row is None or row['request']['actor'] != actor:
             raise PermissionError('phone_screen_probe_original_worker_required')
 
-    @staticmethod
-    def _view(row, now):
+    def _view(self, db, row, now):
         request = row['request']
         active = row['window_id'] is not None and row['closed_at'] is None and row['window_expires'] > now
-        return {'format': FORMAT, 'operation_id': row['operation_id'], 'task_id': request['task_id'],
+        view = {'format': FORMAT, 'operation_id': row['operation_id'], 'task_id': request['task_id'],
                 'task_epoch': request['task_epoch'], 'session_id': request['session_id'],
                 'capability_id': request['selection']['capability_id'], 'expires_at': request['expires_at'],
                 'window_id': row['window_id'], 'window_expires_at': row['window_expires'], 'window_open': active,
                 'observation': row['observation'], 'execution_authorized': False, 'capture_verified': False,
                 'callback_verification': 'phone_reported'}
+        if self.handoff.durable(row):
+            view.update(self.handoff.view(db, row, now))
+        return view
 
     def status(self, actor, payload):
         if not isinstance(payload, dict) or set(payload) != {'operation_id'}:
@@ -203,7 +220,34 @@ class PhoneScreenProbe:
         with self.store.transaction() as db:
             row = self.get(db, operation)
             self._caller(row, actor)
-            return self._view(row, self.store.clock())
+            return self._view(db, row, self.store.clock())
+
+    def bind_pool(self, payload):
+        """Bind existing owner capacity without announcing a live phone."""
+        if (not isinstance(payload, dict) or set(payload) != {'node_id', 'pool_epoch'}
+                or type(payload['pool_epoch']) is not int or payload['pool_epoch'] < 1):
+            raise ValueError('phone_screen_probe_exact_pool_required')
+        node_id = _identifier(payload['node_id'], 'phone_screen_probe_node')
+        capability = node_id + ':ui-control-v1'
+        dimension = 'screen.read.concurrent'
+        with self.authority.lock:
+            node = self.authority.screen_share._current_node(node_id)
+            adapter = node.get('installed_control_adapter', {})
+            if (not adapter.get('enabled') or not adapter.get('screen_share_enabled')
+                    or adapter.get('screen_share_standing_allowed') is not True or 'inspect' not in adapter['actions']
+                    or adapter.get('capability_id') != capability or 'phone:node' not in node['scope']
+                    or not node.get('control_session_id')):
+                raise PermissionError('phone_screen_probe_original_adapter_required')
+
+            def check(_db, cap, pool):
+                if (cap['principal'] != 'node:' + node_id or cap['kind'] != KIND or cap['health'] == 'failed'
+                        or json.loads(cap['spec']) != spec(adapter)
+                        or json.loads(pool['dimensions']) != {dimension: {'capacity': 1, 'unit': 'session'}}):
+                    raise PermissionError('phone_screen_probe_exact_pool_required')
+
+            return self.authority.api.allocations.bind_pool(
+                'operator', capability, adapter['epoch'], capability + ':foreground', payload['pool_epoch'],
+                dimension, 1, 'session', installed_capability_check=check)
 
     def pending(self, node, value):
         if value != {'session_id': node['session_id']} or not node.get('_control_service'):
@@ -216,10 +260,13 @@ class PhoneScreenProbe:
                 row = self.get(db, saved['operation_id'])
                 self._phone(row, node)
                 try:
-                    self._live_request(db, row, now)
+                    if self.handoff.durable(row):
+                        self.handoff.fence(db, row, now)
+                    else:
+                        self._live_request(db, row, now)
                 except (Conflict, PermissionError, ValueError):
                     continue
-                eligible.append(self._view(row, now))
+                eligible.append(self._view(db, row, now))
                 break  # One exact callback candidate; not a general GUI queue.
             return {'format': 'mesh-interactive-node/1', 'mesh_id': self.authority.sessions.mesh_id,
                     'probes': eligible, 'execution_authorized': False}
@@ -241,6 +288,10 @@ class PhoneScreenProbe:
                 db.execute('UPDATE phone_screen_probes SET window_id=?,closed_at=COALESCE(closed_at,?) WHERE operation_id=?',
                            (value['window_id'], now, value['operation_id']))
             elif row['window_id'] is None:
+                if self.handoff.durable(row):
+                    self.handoff.materialize(db, row, value['window_id'], now)
+                    return {'format': 'mesh-interactive-node/1', 'mesh_id': self.authority.sessions.mesh_id,
+                            'probe': self._view(db, self.get(db, value['operation_id']), now)}
                 cap, deadline = self._live_request(db, row, now)
                 if db.execute('SELECT 1 FROM managed_allocations WHERE operation_id=?', (value['operation_id'],)).fetchone():
                     raise Conflict('phone_screen_probe_operation_already_bound')
@@ -263,7 +314,7 @@ class PhoneScreenProbe:
                     db, request['actor'], value['operation_id'], request['task_id'], request['task_epoch'],
                     plan, WINDOW_SECONDS)
             return {'format': 'mesh-interactive-node/1', 'mesh_id': self.authority.sessions.mesh_id,
-                    'probe': self._view(self.get(db, value['operation_id']), now)}
+                    'probe': self._view(db, self.get(db, value['operation_id']), now)}
 
     @staticmethod
     def _phone(row, node):
@@ -302,9 +353,10 @@ class PhoneScreenProbe:
                 raise PermissionError('phone_screen_probe_original_request_required')
             return None
         request, selections = row['request'], plan['selections']
+        selection = self.handoff.selection(row)
         if (actor != request['actor'] or task_id != request['task_id'] or task_epoch != request['task_epoch']
                 or len(selections) != 1 or plan['route'] or plan['target'] != request['selection']['capability_id']
-                or canonical({k: v for k, v in selections[0].items() if k != 'observations'}) != canonical(request['selection'])
+                or canonical({k: v for k, v in selections[0].items() if k != 'observations'}) != canonical(selection)
                 or selections[0]['observations'] != [row['observation']] or cap['id'] != request['selection']['capability_id']):
             raise PermissionError('phone_screen_probe_original_allocation_required')
         _, deadline = self._live_request(db, row, now)
@@ -348,16 +400,25 @@ def install_dispatch(api, service):
             or getattr(api, '_phone_screen_probe_installed', False)):
         raise ValueError('phone_screen_probe_original_authority_required')
     previous = api.dispatch
+    from .phone_screen_probe_handoff import CANCEL_ROUTE, HANDOFF_ROUTE
 
     def dispatch(method, path, payload, peer):
         parsed = urlsplit(path)
         if not parsed.path.startswith('/v1/phone/screen-probe'):
             return previous(method, path, payload, peer)
-        if (method != 'POST' or parsed.query or parsed.fragment or parsed.path not in (REQUEST_ROUTE, STATUS_ROUTE)
-                or not isinstance(peer, dict) or peer.get('role') != 'worker'):
+        if parsed.path == POOL_BIND_ROUTE and method == 'POST' and not parsed.query and not parsed.fragment:
+            if not isinstance(peer, dict) or peer.get('role') != 'operator':
+                raise PermissionError('phone_screen_probe_owner_required')
+            return service.screen_probe.bind_pool(payload)
+        if (method != 'POST' or parsed.query or parsed.fragment
+                or parsed.path not in (REQUEST_ROUTE, STATUS_ROUTE, HANDOFF_ROUTE, CANCEL_ROUTE)
+                or not isinstance(peer, dict)
+                or peer.get('role') not in (('worker', 'operator') if parsed.path == CANCEL_ROUTE else ('worker',))):
             raise PermissionError('phone_screen_probe_original_worker_required')
         from .phone_screen_share_reader import _actor
-        return (service.screen_probe.register if parsed.path == REQUEST_ROUTE else service.screen_probe.status)(_actor(peer), payload)
+        routes = {REQUEST_ROUTE: service.screen_probe.register, STATUS_ROUTE: service.screen_probe.status,
+                  HANDOFF_ROUTE: service.screen_probe.handoff.assign, CANCEL_ROUTE: service.screen_probe.handoff.cancel}
+        return routes[parsed.path](_actor(peer), payload)
 
     api.dispatch = dispatch
     api._phone_screen_probe_installed = True

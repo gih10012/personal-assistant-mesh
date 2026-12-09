@@ -83,6 +83,35 @@ WorkScheduler callback evidence, owner decision, native state and cleanup on the
 actual retail phone. Local Source tests establish only the admission seam.
 
 WorkScheduler controls when the callback begins. Its delay can exceed the
-short original grant or task lease. Use this contract for a coordinated handset
-diagnostic and record expiry if the callback misses that window.
+short original grant or task lease. Use the durable route for an unattended
+diagnostic that can wait on the original device.
 [HarmonyOS deferred tasks](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/work-scheduler/)
+
+## Waiting for an unattended callback
+
+The operator can bind an existing `:foreground` pool to the enrolled adapter
+with `POST /v1/phone/screen-probe/pool-bind`. Pass the original `node_id` and
+current `pool_epoch`. The pool must be zero-spend with one
+`screen.read.concurrent` session, and the installed adapter must still allow
+screen reception. Binding capacity leaves the adapter unavailable for ordinary
+GUI work and starts no operation.
+
+The original worker constructs `selection_for` without a grant ID and posts
+`operation_id`, `task_id`, `task_epoch` and `selection` to
+`/v1/phone/screen-probe/handoff`. The Source reads the owner's private
+`screen-probe-handoff-owner.json` next to the installed phone config. Its
+`amita-phone-screen-probe-handoff/1` contract binds the original node, GUI
+session, worker, task epoch, operation ID, selection digest and finite expiry.
+The capacity lease must cover that expiry. No model needs to run for an
+operator-created acceptance task claimed for the first time in its private
+manual scope. Other workers need a settled native checkpoint before parking.
+
+After the worker releases its lease, the original task waits in
+`waiting_remote`. On the original phone's actual WorkScheduler callback, the
+Source checks the current Leader, phone and pool before creating a short grant
+and reserving the original operation in one transaction. This stage uses the
+same phone protocol as 0.7.12. The system still controls the permission prompt.
+If the Source accepted the callback, inspect the original operation via
+`/v1/phone/screen-probe/status` and read its state-only receipt. If the callback
+missed the expiry, cancel through `/v1/phone/screen-probe/cancel` and retain the
+original request and any unknown result.

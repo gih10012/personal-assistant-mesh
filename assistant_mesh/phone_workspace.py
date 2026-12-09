@@ -399,6 +399,7 @@ class PhoneWorkspace:
                     raise Conflict('phone_workspace_assignment_content_conflict')
                 return self._assignment_view(db, old, now)
             if (authority.workspace_handoff.get(db, operation) is not None
+                    or authority.api.allocations._screen_probe_bound(db, operation)
                     or db.execute('SELECT 1 FROM managed_allocations WHERE operation_id=?', (operation,)).fetchone()):
                 raise Conflict('phone_workspace_operation_already_allocated')
             node = self._installed_node(selection['capability_id'])

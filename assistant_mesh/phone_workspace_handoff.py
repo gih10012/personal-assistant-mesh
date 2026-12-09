@@ -141,11 +141,13 @@ class PhoneWorkspaceHandoffs:
                     raise Conflict('phone_workspace_handoff_content_changed')
                 return self._view(db, assignment, now)
             if (self.store._meta(db, ASSIGNMENT_KEY + operation) is not None
+                    or self.authority.api.allocations._screen_probe_bound(db, operation)
                     or db.execute('SELECT 1 FROM managed_allocations WHERE operation_id=?', (operation,)).fetchone()):
                 raise Conflict('phone_workspace_operation_already_bound')
             task, _, leader_epoch = self.authority.api.allocations._task(
                 db, actor, payload['task_id'], payload['task_epoch'], now)
-            if self.store._phone_workspace_handoff_operation(db, task['id']) is not None:
+            if (self.store._phone_workspace_handoff_operation(db, task['id']) is not None
+                    or ledger.Store._phone_screen_probe_handoff_operation(db, task['id']) is not None):
                 raise Conflict('phone_workspace_task_already_bound')
             if json.loads(task['context']).get('remote_proxy'):
                 raise Conflict('remote_proxy_requires_remote_control_protocol')

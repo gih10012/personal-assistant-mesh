@@ -703,7 +703,8 @@ class PhoneAuthority:
         with self.store.transaction() as db:
             allocation = self.api.allocations._allocation(db, operation_id)
             if (actor not in (allocation['actor'], self.api.allocations.owner_principal)
-                    and not self.workspace_handoff.result_caller(db, actor, allocation)):
+                    and not self.workspace_handoff.result_caller(db, actor, allocation)
+                    and not self.screen_probe.handoff.result_caller(db, actor, allocation)):
                 raise PermissionError('phone_result_caller_required')
             row = db.execute('SELECT * FROM phone_result_blobs WHERE operation_id=? AND capability_id=?',
                              (operation_id, capability_id)).fetchone()

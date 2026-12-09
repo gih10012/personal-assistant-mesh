@@ -50,6 +50,8 @@ class Allocations:
     one allocation take max(quantity); distinct uses add.  Pool capacity is never
     summed across the capabilities which advertise it.
     """
+    _phone_screen_probe_wait_version = 1
+
     def __init__(self, store, registry):
         if registry.store is not store:
             raise ValueError('allocation_registry_store_mismatch')
@@ -217,8 +219,11 @@ class Allocations:
                     'as_of': self.store.clock(), 'execution_authorized': False}
 
     def bind_pool(self, owner, capability_id, capability_epoch, pool_id, pool_epoch,
-                  dimension, quantity, unit, usage_key=None, expected_epoch=None, new_spend_minor=0):
+                  dimension, quantity, unit, usage_key=None, expected_epoch=None, new_spend_minor=0,
+                  *, installed_capability_check=None):
         self._owner(owner)
+        if installed_capability_check is not None and not callable(installed_capability_check):
+            raise ValueError('invalid_installed_capability_check')
         for value, label in ((capability_id, 'capability_id'), (pool_id, 'pool_id'), (dimension, 'dimension')):
             _name(value, label)
         quantity, unit = _quanta(quantity), _name(unit, 'unit', 100)
@@ -227,7 +232,11 @@ class Allocations:
             raise PermissionError('new_spend_not_authorized')
         with self.store.transaction() as db:
             now, cap, pool = self.store.clock(), self.registry._find(db, capability_id), self._pool(db, pool_id)
-            if cap['epoch'] != _epoch(capability_epoch) or not self.registry._live(cap, now):
+            if cap['epoch'] != _epoch(capability_epoch) or cap['revoked']:
+                raise Conflict('binding_capability_stale')
+            if installed_capability_check is not None:
+                installed_capability_check(db, cap, pool)
+            elif not self.registry._live(cap, now):
                 raise Conflict('binding_capability_stale')
             if pool['epoch'] != _epoch(pool_epoch):
                 raise Conflict('stale_pool_epoch')
@@ -536,8 +545,11 @@ class Allocations:
         if allocation['state'] not in ('reserved', 'accepted', 'running') or allocation['deadline'] <= now:
             raise Conflict('allocation_not_admissible')
         task_fence = None
-        if self._screen_probe_bound(db, allocation['operation_id']) and not callable(admission_check):
-            raise PermissionError('phone_screen_probe_node_route_required')
+        if self._screen_probe_bound(db, allocation['operation_id']):
+            probe = getattr(self.store, '_phone_screen_probe', None)
+            if probe is None or not callable(admission_check):
+                raise PermissionError('phone_screen_probe_node_route_required')
+            task_fence = probe.handoff.admission_fence(db, allocation, now)
         if self._handoff_bound(db, allocation['operation_id']):
             handoff = getattr(self.store, '_phone_workspace_handoff', None)
             if handoff is None or not callable(admission_check):
@@ -688,6 +700,9 @@ class Allocations:
                 handoff = getattr(self.store, '_phone_workspace_handoff', None)
                 if handoff is not None:
                     handoff.settled(db, operation_id, now)
+                probe = getattr(self.store, '_phone_screen_probe', None)
+                if probe is not None:
+                    probe.handoff.settled(db, operation_id, now)
             self._audit(db, actor, 'settle', operation_id, {'capability_id': capability_id, 'outcome': outcome,
                                                         'verification': 'provider_reported'})
             return self._dispatch_view(self._dispatch(db, operation_id, capability_id, actor))

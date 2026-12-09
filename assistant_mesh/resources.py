@@ -116,6 +116,8 @@ class Registry:
     A provider may publish arbitrary kinds and declared metrics, but cannot
     upgrade its own statements to verified evidence or approve a remote grant.
     """
+    _phone_screen_probe_grant_window_version = 1
+
     def __init__(self, store, owner_principal='operator', trusted_verifiers=()):
         self.store = store
         self.owner_principal = _name(owner_principal, 'owner_principal')
@@ -438,14 +440,19 @@ class Registry:
         with self.store.transaction() as db:
             return self._request_grant_in_db(db, actor, id, action, scope, request_id, reason)
 
-    def _request_grant_in_db(self, db, actor, id, action, scope, request_id=None, reason=''):
+    def _request_grant_in_db(self, db, actor, id, action, scope, request_id=None, reason='', *, admission_check=None):
         actor, identity, action = _name(actor, 'actor'), _name(id, 'capability_id'), _name(action, 'action')
         encoded_scope = self._scope(scope)
         if not isinstance(reason, str) or len(reason.encode('utf8')) > 2000:
             raise ValueError('invalid_reason')
         request_id = uuid.uuid4().hex if request_id is None else _name(request_id, 'request_id')
         row = self._find(db, identity)
-        if not self._live(row):
+        # Private Source callbacks can bind a grant to one authenticated OS
+        # window without advertising general capability availability. Public
+        # request_grant has no callback argument and keeps its live lease gate.
+        deadline = row['deadline'] if admission_check is None else admission_check(db, row)
+        if (row['revoked'] or row['health'] == 'failed' or deadline <= self.store.clock()
+                or admission_check is None and not self._live(row)):
             raise Conflict('capability_not_available')
         fingerprint = hashlib.sha256(_json([actor, identity, row['epoch'], action, scope, reason], 'grant_request').encode('utf8')).hexdigest()
         previous = db.execute('SELECT * FROM capability_grant_requests WHERE id=?', (request_id,)).fetchone()
@@ -477,7 +484,7 @@ class Registry:
         with self.store.transaction() as db:
             return self._grant_in_db(db, owner, request_id, expires_seconds, grant_id)
 
-    def _grant_in_db(self, db, owner, request_id, expires_seconds=300, grant_id=None):
+    def _grant_in_db(self, db, owner, request_id, expires_seconds=300, grant_id=None, *, admission_check=None):
         if owner != self.owner_principal:
             raise PermissionError('owner_approval_required')
         _name(request_id, 'request_id')
@@ -487,7 +494,9 @@ class Registry:
         if not request:
             raise ValueError('grant_request_not_found')
         row = self._find(db, request['capability_id'])
-        if not self._live(row) or row['epoch'] != request['capability_epoch']:
+        deadline = row['deadline'] if admission_check is None else admission_check(db, row)
+        if (row['revoked'] or row['health'] == 'failed' or deadline <= self.store.clock()
+                or admission_check is None and not self._live(row) or row['epoch'] != request['capability_epoch']):
             raise Conflict('grant_request_capability_stale')
         previous = db.execute('SELECT * FROM capability_grants WHERE request_id=? OR id=?', (request_id, grant_id)).fetchone()
         if previous:
@@ -496,6 +505,8 @@ class Registry:
             # Retrying approval does not extend or reactivate the grant.
             return self._grant_view(previous, self.store.clock())
         now = self.store.clock()
+        if admission_check is not None:
+            seconds = min(seconds, deadline - now)
         db.execute('INSERT INTO capability_grants VALUES(?,?,?,?,?,?,?,?,?,0,?)',
                    (grant_id, request_id, request['principal'], row['id'], row['epoch'], request['action'],
                     request['scope'], owner, now + seconds, now))
