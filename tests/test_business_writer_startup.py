@@ -203,6 +203,10 @@ class BusinessWriterStartupTests(unittest.TestCase):
                     self.assertEqual(denied.exception.code, code)
                 unknown = dict(format=HTTP_FORMAT, status='unknown', operation_id=identity['operation_id'])
                 self.assertEqual(operator_client.request(status, identity), unknown)
+                with patch('assistant_mesh.business_writer_http.confirm_replica_mutation') as settle:
+                    denied = operator_client.request('/v1/task/settle', identity)
+                    self.assertEqual(denied['reason'], 'original_outcome_unconfirmed')
+                    settle.assert_not_called()
                 confirm.assert_not_called()
                 self.assertEqual(operator_client.request(control, pause),
                                  dict(unknown, reason='majority_reservation_unconfirmed'))
@@ -224,6 +228,28 @@ class BusinessWriterStartupTests(unittest.TestCase):
                 self.assertEqual(confirm.call_count, 2)
                 confirm.assert_called_with(self.proposal, reservation, voters, command_member=1,
                                            owner_token_file=Path(owner), timeout=15)
+
+                settlements = []
+                def reconcile(proposal, command, **configuration):
+                    self.assertEqual(self.proposal, proposal)
+                    self.assertEqual(1, configuration['command_member'])
+                    self.assertEqual('amita-replica-writer-settle/1', command['format'])
+                    self.assertEqual(identity['operation_id'], command['reservation_operation_id'])
+                    self.assertEqual(committed['evidence_sha256'], command['evidence_sha256'])
+                    self.assertEqual('committed', command['outcome'])
+                    settlements.append(command)
+                    if len(settlements) == 1:
+                        raise TimeoutError()
+                    return dict(status='settlement_confirmed', receipt=activation['receipt'],
+                                command_receipt=dict(command, status='applied', index=5, term=1))
+                with patch('assistant_mesh.business_writer_http.confirm_replica_mutation', side_effect=reconcile):
+                    first = operator_client.request('/v1/task/settle', identity)
+                    final = operator_client.request('/v1/task/settle', identity)
+                self.assertEqual('unknown', first['status'])
+                self.assertEqual('settled', final['status'])
+                self.assertEqual(first['settlement_operation_id'], final['settlement_operation_id'])
+                self.assertEqual(settlements[0], settlements[1])
+                self.assertEqual(committed, operator_client.request(status, identity))
 
                 # Reusing the same activation output with an older file cannot
                 # replay a committed pause or provide its historical response.

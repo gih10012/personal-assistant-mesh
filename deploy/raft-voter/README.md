@@ -368,6 +368,16 @@ retains both IDs and reports `unknown`. A committed receipt supplies
 `inspect_task_create` and `prevent_task_create` reconcile or record terminal
 nonexecution using the same activation, reservation, task object and source pin.
 
+### Reconcile and release a guarded reservation
+
+Call authenticated `POST /v1/task/settle` with the original identifiers used
+for `/v1/task/status`. The activated guard reads the pinned SQLite record and
+uses its exact evidence digest to submit the matching Raft settlement. A
+confirmed response returns `settled`, the original outcome and the majority
+confirmed settlement receipt. When a request or response is interrupted, the
+same identifiers preserve the same settlement operation. An unknown local
+outcome leaves the reservation held.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.

@@ -8,12 +8,14 @@ from .business_journal import digest
 from .business_writer_activation import ACTIVATION, ActivatedLedger
 from .business_writer_commit import commit_task_create, inspect_task_create, inspect_task_pause
 from .business_writer_grant import _client_set
+from .business_writer_reservation import SETTLE, confirm_replica_mutation
 from .business_writer_startup import _configuration, _evidence, _path, _proof
 from .config import private_json
 
 
 FORMAT = 'amita-business-writer-http-pause/1'
 CREATE_FORMAT = 'amita-business-writer-http-create/1'
+SETTLEMENT_FORMAT = 'amita-business-writer-http-settlement/1'
 
 
 def reject_unfenced_database(database):
@@ -75,10 +77,13 @@ class ActivatedTaskMutation:
 
     def dispatch(self, method, path, payload, peer):
         control = path == self.route
-        if peer.get('role') != 'operator' or method != 'POST' or not (control or path == '/v1/task/status'):
+        settle = path == '/v1/task/settle'
+        if peer.get('role') != 'operator' or method != 'POST' or not (control or settle or path == '/v1/task/status'):
             raise PermissionError('business_writer_http_route_not_authorized')
         if digest(payload) != digest(self.payload if control else self.identity):
             raise ValueError('business_writer_http_original_operation_required')
+        if settle:
+            return self.settle()
         try:
             if control:
                 result = self.commit(*self.operation, **self.source, **self.admission)
@@ -94,6 +99,27 @@ class ActivatedTaskMutation:
                       else 'activated_ledger_operation_unavailable')
             identity = self.identity if self.format == CREATE_FORMAT else {'operation_id': operation_id}
             return dict(identity, format=self.format, status='unknown', reason=reason)
+
+    def settle(self):
+        # The original read pins the SQLite file and checks its terminal receipt.
+        # An absent or started-only receipt cannot release the Raft reservation.
+        activation, transfer, reservation, _ = self.operation
+        settlement_id = 'task-settle-' + digest([reservation['role'], reservation['group'],
+                                                  reservation['scope'], reservation['operation_id']])
+        response = dict(self.identity, format=SETTLEMENT_FORMAT, settlement_operation_id=settlement_id)
+        try:
+            outcome = self.inspect(*self.operation, **self.source)
+            if outcome['status'] not in ('committed', 'not_executed'):
+                return dict(response, status='unknown', reason='original_outcome_unconfirmed')
+            command = dict(reservation, format=SETTLE, operation_id=settlement_id,
+                           reservation_operation_id=reservation['operation_id'], outcome=outcome['status'],
+                           evidence_sha256=outcome['evidence_sha256'])
+            confirmed = confirm_replica_mutation(transfer, command, **self.admission)
+            if confirmed['status'] != 'settlement_confirmed' or confirmed['receipt'] != activation['receipt']:
+                raise ValueError('business_writer_current_settlement_required')
+        except (OSError, sqlite3.Error, ValueError):
+            return dict(response, status='unknown', reason='majority_settlement_unconfirmed')
+        return dict(response, status='settled', outcome=outcome['status'], receipt=confirmed['command_receipt'])
 
 
 ActivatedTaskPause = ActivatedTaskMutation
