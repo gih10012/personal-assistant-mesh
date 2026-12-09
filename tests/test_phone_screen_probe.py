@@ -5,6 +5,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from assistant_mesh.allocations import Allocations
 from assistant_mesh.ingress import Ingress
@@ -56,7 +57,7 @@ class PhoneScreenProbeTests(unittest.TestCase):
         observed = self.worker(STATUS_ROUTE, {'operation_id': self.operation})['observation']
         selected = dict(self.selection if selection is None else selection, observations=[observed])
         return self.f.bridge.reserve(self.f.actor, operation or self.operation, self.f.task['id'], self.f.task['epoch'],
-            {'target': self.phone.cap, 'selections': [selected], 'route': []}, lease_seconds=40)
+            {'target': self.phone.cap, 'selections': [selected], 'route': []}, lease_seconds=30)
 
     def report(self, action, report_id=None, **args):
         args.setdefault('operation_id', self.operation)
@@ -70,7 +71,7 @@ class PhoneScreenProbeTests(unittest.TestCase):
         self.register()
         self.background()
         self.window()
-        return self.reserve()
+        return self.f.bridge.inspect(self.f.actor, self.operation)
 
     def test_background_window_admits_only_original_operation_without_publishing_gui(self):
         request = self.register()
@@ -86,8 +87,9 @@ class PhoneScreenProbeTests(unittest.TestCase):
         self.assertTrue(opened['window_open'])
         self.assertFalse(opened['capture_verified'])
         self.assertEqual('phone_reported', opened['callback_verification'])
-        allocated = self.reserve()
+        allocated = self.f.bridge.inspect(self.f.actor, self.operation)
         self.assertEqual(self.f.now + 30, allocated['deadline'])
+        self.assertFalse(self.reserve()['reservation_created'])
         self.assertFalse(self.f.registry.describe(self.phone.cap)['available'])
         # A different operation cannot borrow this callback even with identical
         # task, capability and grant; changing its own scope also loses the grant.
@@ -122,7 +124,8 @@ class PhoneScreenProbeTests(unittest.TestCase):
         self.assertFalse(self.window('onWorkStop')['window_open'])
         self.assertFalse(self.window()['window_open'])
         with self.assertRaises(Conflict):
-            self.reserve()
+            self.report('accept', epoch=1)
+        self.assertFalse(self.reserve()['reservation_created'])
         with self.assertRaises(Conflict):
             self.worker(REQUEST_ROUTE, dict(self.request, expires_at=self.f.now + 50))
         with self.assertRaises(PermissionError):
@@ -133,6 +136,21 @@ class PhoneScreenProbeTests(unittest.TestCase):
         self.assertFalse(self.window('onWorkStop')['window_open'])
         self.assertFalse(self.window()['window_open'])
         self.assertIsNone(self.worker(STATUS_ROUTE, {'operation_id': self.operation})['observation'])
+        self.assertEqual(0, self.f.row_count('managed_allocations'))
+
+    def test_failed_callback_reservation_does_not_leave_a_live_observation_or_window(self):
+        self.register()
+        self.background()
+        with patch.object(self.f.bridge, '_reserve_in_db', side_effect=Conflict('capacity_exhausted')):
+            with self.assertRaisesRegex(Conflict, 'capacity_exhausted'):
+                self.window()
+        status = self.worker(STATUS_ROUTE, {'operation_id': self.operation})
+        self.assertFalse(status['window_open'])
+        self.assertIsNone(status['window_id'])
+        self.assertIsNone(status['observation'])
+        self.assertEqual(0, self.f.row_count('managed_allocations'))
+        with self.f.store.transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM capability_metrics WHERE metric='phone.screen-probe.reachable'").fetchone())
 
     def test_direct_provider_or_foreground_report_cannot_replace_callback_admission(self):
         self.prepared()

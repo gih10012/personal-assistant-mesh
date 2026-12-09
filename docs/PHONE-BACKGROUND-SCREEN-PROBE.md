@@ -38,12 +38,12 @@ permits no audio, frames, app launch, input, keepalive or replacement task.
    `window_id` and `event: "onWorkStart"`. The Source records authenticated
    transport reachability, explicitly not callback attestation, OS permission
    or capture success. This creates one window of at most 30 seconds.
-3. The requesting worker reads `/v1/phone/screen-probe/status` with the original
-   `operation_id`, then uses the existing allocation reserve action with one
-   selection and exactly the returned `observation`. Target is the original
-   capability; route is empty. The same Store transaction checks the original
-   request, task/epoch/lease, owner grant, capability contract/enabled/revocation,
-   exact input, independent observation and owner pool before reservation.
+3. The Source reserves the original allocation in the same transaction as the
+   callback window and its observation. It checks the original task, owner grant,
+   capability and pool. The requesting worker can read
+   `/v1/phone/screen-probe/status` with the original `operation_id` and inspect
+   the allocation while the phone pulls. A rejected reservation leaves no live
+   window, observation or partial allocation.
 4. The phone uses the existing `mesh_work_pull` and `mesh_work_report` actions,
    adding `background_probe: {"operation_id": ..., "window_id": ...}` to their
    arguments. The session remains the original GUI session. Pull exposes only
@@ -78,3 +78,8 @@ existing foreground screen-share executor is not widened by this change.
 Acceptance still requires another nonsensitive app or Home visible, real
 WorkScheduler callback evidence, owner decision, native state and cleanup on the
 actual retail phone. Local Source tests establish only the admission seam.
+
+WorkScheduler controls when the callback begins. Its delay can exceed the
+short original grant or task lease. Use this contract for a coordinated handset
+diagnostic and record expiry if the callback misses that window.
+[HarmonyOS deferred tasks](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/work-scheduler/)

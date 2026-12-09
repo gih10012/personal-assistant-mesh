@@ -256,6 +256,11 @@ class PhoneScreenProbe:
                                'max_age_seconds': WINDOW_SECONDS}
                 db.execute('UPDATE phone_screen_probes SET observation=? WHERE operation_id=?',
                            (canonical(observation), value['operation_id']))
+                request = row['request']
+                plan = {'target': cap['id'], 'selections': [dict(selection, observations=[observation])], 'route': []}
+                self.authority.api.allocations._reserve_in_db(
+                    db, request['actor'], value['operation_id'], request['task_id'], request['task_epoch'],
+                    plan, WINDOW_SECONDS)
             return {'format': 'mesh-interactive-node/1', 'mesh_id': self.authority.sessions.mesh_id,
                     'probe': self._view(self.get(db, value['operation_id']), now)}
 
