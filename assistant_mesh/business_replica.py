@@ -12,7 +12,8 @@ import os
 from pathlib import Path
 import sqlite3
 
-from .business_journal import FORMAT, MAX_BYTES, MAX_BLOB_BYTES, canonical, cell, digest, row_key, uncell
+from .business_journal import (EMPTY_TABLE_UPGRADE_PROTOCOL, FORMAT, MAX_BYTES, MAX_BLOB_BYTES,
+                               added_empty_tables, canonical, cell, digest, row_key, uncell, upgrade_position)
 
 
 class ReplicaConflict(ValueError):
@@ -101,6 +102,7 @@ class Replica:
                 'CREATE TABLE IF NOT EXISTS replica_snapshots(authority TEXT,incarnation TEXT,snapshot_id TEXT,generation INTEGER,cursor INTEGER,baseline INTEGER,description TEXT,PRIMARY KEY(authority,incarnation))',
                 'CREATE TABLE IF NOT EXISTS replica_staging(authority TEXT,incarnation TEXT,table_name TEXT,row_key TEXT,payload TEXT,PRIMARY KEY(authority,incarnation,table_name,row_key))',
                 'CREATE TABLE IF NOT EXISTS replica_snapshot_receipts(snapshot_id TEXT,after_cursor INTEGER,fingerprint TEXT,PRIMARY KEY(snapshot_id,after_cursor))',
+                'CREATE TABLE IF NOT EXISTS replica_empty_table_receipts(authority TEXT,incarnation TEXT,generation INTEGER,fingerprint TEXT NOT NULL,PRIMARY KEY(authority,incarnation,generation))',
                 'CREATE TABLE IF NOT EXISTS replica_conflicts(id INTEGER PRIMARY KEY,authority TEXT,reason TEXT,input TEXT NOT NULL)',
             ):
                 db.execute(statement)
@@ -160,6 +162,8 @@ class Replica:
                     return self._snapshot(db, page, rows)
                 if page['kind'] == 'changes':
                     return self._changes(db, page)
+                if page['kind'] == 'empty_table_upgrade':
+                    return self._empty_table_upgrade(db, page)
                 raise ReplicaConflict('business_replica_page_kind_invalid')
         except (ValueError, KeyError, TypeError, sqlite3.IntegrityError) as error:
             # Conflict evidence persists in its own transaction AFTER the
@@ -251,6 +255,51 @@ class Replica:
         db.execute('INSERT INTO replica_snapshot_receipts VALUES(?,?,?)', (identity, page['after'], page['sha256']))
         return {'applied': True, 'baseline_published': page['done'], 'cursor': cursor}
 
+    def _empty_table_upgrade(self, db, page):
+        prior = upgrade_position(page['prior'])
+        authority, incarnation, boundary = page['authority'], page['incarnation'], prior['cursor']
+        if (page.get('upgrade_protocol') != EMPTY_TABLE_UPGRADE_PROTOCOL
+                or authority != prior['authority'] or incarnation != prior['incarnation']
+                or page['generation'] != prior['generation'] + 1
+                or any(page[key] != boundary for key in ('after', 'cursor', 'head', 'generation_start'))
+                or page['coverage_issues'] != []
+                or not isinstance(page['added_tables'], list) or not page['added_tables']
+                or page['added_tables'] != sorted(set(page['added_tables']))
+                or not isinstance(page['empty_tables'], dict)
+                or set(page['empty_tables']) != set(page['added_tables'])
+                or any(type(count) is not int or count != 0 for count in page['empty_tables'].values())):
+            raise ReplicaConflict('business_replica_empty_table_witness_invalid')
+        receipt = db.execute('SELECT fingerprint FROM replica_empty_table_receipts '
+                             'WHERE authority=? AND incarnation=? AND generation=?',
+                             (authority, incarnation, page['generation'])).fetchone()
+        if receipt:
+            if receipt[0] != page['sha256']:
+                raise ReplicaConflict('business_replica_empty_table_replay_conflict')
+            return dict(applied=False, duplicate=True, cursor=boundary)
+        source = self._source(db, authority, incarnation)
+        if (not source or source['generation'] != prior['generation']
+                or source['cursor'] != boundary or source['head'] != boundary
+                or json.loads(source['manifest'])['sha256'] != prior['manifest_sha256']):
+            raise ReplicaConflict('business_replica_empty_table_prior_mismatch')
+        added = added_empty_tables(json.loads(source['manifest']), page['manifest'])
+        if added != page['added_tables']:
+            raise ReplicaConflict('business_replica_empty_table_witness_invalid')
+        if db.execute('SELECT 1 FROM replica_snapshots WHERE authority=? AND incarnation=?',
+                      (authority, incarnation)).fetchone():
+            raise ReplicaConflict('business_replica_empty_table_snapshot_in_progress')
+        for table in added:
+            if db.execute('SELECT 1 FROM replica_rows WHERE authority=? AND incarnation=? AND table_name=? LIMIT 1',
+                          (authority, incarnation, table)).fetchone():
+                raise ReplicaConflict('business_replica_empty_table_existing_rows')
+        # A metadata-only publication: existing rows, tombstones, event receipts
+        # and snapshot receipts remain byte-for-byte. The witness receipt and
+        # new manifest commit together before pull can return an ACK position.
+        db.execute('UPDATE replica_sources SET generation=?,manifest=?,coverage=? WHERE authority=? AND incarnation=?',
+                   (page['generation'], canonical(page['manifest']), canonical(page['coverage_issues']), authority, incarnation))
+        db.execute('INSERT INTO replica_empty_table_receipts VALUES(?,?,?,?)',
+                   (authority, incarnation, page['generation'], page['sha256']))
+        return dict(applied=True, baseline_published=True, cursor=boundary)
+
     def _changes(self, db, page):
         authority, incarnation = page['authority'], page['incarnation']
         source = self._source(db, authority, incarnation)
@@ -341,6 +390,21 @@ def pull(client, replica, authority, pages=100, limit=100, blob_cache=None):
     if info['authority'] != authority:
         raise ReplicaConflict('business_replica_source_mismatch')
     state = replica.state(authority, info['incarnation'])
+    if (state and state['generation'] + 1 == info['generation']
+            and state['cursor'] == info.get('generation_start')
+            and state['cursor'] >= info.get('retained_after', 0)
+            and info.get('empty_table_upgrade_protocol') == EMPTY_TABLE_UPGRADE_PROTOCOL):
+        prior = {key: state[key] for key in ('authority', 'incarnation', 'generation', 'cursor')}
+        prior['manifest_sha256'] = state['manifest']['sha256']
+        upgrade = client.request('/v1/business-replica/empty-table-upgrade', dict(prior=prior))
+        if upgrade.get('kind') == 'empty_table_upgrade':
+            try:
+                replica.apply(upgrade, authority)
+            except ReplicaConflict:
+                # A local position/staging mismatch cannot upgrade in place.
+                # The existing complete-snapshot publication remains safe.
+                pass
+            state = replica.state(authority, info['incarnation'])
     if (not state or state['generation'] != info['generation'] or state['manifest'] != info['manifest']
             or state['cursor'] < info.get('retained_after', 0)):
         request = {'action': 'begin'}

@@ -26,6 +26,7 @@ MAX_BYTES = 6 * 1024 * 1024
 MAX_BLOB_BYTES = 4 * 1024 * 1024
 ACK_PROTOCOL = 'amita-business-replica-ack/1'
 ACK_FIELDS = {'authority', 'incarnation', 'generation', 'cursor', 'manifest_sha256'}
+EMPTY_TABLE_UPGRADE_PROTOCOL = 'amita-business-replica-empty-table-upgrade/1'
 
 
 def canonical(value):
@@ -134,6 +135,33 @@ def seal(value):
     return value
 
 
+def upgrade_position(value):
+    if (not isinstance(value, dict) or set(value) != ACK_FIELDS
+            or any(not isinstance(value[key], str) or not value[key]
+                   for key in ('authority', 'incarnation'))
+            or type(value['generation']) is not int or value['generation'] < 1
+            or type(value['cursor']) is not int or value['cursor'] < 0
+            or not isinstance(value['manifest_sha256'], str)
+            or re.fullmatch(r'[0-9a-f]{64}', value['manifest_sha256']) is None):
+        raise ValueError('business_replication_empty_table_prior_invalid')
+    return value
+
+
+def added_empty_tables(previous, target):
+    """Validate the narrow manifest delta on both sides of the wire."""
+    for value in (previous, target):
+        unsigned = dict(value)
+        if digest({key: item for key, item in unsigned.items() if key != 'sha256'}) != unsigned.get('sha256'):
+            raise ValueError('business_replication_empty_table_manifest_invalid')
+    old, new = previous['tables'], target['tables']
+    if (not isinstance(old, dict) or not isinstance(new, dict) or not set(old) < set(new)
+            or any(new[table] != info for table, info in old.items())
+            or {key: value for key, value in previous.items() if key not in ('tables', 'sha256')}
+               != {key: value for key, value in target.items() if key not in ('tables', 'sha256')}):
+        raise ValueError('business_replication_empty_table_upgrade_incompatible')
+    return sorted(set(new) - set(old))
+
+
 def hook_store_type(store_type):
     """Install the connection hook before an incumbent constructor can write.
 
@@ -216,6 +244,7 @@ class Journal:
                 'CREATE TABLE IF NOT EXISTS ' + PREFIX + 'cells(sequence INTEGER NOT NULL,position INTEGER NOT NULL,value BLOB,PRIMARY KEY(sequence,position)) WITHOUT ROWID',
                 'CREATE TABLE IF NOT EXISTS ' + PREFIX + 'retention(singleton INTEGER PRIMARY KEY,required_peers TEXT NOT NULL,keep_events INTEGER NOT NULL,batch INTEGER NOT NULL,retained_after INTEGER NOT NULL)',
                 'CREATE TABLE IF NOT EXISTS ' + PREFIX + 'acks(peer TEXT PRIMARY KEY,authority TEXT NOT NULL,incarnation TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,manifest_sha256 TEXT NOT NULL,receipt_id TEXT NOT NULL)',
+                'CREATE TABLE IF NOT EXISTS ' + PREFIX + 'empty_table_upgrades(generation INTEGER PRIMARY KEY,witness TEXT NOT NULL)',
             ):
                 db.execute(statement)
             db.execute('INSERT OR IGNORE INTO ' + PREFIX + "retention VALUES(1,'[]',1000,200,0)")
@@ -247,18 +276,98 @@ class Journal:
             self.config = previous
             raise
 
-    def _refresh(self, db, initial):
-        previous = None if initial else self._state(db)
+    def refresh_empty_tables(self, prior, config=None):
+        """Explicit exact-boundary upgrade; ordinary refresh still bootstraps.
+
+        Empty-table checks, capture replacement and the replayable witness all
+        commit in the same writer transaction. No business rows are rewritten.
+        """
+        upgrade_position(prior)
+        selected = self.config if config is None else policy(config)
+        if selected['authority'] != self.config['authority']:
+            raise ValueError('business_replication_authority_changed')
+        previous_config = self.config
+        self.config = selected
+        try:
+            with self.store.transaction() as db:
+                existing = self._empty_table_upgrade(db, prior)
+                if existing is not None:
+                    return existing
+                previous = self._state(db)
+                old_manifest = json.loads(previous['manifest'])
+                expected = dict(authority=previous['authority'], incarnation=previous['incarnation'],
+                    generation=previous['generation'], cursor=self._head(db),
+                    manifest_sha256=old_manifest['sha256'])
+                if prior != expected or prior['cursor'] < self._retention(db)['retained_after']:
+                    raise ValueError('business_replication_empty_table_prior_mismatch')
+                manifest = self._manifest(db)
+                added = added_empty_tables(old_manifest, manifest)
+                old_policy = json.loads(previous['policy'])
+                if (set(old_policy['tables']) != set(old_manifest['tables'])
+                        or set(selected['tables']) != set(manifest['tables'])
+                        or {key: value for key, value in old_policy.items() if key != 'tables'}
+                           != {key: value for key, value in selected.items() if key != 'tables'}):
+                    raise ValueError('business_replication_empty_table_upgrade_incompatible')
+                for table, info in old_manifest['tables'].items():
+                    for trigger, statement in self._trigger_statements(db, table, info, previous['generation']):
+                        row = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (trigger,)).fetchone()
+                        if row is None or row[0] != statement:
+                            raise ValueError('business_replication_empty_table_capture_mismatch')
+                for table in added:
+                    if db.execute('SELECT 1 FROM ' + quote(table) + ' LIMIT 1').fetchone():
+                        raise ValueError('business_replication_empty_table_not_empty:' + table)
+                self._refresh(db, initial=False)
+                witness = self._description(db)
+                if witness['coverage_issues']:
+                    raise ValueError('business_replication_empty_table_coverage_incomplete')
+                witness.update(kind='empty_table_upgrade', upgrade_protocol=EMPTY_TABLE_UPGRADE_PROTOCOL,
+                    prior=dict(prior), added_tables=added, empty_tables={table: 0 for table in added},
+                    after=prior['cursor'], cursor=prior['cursor'])
+                seal(witness)
+                db.execute('INSERT INTO ' + PREFIX + 'empty_table_upgrades VALUES(?,?)',
+                           (witness['generation'], canonical(witness)))
+                return witness
+        except BaseException:
+            self.config = previous_config
+            raise
+
+    def _empty_table_upgrade(self, db, prior):
+        current = self._description(db)
+        row = db.execute('SELECT witness FROM ' + PREFIX + 'empty_table_upgrades WHERE generation=?',
+                         (current['generation'],)).fetchone()
+        if row is None:
+            return None
+        witness = json.loads(row[0])
+        if (witness['prior'] != prior or current['coverage_issues']
+                or any(witness[key] != current[key] for key in ('authority', 'incarnation', 'generation', 'manifest', 'generation_start'))
+                or current['retained_after'] > prior['cursor']):
+            return None
+        unsigned = dict(witness)
+        if unsigned.pop('sha256') != digest(unsigned):
+            raise ValueError('business_replication_empty_table_witness_invalid')
+        return witness
+
+    def empty_table_upgrade(self, prior):
+        """Authenticated read of an existing witness, never a schema mutation."""
+        upgrade_position(prior)
+        with self.store.transaction() as db:
+            return self._empty_table_upgrade(db, prior) or dict(status='bootstrap_required', execution_authorized=False)
+
+    def _manifest(self, db):
         actual = {}
         for table in self.config['tables']:
             value = schema(db, table)
             if value is not None:
                 actual[table] = value
+        return seal(dict(tables=actual, meta_keys=self.config['meta_keys'], excluded=self.config['excluded'],
+                         external_dependencies=list(DEPENDENCIES)))
+
+    def _refresh(self, db, initial):
+        previous = None if initial else self._state(db)
+        manifest = self._manifest(db)
+        actual = manifest['tables']
         generation = 1 if initial else previous['generation'] + 1
         head = self._head(db)
-        manifest = dict(tables=actual, meta_keys=self.config['meta_keys'], excluded=self.config['excluded'],
-                        external_dependencies=list(DEPENDENCIES))
-        manifest['sha256'] = digest(manifest)
         # No executescript: DDL, triggers and the generation boundary share the
         # caller's existing writer transaction and roll back together.
         for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE ?",
@@ -336,6 +445,7 @@ class Journal:
         return dict(format=FORMAT, authority=state['authority'], incarnation=state['incarnation'],
             generation=state['generation'], generation_start=state['start'], head=head, manifest=manifest,
             retained_after=retention['retained_after'], ack_protocol=ACK_PROTOCOL,
+            empty_table_upgrade_protocol=EMPTY_TABLE_UPGRADE_PROTOCOL,
             coverage_issues=issues, ledger_coverage='declared_tables_current' if not issues else 'degraded',
             redundancy='degraded', execution_authorized=False)
 
