@@ -15,6 +15,10 @@ RECEIPT_FORMATS = {'replica_writer': 'amita-replica-writer-receipt/1',
                    'oauth_writer': 'amita-oauth-writer-receipt/1'}
 
 
+class RaftClient(Client):
+    user_agent = 'AMITA-Raft/1.0'
+
+
 def _expected(proposal, receipt):
     head = dict(index=receipt['index'], sha256=digest(proposal))
     grant = dict(owner=proposal['next_owner'], epoch=proposal['next_epoch'], head=head)
@@ -61,7 +65,7 @@ def _client_set(config):
                 or not isinstance(voter['control_url'], str)
                 or type(voter['member']) is not int or voter['member'] not in MEMBERS or voter['member'] in clients):
             raise ValueError('business_writer_voter_config_invalid')
-        client = Client(voter)
+        client = RaftClient(voter)
         address = client.parsed_url.hostname, client.parsed_url.port or (443 if client.parsed_url.scheme == 'https' else 80)
         if client.unix_socket:
             address = ('unix', client.unix_socket)

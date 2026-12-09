@@ -159,6 +159,8 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
 
 class Client:
+    user_agent = None
+
     def __init__(self, config):
         self.url = config['control_url'].rstrip('/')
         parsed = urllib.parse.urlsplit(self.url)
@@ -217,6 +219,8 @@ class Client:
 
     def request(self, path, body=None, *, timeout=15):
         headers = {'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/json'}
+        if self.user_agent:
+            headers['User-Agent'] = self.user_agent
         if self.unix_socket is not None:
             return self._unix_request(path, body, headers, timeout)
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode() if body is not None else None, headers=headers)

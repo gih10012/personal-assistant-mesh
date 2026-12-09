@@ -3,10 +3,9 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 
 from .business_journal import digest
-from .business_writer_grant import _client_set, _confirm, _request
+from .business_writer_grant import RaftClient, _client_set, _confirm, _request
 from .business_writer_handoff import TRANSFER, _hash
 from .business_writer_seal import _identifier, _integer
-from .worker import Client
 
 
 RESERVE = 'amita-replica-writer-reserve/1'
@@ -114,7 +113,7 @@ def confirm_replica_mutation(transfer, command, voters, *, command_member, owner
             if any(workers.map(recorded, clients)):
                 break
             if owner is None:
-                owner = Client(dict(entrance, token_file=owner_token_file))
+                owner = RaftClient(dict(entrance, token_file=owner_token_file))
             else:
                 time.sleep(min(0.35, max(0, cutoff - time.monotonic())))
             _request(transfer, command_member, owner, cutoff, 'propose', proposal=command)

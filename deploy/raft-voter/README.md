@@ -330,9 +330,20 @@ require their own integration.
 On the target, use an authenticated Source witness for the sealed journal head.
 Compare it with the target's passive replica witness and save the six matching
 fields from `assistant_mesh.business_checkpoint.compare_checkpoints` as private
-JSON. Use a locally trusted empty template from the matching application
-version with the declared tables and their indexes. Prepare the candidate in a
-private directory with a fresh file name:
+JSON. While the source is reachable, export its exact covered schema to a
+private new file and bring the file and receipt to the target through an
+authenticated owner route:
+
+```sh
+python3 -m assistant_mesh.business_recovery_template \
+  --database /private/source.db --destination /private/empty-schema.db
+```
+
+This reads the active journal and its capture triggers in one SQLite snapshot.
+The receipt identifies the authority, incarnation, generation, manifest and
+schema digest. The exported database contains the covered table and index
+definitions. Keep an exported template for every manifest the standby may
+observe. Prepare the candidate in a private directory with a fresh file name:
 
 ```sh
 python3 -m assistant_mesh.business_recovery \
