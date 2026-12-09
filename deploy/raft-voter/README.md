@@ -633,8 +633,18 @@ and does not claim real Cloudflare or cross-host acceptance.
 `node:sqlite` if SQLite is selected. The configuration must be owned by the
 current user, mode 600; state directory mode 700. File writes use exclusive
 temporary files, fsync, atomic rename and directory fsync. SQLite uses WAL and
-`synchronous=FULL`. Both hold a process-exclusive lock; existing/unknown locks
-are never stolen. Running DB files are not restored/copied.
+`synchronous=FULL`. Both use the same local Linux lock as the outbox recovery
+command. The host needs util-linux `flock`, machine ID and procfs. The Node
+process holds an exclusive kernel lock on `voter.lock.guard` until it closes or
+exits. Keep that file and the state directory in place during operation.
+
+The private `voter.lock` marker also excludes older executables. A new
+executable can reclaim a v2 marker after acquiring the kernel lock and proving
+the original process is gone from the same local storage. An ambiguous marker,
+including a v1 PID-only marker, stays in place. For v1 recovery, stop the exact
+service, establish that its original writer has exited and preserve the marker
+before retiring it. Use the upgraded voter or outbox tool for automatic v2
+orphan recovery. Running DB files are not restored/copied.
 
 Private configuration structure (angle-bracket values are invalid placeholders,
 not usable public credentials):
