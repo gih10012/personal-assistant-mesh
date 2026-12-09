@@ -12,6 +12,7 @@ import { BackgroundWorkResults } from './BackgroundWorkResults';
 import { BackgroundChatDelivery } from './BackgroundChatDelivery';
 import { MaintenanceReceipt } from './MaintenanceReceipt';
 import { ScheduledWorkspace } from './ScheduledWorkspace';
+import { ScheduledScreenProbe } from './ScheduledScreenProbe';
 
 export interface MaintenanceObservation {
   runtime: string;
@@ -33,9 +34,11 @@ export class MaintenanceSupervisor {
   private chat: BackgroundChatDelivery | null = null;
   private receipt: MaintenanceReceipt | null = null;
   private workspace: ScheduledWorkspace | null = null;
+  private screenProbe: ScheduledScreenProbe | null = null;
   constructor(context: common.Context) { this.context = context; }
-  stop(): void {
+  stop(systemStopped: boolean = true): void {
     this.stopped = true;
+    if (this.screenProbe !== null) { this.screenProbe.stop(systemStopped); }
     if (this.coordinator !== null) { this.coordinator.cancel(); }
     if (this.self !== null) { this.self.stop(); }
     if (this.results !== null) { this.results.stop(); }
@@ -52,13 +55,19 @@ export class MaintenanceSupervisor {
     this.running = true;
     const started = Date.now();
     const deadline = started + 110000;
-    const timeout: number = setTimeout((): void => this.stop(), 110000);
+    const timeout: number = setTimeout((): void => this.stop(false), 110000);
     const id: string = util.generateRandomUUID();
     let journal: MaintenanceJournal | null = null;
     let began: boolean = false;
     try {
       journal = await MaintenanceJournal.open(this.context);
       await journal.begin(id, 'system_work_scheduler'); began = true;
+      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+      try {
+        this.screenProbe = new ScheduledScreenProbe(this.context, journal);
+        await this.screenProbe.run();
+      }
+      catch (_) { /* Existing maintenance and original receipt recovery remain independent. */ }
       if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
       this.workspace = new ScheduledWorkspace(this.context);
       let workspaceState = 'workspace_window_unconfirmed';
@@ -141,6 +150,7 @@ export class MaintenanceSupervisor {
       this.chat = null;
       this.receipt = null;
       this.workspace = null;
+      if (this.screenProbe !== null) { await this.screenProbe.finish(); this.screenProbe = null; }
       if (journal !== null) { await journal.close(); }
     }
   }

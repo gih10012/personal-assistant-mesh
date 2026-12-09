@@ -1,13 +1,16 @@
 # Source admission for one background screen-start probe
 
-This is the Source half of the cold WorkScheduler diagnostic. It does not
-connect the phone callback to native capture, prove a system privacy dialog,
-or publish background screen reading as an available capability. Ordinary GUI
-Registry availability remains controlled by the original foreground/service
-presence. No native call, pixel recording or media delivery is added here.
+This diagnostic joins an authenticated Source request with the handset's
+existing WorkScheduler callback. The phone invokes the native screen-start
+API and records only its state and cleanup codes. Ordinary GUI Registry
+availability continues to use the original foreground/service presence.
+System privacy consent and native startup still require retail-handset evidence.
 
 The original requesting worker must hold a live task lease and an exact current
 owner-approved `inspect` grant on the enrolled phone's existing GUI capability.
+The Source rechecks the owner's standing screen reception setting. The phone
+respects its existing local reception pause and requests actual system consent
+at the native API. The diagnostic requires no separate on-device approval.
 Grant requests/approval still use the existing Registry routes; their current
 GUI-availability requirements apply. Prepare this grant before leaving the
 foreground. Its scope includes task ID/epoch, original operation ID, original
@@ -68,13 +71,13 @@ Settlement remains provider-reported and requires the original recorded result
 and resource-quiescence evidence. A synchronous zero start return is not a
 `STARTED` callback or proof of capture.
 
-Before connecting this seam to the phone, implement one shared cross-process
-execution lock and durable attempted journal for this original GUI session;
-only after `execute_once` and attempted persistence call native. Register state
-and error callbacks before StartScreenCapture, let the OS show its real privacy
-dialog, stop/release on STARTED, onWorkStop, cancellation, lock, timeout or lost
-authorization, and retain unknown cleanup under the original receipt. The
-existing foreground screen-share executor is not widened by this change.
+The original scheduler callback uses the shared cross-process capture lock
+and saves its original attempt after `execute_once`. Native code registers
+state and error callbacks before StartScreenCapture. It stops and releases on
+STARTED, onWorkStop, cancellation, lock, timeout or lost authorization. After
+restart, the app recovers the same receipt and retains unknown when cleanup
+or results cannot be verified. Foreground screen sharing retains its own
+dispatch rules and shares the capture lock.
 Acceptance still requires another nonsensitive app or Home visible, real
 WorkScheduler callback evidence, owner decision, native state and cleanup on the
 actual retail phone. Local Source tests establish only the admission seam.

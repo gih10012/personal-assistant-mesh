@@ -28,6 +28,9 @@ class PhoneScreenProbeTests(unittest.TestCase):
         self.phone.setUp()
         self.addCleanup(self.phone.doCleanups)
         self.f, self.service, self.api = self.phone.f, self.phone.service, self.phone.api
+        self.phone.adapter['screen_share_standing_allowed'] = True
+        self.phone.owner.reload(self.phone.owner.write(self.phone.config))
+        self.phone.connect('owner-standing-probe')
         install_dispatch(self.api, self.service)
         self.operation, self.window_id = 'background-start-probe', 'original-os-callback'
         self.context = {'operation_id': self.operation, 'window_id': self.window_id}
@@ -186,7 +189,7 @@ class PhoneScreenProbeTests(unittest.TestCase):
         self.assertEqual('launch-op', reply['provider']['operation_id'])
 
     def test_accept_start_and_pull_recheck_current_grant_task_pool_and_observation(self):
-        for change in ('grant', 'task', 'pool', 'observation', 'capability', 'adapter', 'expiry'):
+        for change in ('grant', 'task', 'pool', 'observation', 'capability', 'adapter', 'standing', 'expiry'):
             with self.subTest(change=change):
                 self.setUp()
                 self.prepared()
@@ -205,6 +208,10 @@ class PhoneScreenProbeTests(unittest.TestCase):
                 if change == 'adapter':
                     candidate = copy.deepcopy(self.phone.config)
                     candidate['nodes'][0]['installed_control_adapter']['enabled'] = False
+                    self.phone.owner.reload(self.phone.owner.write(candidate))
+                elif change == 'standing':
+                    candidate = copy.deepcopy(self.phone.config)
+                    candidate['nodes'][0]['installed_control_adapter']['screen_share_standing_allowed'] = False
                     self.phone.owner.reload(self.phone.owner.write(candidate))
                 elif change == 'expiry':
                     self.f.now += 31

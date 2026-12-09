@@ -102,7 +102,8 @@ class PhoneScreenProbe:
             raise Conflict('phone_screen_probe_request_expired')
         node = self.authority.screen_share._current_node(row['node_id'])
         adapter = node.get('installed_control_adapter', {})
-        if (not adapter.get('enabled') or not adapter.get('screen_share_enabled') or 'inspect' not in adapter['actions']
+        if (not adapter.get('enabled') or not adapter.get('screen_share_enabled')
+                or adapter.get('screen_share_standing_allowed') is not True or 'inspect' not in adapter['actions']
                 or 'phone:node' not in node['scope']
                 or node.get('control_session_id') != request['session_id'] or node['session_id'] != request['primary_session_id']):
             raise PermissionError('phone_screen_probe_original_adapter_required')

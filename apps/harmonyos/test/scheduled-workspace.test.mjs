@@ -115,6 +115,7 @@ test('system callback settles the new workspace write and leaves a foreground un
   });
   const MaintenanceSupervisor = load('maintenance/MaintenanceSupervisor.ets', 'MaintenanceSupervisor', {
     util, ScheduledWorkspace, setTimeout: timer, clearTimeout: () => {}, Date: { now: () => now },
+    ScheduledScreenProbe: class { async run() {} async finish() {} },
     MaintenanceJournal: { open: async () => ({ begin: async (_, trigger) => assert.equal(trigger, 'system_work_scheduler'),
       finish: async (id, outcome) => { localRun = { id, outcome }; }, close: async () => {} }) },
     UpdateDB: { open: async () => ({ state: async () => ({ trust: '', active: 0, pending: '' }), close: async () => {} }) },

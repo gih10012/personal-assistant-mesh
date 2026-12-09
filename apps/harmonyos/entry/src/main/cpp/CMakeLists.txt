@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.5.0)
 project(amita_screenshare)
 
-add_library(amita_screenshare SHARED amita_screenshare.cpp)
+add_library(amita_screenshare SHARED amita_screenshare.cpp
+    probe/capture_fence.cpp probe/screen_start_probe.cpp probe/screen_start_probe_napi.cpp)
 target_compile_features(amita_screenshare PRIVATE cxx_std_17)
 target_compile_options(amita_screenshare PRIVATE -Wall -Wextra)
 target_link_libraries(amita_screenshare PUBLIC
