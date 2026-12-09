@@ -23,7 +23,9 @@ python3 -m assistant_mesh --config /absolute/private/node.json node
 `disk` 返回目标设备用户主目录所在文件系统的总量、已用和可用字节，`battery`
 读取 Linux 电源状态。结果包含实际设备和观测时间。目标 `/v1/mesh/device-query`
 要求现有认证与 `device.query` 权限，调用方的 `device_query_peers` 由机主将
-节点映射到原私有 TLS 或 Unix 客户端配置。调用不创建新 Leader 或 A2A 任务。
+节点映射到原私有 TLS 或 Unix 客户端配置。需要跨链路核对原回执时，改用带
+`near` 和 `control` 的节点配置。当前对话直接返回结果。配置和选路见
+[近缘设备查询](NEAR-LINK.md#设备查询)。
 
 ## 私有配置合同
 

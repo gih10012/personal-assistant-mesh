@@ -1,5 +1,6 @@
 import hashlib
 import json
+from queue import Queue
 import select
 import shutil
 import socket
@@ -8,11 +9,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from assistant_mesh import near_link
+from assistant_mesh.server import serve
+from assistant_mesh.worker import Worker
 
 
 @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL is required for disposable test certificates')
@@ -76,6 +81,79 @@ class NearLinkTest(unittest.TestCase):
     def _command(self, name, *args):
         return [sys.executable, '-m', 'assistant_mesh.near_link',
                 '--config', str(self.root / (name + '.json')), *map(str, args)]
+
+    def _private_json(self, name, config):
+        path = self.root / (name + '.json')
+        path.write_text(json.dumps(config), encoding='utf-8')
+        path.chmod(0o600)
+        return str(path)
+
+    def test_device_query_uses_pinned_near_and_original_control_receipt(self):
+        tokens = {}
+        for label in ('bridge', 'control', 'denied'):
+            path = self.root / (label + '.token')
+            path.write_text(uuid4().hex, encoding='ascii')
+            path.chmod(0o600)
+            tokens[label] = str(path)
+        config = {
+            'node_id': 'laptop', 'port': 0, 'database': str(self.root / 'device-query.sqlite'),
+            'peers': [
+                {'role': 'agent_peer', 'node': node, 'token_file': tokens[label],
+                 'capabilities': ['device.query'] if label != 'denied' else []}
+                for label, node in (('bridge', 'phone'), ('control', 'phone'), ('denied', 'unregistered'))
+            ],
+        }
+        servers = Queue()
+        authority = Thread(target=serve, args=(config, lambda httpd, *_: servers.put(httpd)), daemon=True)
+        authority.start()
+        httpd = servers.get(timeout=5)
+        self.addCleanup(authority.join, 5)
+        self.addCleanup(httpd.shutdown)
+
+        url = f'http://127.0.0.1:{httpd.server_port}'
+        authority_configs = {label: self._private_json('query-' + label,
+            {'control_url': url, 'token_file': path}) for label, path in tokens.items()}
+        target = self._config('query-laptop', 'laptop',
+            {'phone': self.pins['phone'], 'unregistered': self.pins['unregistered']})
+        ungranted = self._config('query-ungranted', 'unregistered', {'laptop': self.pins['laptop']})
+        peers = self._private_json('query-peers', {'phone': authority_configs['bridge'],
+            'unregistered': authority_configs['denied']})
+
+        def worker(node, identity, port):
+            return Worker({'node_id': node, 'control_url': url, 'token_file': tokens['control'],
+                'device_query_peers': {'laptop': {
+                    'near': {'config': str(identity), 'address': '127.0.0.1', 'port': port},
+                    'control': authority_configs['control'],
+                }}})
+
+        def query(sender, operation_id, **kwargs):
+            args = {'peer': 'laptop', 'query': 'disk', 'operation_id': operation_id, **kwargs}
+            response = sender.on_tool({'tool': 'mesh', 'arguments': {
+                'action': 'device_query', 'arguments': args}})
+            return response['success'], json.loads(response['contentItems'][0]['text'])
+
+        operation_id = uuid4().hex
+        with self._listener('127.0.0.1', '--device-query-peers', peers, config=target.stem) as (_, port):
+            caller = worker('phone', self.root / 'phone.json', port)
+            success, near = query(caller, operation_id, link='near')
+            self.assertTrue(success, near)
+            self.assertEqual((near['link'], near['operation_id'], near['node_id']), ('near', operation_id, 'laptop'))
+            self.assertGreater(near['sample']['value']['total_bytes'], 0)
+            success, power = query(caller, uuid4().hex, link='near', query='battery')
+            self.assertTrue(success, power)
+            self.assertIsInstance(power['sample']['value']['batteries'], list)
+            success, denied = query(worker('unregistered', ungranted, port), uuid4().hex, link='near')
+            self.assertFalse(success)
+            self.assertEqual(denied['state'], 'rejected')
+
+        success, control = query(caller, operation_id, link='control', status_only=True)
+        self.assertTrue(success, control)
+        self.assertEqual((control['link'], control['sample']), ('control', near['sample']))
+        self.assertEqual(query(caller, operation_id, link='control')[1]['sample'], near['sample'])
+        self.assertEqual(query(caller, operation_id, link='control', query='battery')[1]['state'], 'rejected')
+        unsent_id = uuid4().hex
+        self.assertEqual(query(caller, unsent_id, link='near')[1]['state'], 'unknown')
+        self.assertEqual(query(caller, unsent_id, link='control', status_only=True)[1]['state'], 'missing')
 
     @contextmanager
     def _listener(self, address, *args, config='laptop'):

@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from .config import private_json
+from .device_query import QUERIES
 from .networking import canonical, identifier
 
 
@@ -217,7 +218,7 @@ def _decode_data(payload):
     return raw
 
 
-async def _response(identity, peer_id, request, consume):
+async def _response(identity, peer_id, request, consume, query_device):
     request_id = request.get('request_id')
     if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
         raise NearLinkError('invalid_request_id')
@@ -228,10 +229,19 @@ async def _response(identity, peer_id, request, consume):
     fields = set(expected) | {'kind'}
     if kind == 'data':
         fields.add('payload')
+    elif kind == 'device_query':
+        fields.update(('query', 'status_only'))
     if set(request) != fields or any(request[key] != value for key, value in expected.items()):
         raise NearLinkError('request_identity_or_shape_mismatch')
     if kind == 'ping':
         return dict(reply, status='pong')
+    if kind == 'device_query':
+        name, status_only = request['query'], request['status_only']
+        if not isinstance(name, str) or name not in QUERIES or type(status_only) is not bool:
+            raise NearLinkError('invalid_device_query')
+        result = await query_device(peer_id, request_id, name, status_only) if query_device else None
+        return (dict(reply, status='device_query', result=result) if result is not None
+                else dict(reply, status='unhandled'))
     if kind != 'data':
         raise NearLinkError('unknown_request_kind')
     payload = _decode_data(request['payload'])
@@ -245,7 +255,7 @@ async def _response(identity, peer_id, request, consume):
     return dict(reply, status='handled' if handled is True else 'unhandled')
 
 
-async def _serve_connection(connection, identity, context, peer_by_pin, consume):
+async def _serve_connection(connection, identity, context, peer_by_pin, consume, query_device):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES)
     protocol = asyncio.StreamReaderProtocol(reader)
@@ -259,7 +269,7 @@ async def _serve_connection(connection, identity, context, peer_by_pin, consume)
         if peer_id is None:
             raise NearLinkError('unknown_peer_certificate')
         request = await _read_frame(reader)
-        await _write_frame(writer, await _response(identity, peer_id, request, consume))
+        await _write_frame(writer, await _response(identity, peer_id, request, consume, query_device))
         writer.close()
         await writer.wait_closed()
     finally:
@@ -267,7 +277,7 @@ async def _serve_connection(connection, identity, context, peer_by_pin, consume)
             transport.abort()
 
 
-async def serve(identity, address, port=DEFAULT_PORT, *, consume=None, on_listening=None):
+async def serve(identity, address, port=DEFAULT_PORT, *, consume=None, query_device=None, on_listening=None):
     """Listen until cancelled. The optional async consumer returns True after accepting data."""
     context = identity.tls_context(server=True)
     peer_by_pin = {pin: peer for peer, pin in identity.peers.items()}
@@ -278,7 +288,7 @@ async def serve(identity, address, port=DEFAULT_PORT, *, consume=None, on_listen
     async def handle(connection):
         try:
             await asyncio.wait_for(
-                _serve_connection(connection, identity, context, peer_by_pin, consume),
+                _serve_connection(connection, identity, context, peer_by_pin, consume, query_device),
                 timeout=SESSION_SECONDS,
             )
         except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
@@ -317,8 +327,9 @@ async def serve(identity, address, port=DEFAULT_PORT, *, consume=None, on_listen
             await asyncio.gather(*active, return_exceptions=True)
 
 
-async def exchange(identity, address, peer_id, *, port=DEFAULT_PORT, payload=None, request_id=None):
-    """Ping a registered peer, or send bytes and return its authenticated receipt."""
+async def exchange(identity, address, peer_id, *, port=DEFAULT_PORT, payload=None, request_id=None,
+                   device_query=None, status_only=False):
+    """Ping, send bytes, or query a registered peer and verify its receipt."""
     if peer_id not in identity.peers:
         raise NearLinkError('unregistered_target_node_id')
     if request_id is None:
@@ -326,7 +337,12 @@ async def exchange(identity, address, peer_id, *, port=DEFAULT_PORT, payload=Non
     if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
         raise NearLinkError('invalid_request_id')
     request = _envelope(identity, peer_id, request_id)
-    if payload is None:
+    if device_query is not None:
+        if payload is not None or not isinstance(device_query, str) or device_query not in QUERIES or type(status_only) is not bool:
+            raise NearLinkError('invalid_device_query')
+        request.update(kind='device_query', query=device_query, status_only=status_only)
+        statuses = ('device_query', 'unhandled')
+    elif payload is None:
         request['kind'] = 'ping'
         statuses = ('pong',)
     else:
@@ -353,8 +369,11 @@ async def exchange(identity, address, peer_id, *, port=DEFAULT_PORT, payload=Non
                     raise NearLinkError('target_certificate_mismatch')
                 await _write_frame(writer, request)
                 receipt = await _read_frame(reader)
+                fields = set(expected) | {'status'}
+                if receipt.get('status') == 'device_query':
+                    fields.add('result')
                 if (receipt.get('status') not in statuses
-                        or set(receipt) != set(expected) | {'status'}
+                        or set(receipt) != fields
                         or any(receipt[key] != value for key, value in expected.items())):
                     raise NearLinkError('receipt_identity_or_shape_mismatch')
                 return receipt
@@ -386,8 +405,12 @@ async def _serve_cli(identity, args):
               flush=True)
 
     consumer = _receive_once(args.receive_once) if args.receive_once else None
+    query_device = None
+    if args.device_query_peers:
+        from .device_query import near_query_handler
+        query_device = near_query_handler(identity, args.device_query_peers)
     server = asyncio.create_task(serve(identity, args.bind, args.port,
-                                       consume=consumer, on_listening=ready))
+                                       consume=consumer, query_device=query_device, on_listening=ready))
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(signum, server.cancel)
@@ -408,6 +431,8 @@ def main(argv=None):
     listen.add_argument('--bind', required=True, help='Local or private numeric IP')
     listen.add_argument('--port', type=int, default=DEFAULT_PORT)
     listen.add_argument('--receive-once', metavar='FILE', help='Save one payload to a new file')
+    listen.add_argument('--device-query-peers', metavar='FILE',
+                        help='Private map of pinned source nodes to local device-query client configs')
     for name in ('ping', 'send'):
         command = commands.add_parser(name)
         command.add_argument('--address', required=True, help='Peer local or private numeric IP')

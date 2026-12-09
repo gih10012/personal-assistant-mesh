@@ -108,6 +108,50 @@ Python 接收方也可调用 `serve(identity, address, consume=callback)`。
 `ReceivedData`，接受后返回 `True`。回调可以并发执行，需要响应协程取消。
 如果消费者需要持久记录或幂等处理，可用来源节点 ID 和请求 ID 关联本地记录。
 
+## 设备查询
+
+在接收端原有的节点 API 为每个获授权来源配置 `device.query`。凭据绑定
+`agent_peer` 或 `worker`，`node` 等于已钉住证书的原来源节点 ID。把
+下列映射放在本机的私有 `device-query-sources.json`，权限为 `0600`。
+对应客户端配置通过数字 loopback 或本地 Unix socket 调用原节点 API，
+使用与来源节点绑定的本地受限凭据。
+
+```json
+{"phone": "/absolute/private/phone-to-local-query.json"}
+```
+
+```sh
+python3 -m assistant_mesh.near_link --config /absolute/private/near.json \
+  serve --bind 192.168.1.20 --device-query-peers /absolute/private/device-query-sources.json
+```
+
+在调用方 Worker 的私有配置中，使用下列结构登记同一目标的已有控制链路和
+近缘链路。`control` 和近缘监听器必须通向同一个节点 API 及原账本。
+
+```json
+{
+  "device_query_peers": {
+    "laptop": {
+      "control": "/absolute/private/laptop-control-client.json",
+      "near": {"config": "/absolute/private/near.json", "address": "192.168.1.20"}
+    }
+  }
+}
+```
+
+Agent 可先对登记地址运行上面的 `ping` 验证对端，再用
+`mesh(action="device_query", arguments={peer, query, link, operation_id})`
+读取 `disk` 或 `battery`。每次采样前确定一个 32 位小写十六进制
+`operation_id`，例如用 `uuid.uuid4().hex` 生成。近缘已验证且该查询适合
+走近缘时指定 `link="near"`，也可指定原 `link="control"`。省略 `link`
+时使用已配置的 `control`，只有 `near` 时使用 `near`。结果带有所用链路、
+选择原因和设备采样时间。
+
+连接中断或回执未知时，保留原 `peer`、`query` 和 `operation_id`，在
+任一已验证链路上加 `status_only=true` 读取账本。两条链路返回同一条采样
+记录。查回执时，`missing` 表示当时未查到记录，`unknown` 表示已登记但
+未取得结果。调用方在这两种状态都不会自动重发。
+
 ## 鸿蒙探活
 
 在 AMITA 的「设置 → 高级设置」导入专用近缘凭据。文件字段为 `mesh_id`、
@@ -137,8 +181,11 @@ PKCS#8 `PRIVATE KEY`。选中的文件由系统文件选择器读取，凭据仅
   该长度的 UTF-8 JSON 对象，长度上限 32 KiB。请求和回执都包含
   `protocol`、`mesh_id`、`source_node_id`、`target_node_id` 和
   `request_id`，回执交换来源和目标，保留原请求 ID。
-- 请求 `kind` 为 `ping` 或 `data`，数据请求携带标准 Base64 编码的
-  `payload`。回执 `status` 为 `pong`、`handled` 或 `unhandled`。
+- `ping` 返回 `pong`。 `data` 携带标准 Base64 编码的 `payload`，返回
+  `handled` 或 `unhandled`。`device_query` 携带 `query` 和布尔值
+  `status_only`，使用操作 ID 作为 `request_id`。启用设备查询的已授权
+  来源得到状态为 `device_query` 的回执和 `result`。没有启用查询的来源
+  得到 `unhandled`。
   身份不匹配、没有登记或帧无效时关闭连接。
 - 单次连接总时限 5 秒，包括 TLS 握手和数据处理。监听器最多并发处理
   16 条连接。

@@ -303,18 +303,27 @@ class Network:
         No arbitrary retry for unknown SSH outcome, including process restart.
         Returning an existing request never launches it again.
         """
-        identifier(peer)
-        identifier(request_id)
         if (not isinstance(argv, list) or not argv or not all(isinstance(a, str) and '\0' not in a for a in argv)
                 or not isinstance(scope, dict) or len(canonical([argv, scope]).encode()) > 65536):
             raise ValueError('invalid_remote_execution')
-        fingerprint = digest([argv, scope])
+        return self._execution_record(peer, request_id, digest([argv, scope]), reserve=True)
+
+    def device_query_execution(self, peer, request_id, query, *, reserve=False):
+        return self._execution_record(
+            peer, request_id, digest({'device_query': query}), reserve=reserve,
+        )
+
+    def _execution_record(self, peer, request_id, fingerprint, *, reserve):
+        identifier(peer)
+        identifier(request_id)
         with self.store.transaction() as db:
             previous = db.execute('SELECT * FROM mesh_executions WHERE peer=? AND request_id=?', (peer, request_id)).fetchone()
             if previous:
                 if previous['fingerprint'] != fingerprint:
                     raise Conflict('execution_id_content_conflict')
                 return {'new': False, 'state': previous['state'], 'result': json.loads(previous['result']) if previous['result'] else None}
+            if not reserve:
+                return {'new': False, 'state': 'missing', 'result': None}
             db.execute('INSERT INTO mesh_executions VALUES(?,?,?,?,?,?)',
                        (peer, request_id, fingerprint, 'unknown', None, self.store.clock()))
         return {'new': True, 'state': 'unknown'}
@@ -322,6 +331,12 @@ class Network:
     def finish_execution(self, peer, request_id, result):
         if not isinstance(result, dict) or not isinstance(result.get('exit_code'), int):
             raise ValueError('invalid_execution_result')
+        return self._finish_execution(peer, request_id, result)
+
+    def finish_device_query(self, peer, request_id, sample):
+        return self._finish_execution(peer, request_id, sample)
+
+    def _finish_execution(self, peer, request_id, result):
         with self.store.transaction() as db:
             row = db.execute('SELECT state FROM mesh_executions WHERE peer=? AND request_id=?', (peer, request_id)).fetchone()
             if not row or row['state'] != 'unknown':

@@ -332,8 +332,8 @@ class API:
         if path == '/v1/mesh/device-query':
             if method != 'POST' or query:
                 raise PermissionError('device_query_original_route_required')
-            from .device_query import inspect_device
-            return inspect_device(self.config.get('node_id'), payload, peer)
+            from .device_query import device_query_rpc
+            return device_query_rpc(self.network, payload, peer)
         if method == 'GET' and member and path == '/v1/mesh/hello':
             return self.network.hello()
         if method == 'GET' and member and path == '/v1/mesh/links':
