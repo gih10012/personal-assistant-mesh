@@ -374,14 +374,24 @@ class Allocations:
                 raise Conflict('measurement_predicate_not_satisfied')
         return row['sample_time'] + max_age
 
-    def _resolve(self, db, actor, task_id, task_epoch, plan, now, previous=None, task_fence=None):
+    def _resolve(self, db, actor, task_id, task_epoch, plan, now, previous=None, task_fence=None, *, operation_id=None):
         task, deadline, leader_epoch = task_fence or self._task(
             db, actor, task_id, task_epoch, now, None if previous is None else previous['leader_epoch'])
         caps, bindings, uses, selections = {}, [], {}, {}
+        from .phone_screen_probe import probe_selection
+        probe = getattr(self.store, '_phone_screen_probe', None)
+        if probe is None and (any(probe_selection(s) for s in plan['selections']) or self._screen_probe_bound(db, operation_id)):
+            raise PermissionError('phone_screen_probe_original_authority_required')
         for selection in plan['selections']:
             cap = self.registry._find(db, selection['capability_id'])
-            if cap['epoch'] != selection['epoch'] or not self.registry._live(cap, now):
+            window = None if probe is None else probe.resolve_deadline(
+                db, actor, operation_id, task_id, task_epoch, plan, cap, now)
+            if cap['epoch'] != selection['epoch'] or window is None and not self.registry._live(cap, now):
                 raise Conflict('allocation_capability_stale')
+            if window is not None:
+                # Only the private original operation uses this deadline. Never
+                # mutate the GUI Registry row or grant it to another selection.
+                cap = dict(cap, deadline=window)
             if (task_fence is None and cap['kind'] == 'device.workspace'
                     and isinstance(selection['scope'], dict) and 'operation_id' in selection['scope']):
                 raise PermissionError('phone_workspace_scheduled_handoff_required')
@@ -458,6 +468,12 @@ class Allocations:
             return db.execute('SELECT 1 FROM phone_workspace_handoffs WHERE operation_id=?', (operation_id,)).fetchone() is not None
         return False
 
+    @staticmethod
+    def _screen_probe_bound(db, operation_id):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phone_screen_probes'").fetchone():
+            return db.execute('SELECT 1 FROM phone_screen_probes WHERE operation_id=?', (operation_id,)).fetchone() is not None
+        return False
+
     def _reserve_in_db(self, db, actor, operation_id, task_id, task_epoch, plan, lease_seconds=60, *, task_fence=None):
         _name(actor, 'actor')
         _name(operation_id, 'operation_id')
@@ -479,7 +495,8 @@ class Allocations:
             self._task(db, actor, task_id, task_epoch, now, old['leader_epoch'])
             return dict(self._view(db, old), reservation_created=False)
         self._expire_in_db(db, now)
-        resolved, valid_until = self._resolve(db, actor, task_id, task_epoch, plan, now, task_fence=task_fence)
+        resolved, valid_until = self._resolve(db, actor, task_id, task_epoch, plan, now,
+                                            task_fence=task_fence, operation_id=operation_id)
         for demand in resolved['demands']:
             pool = self._pool(db, demand['pool_id'])
             capacity = json.loads(pool['dimensions'])[demand['dimension']]['capacity']
@@ -519,13 +536,16 @@ class Allocations:
         if allocation['state'] not in ('reserved', 'accepted', 'running') or allocation['deadline'] <= now:
             raise Conflict('allocation_not_admissible')
         task_fence = None
+        if self._screen_probe_bound(db, allocation['operation_id']) and not callable(admission_check):
+            raise PermissionError('phone_screen_probe_node_route_required')
         if self._handoff_bound(db, allocation['operation_id']):
             handoff = getattr(self.store, '_phone_workspace_handoff', None)
             if handoff is None or not callable(admission_check):
                 raise PermissionError('phone_workspace_scheduled_handoff_required')
             task_fence = handoff.admission_fence(db, allocation, now)
         self._resolve(db, allocation['actor'], allocation['task_id'], allocation['task_epoch'],
-                      json.loads(allocation['plan']), now, json.loads(allocation['resolved']), task_fence)
+                      json.loads(allocation['plan']), now, json.loads(allocation['resolved']), task_fence,
+                      operation_id=allocation['operation_id'])
 
     @staticmethod
     def _dispatch_view(row):

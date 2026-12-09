@@ -121,6 +121,9 @@ class PhoneAuthority:
             self.control.install(node)
             self.workspace.install(node)
         self.screen_share = PhoneScreenShare(self)
+        from .phone_screen_probe import PhoneScreenProbe
+        self.screen_probe = PhoneScreenProbe(self)
+        self.store._phone_screen_probe = self.screen_probe
         from .phone_push import OwnerPush
         self.owner_push = OwnerPush(self)
         self.chat = None
@@ -305,6 +308,7 @@ class PhoneAuthority:
                                 raise Conflict('phone_reload_unsettled_control_dispatch')
                         controls.append((node, adapter, row))
                     now, registry = self.store.clock(), self.api.resources
+                    self.screen_probe.close_windows(db, now)
                     for node, adapter, row in controls:
                         enabled = candidate['enabled'] and node['enabled'] and adapter['enabled'] and 'phone:node' in node['scope']
                         if row is None and enabled:
@@ -377,6 +381,8 @@ class PhoneAuthority:
                 'subject': node['subject'], 'scopes': ['tasks:read', 'tasks:submit']}
 
     def _presence(self, db, node, *, live=False, capability=None):
+        if node.get('_background_probe'):
+            return self.screen_probe.presence(db, node, live=live, capability=capability)
         if node.get('_workspace_scheduled'):
             return self.workspace.scheduled_presence(db, node, live=live, capability=capability)
         if node.get('_control_service'):
@@ -389,6 +395,8 @@ class PhoneAuthority:
         return row
 
     def _presence_view(self, node, row):
+        if node.get('_background_probe'):
+            return {'managed_capabilities': [row['request']['selection']['capability_id']]}
         if node.get('_workspace_scheduled'):
             return self.workspace.scheduled_view(node, row)
         return self.control.view(node, row) if node.get('_control_service') else self.sessions._session_view(row)
@@ -419,6 +427,13 @@ class PhoneAuthority:
         if envelope['action'] == WORKSPACE_STATUS:
             return {'format': FORMAT, 'mesh_id': self.sessions.mesh_id,
                     'workspace': self.workspace.read_status(node, envelope['arguments'])}
+        from .phone_screen_probe import PENDING_ACTION, WINDOW_ACTION
+        if envelope['action'] in (PENDING_ACTION, WINDOW_ACTION):
+            value = envelope['arguments']
+            if not isinstance(value, dict):
+                raise ValueError('invalid_phone_request')
+            selected = self.control.select(node, value.get('session_id'))
+            return (self.screen_probe.pending if envelope['action'] == PENDING_ACTION else self.screen_probe.window)(selected, value)
         if isinstance(envelope['action'], str) and envelope['action'].startswith('mesh_chat_'):
             from .phone_chat import PhoneChat, ACTIONS
             if envelope['action'] not in ACTIONS:
@@ -444,6 +459,11 @@ class PhoneAuthority:
                      and provider.get('action') in ('inspect', 'unknown', 'result', 'settle'))
         scheduled = self.workspace.select_scheduled(node, value.get('session_id'), reconcile=reconcile)
         node = scheduled if scheduled is not None else self.control.select(node, value.get('session_id'))
+        if 'background_probe' in value:
+            if action not in ('work_pull', 'work_report'):
+                raise PermissionError('phone_screen_probe_work_route_required')
+            node = self.screen_probe.select(node, value['background_probe'])
+            value = {key: item for key, item in value.items() if key != 'background_probe'}
         if scheduled is None and not node.get('_control_service'):
             original = node
             node = dict(node, capabilities=self.workspace.capabilities(original, installed=True))
@@ -496,6 +516,8 @@ class PhoneAuthority:
                     session = self._presence(db, node, live=True)
                     caps = self._presence_view(node, session)['managed_capabilities']
                     for dispatch in pending['dispatch']:
+                        if node.get('_background_probe') and dispatch['operation_id'] != node['_background_probe']['operation_id']:
+                            continue
                         if dispatch['capability_id'] not in caps:
                             continue
                         try:
@@ -513,7 +535,13 @@ class PhoneAuthority:
                 raise ValueError('invalid_phone_report')
             _identifier(value['report_id'], 'phone_report')
             with self.store.transaction() as db:
-                if not (node.get('_workspace_scheduled') and reconcile):
+                if node.get('_background_probe'):
+                    provider = value['provider']
+                    report_args = provider.get('arguments') if isinstance(provider, dict) else None
+                    if not isinstance(report_args, dict):
+                        raise ValueError('invalid_phone_provider')
+                    self.screen_probe.report_scope(db, node, report_args)
+                elif not (node.get('_workspace_scheduled') and reconcile):
                     self._presence(db, node)
                 fingerprint = hashlib.sha256(_json(value).encode()).hexdigest()
                 old = db.execute('SELECT fingerprint FROM phone_report_ids WHERE node_id=? AND report_id=?',
@@ -570,6 +598,12 @@ class PhoneAuthority:
                                         task_id=allocation['task_id'], task_epoch=allocation['task_epoch'])
 
     def _validate_installed_dispatch(self, db, node, operation_id, capability_id, *, admit=False):
+        if self.screen_probe.get(db, operation_id) is not None:
+            if not node.get('_background_probe'):
+                raise PermissionError('phone_screen_probe_original_window_required')
+            allocation = self.api.allocations._allocation(db, operation_id)
+            self.screen_probe.validate_dispatch(db, node, allocation, admit=admit)
+            return
         if node.get('_control_service'):
             self._validate_control_dispatch(db, node, operation_id, capability_id)
         elif capability_id == self.workspace.identity(node):
@@ -604,6 +638,12 @@ class PhoneAuthority:
         # provider's operation through an arbitrary capability ID.
         with self.store.transaction() as db:
             allocations._dispatch(db, args['operation_id'], args['capability_id'], actor)
+            if self.screen_probe.get(db, args['operation_id']) is not None:
+                if not node.get('_background_probe'):
+                    raise PermissionError('phone_screen_probe_original_window_required')
+                self.screen_probe.report_scope(db, node, args)
+                if action == 'result':
+                    self.screen_probe.validate_result(args['result'])
             if action in ('accept', 'start'):
                 admission(db)
             if action == 'result' and node.get('_workspace_scheduled'):

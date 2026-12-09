@@ -125,6 +125,8 @@ def start(api, config_path, *, origin, port, relays=(), updates=None,
         install_dispatch(api, service, origin)
         from .phone_screen_share_reader import install_dispatch as install_screen_reader
         install_screen_reader(api, service)
+        from .phone_screen_probe import install_dispatch as install_screen_probe
+        install_screen_probe(api, service)
         api.resources.trusted_verifiers = frozenset(api.resources.trusted_verifiers) | {WORKSPACE_VERIFIER}
         from .worker_claim_receipts import install_dispatch as install_claims
         install_claims(api)

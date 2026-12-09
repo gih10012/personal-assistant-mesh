@@ -1,0 +1,80 @@
+# Source admission for one background screen-start probe
+
+This is the Source half of the cold WorkScheduler diagnostic. It does not
+connect the phone callback to native capture, prove a system privacy dialog,
+or publish background screen reading as an available capability. Ordinary GUI
+Registry availability remains controlled by the original foreground/service
+presence. No native call, pixel recording or media delivery is added here.
+
+The original requesting worker must hold a live task lease and an exact current
+owner-approved `inspect` grant on the enrolled phone's existing GUI capability.
+Grant requests/approval still use the existing Registry routes; their current
+GUI-availability requirements apply. Prepare this grant before leaving the
+foreground. Its scope includes task ID/epoch, original operation ID, original
+GUI control session, purpose `screen_capture_start_probe` and SHA-256 of the
+exact input. The Registry grant additionally binds requester, capability and
+capability epoch. A normal `screen_share` grant does not cover this probe.
+
+Use `assistant_mesh.phone_screen_probe.selection_for` to construct the exact
+selection. Its JSON input is fixed:
+
+```json
+{"command":"screen_capture_start_probe","format":"amita-phone-screen-start-probe/1","timeout_ms":10000}
+```
+
+The contract is video-only native start/state/stop/release diagnostics. It
+permits no audio, frames, app launch, input, keepalive or replacement task.
+
+1. The authenticated worker posts to `/v1/phone/screen-probe/request` with
+   `operation_id`, `task_id`, `task_epoch`, `selection` and `expires_at`.
+   Requested expiry is at most 120 seconds away and is reduced to the original
+   task, exact owner grant and pool deadlines. Registration persists one exact
+   request in the incumbent Store and does not reserve or start anything.
+2. A future real `onWorkStart` callback, using the original Asset credential and
+   trusted Source route, calls `/phone/node` action `mesh_screen_probe_pending`
+   with only the original GUI `session_id`. It receives at most one exact live
+   request, without connecting or advertising GUI readiness. It then calls
+   `mesh_screen_probe_window` with `session_id`, `operation_id`, one durable
+   `window_id` and `event: "onWorkStart"`. The Source records authenticated
+   transport reachability, explicitly not callback attestation, OS permission
+   or capture success. This creates one window of at most 30 seconds.
+3. The requesting worker reads `/v1/phone/screen-probe/status` with the original
+   `operation_id`, then uses the existing allocation reserve action with one
+   selection and exactly the returned `observation`. Target is the original
+   capability; route is empty. The same Store transaction checks the original
+   request, task/epoch/lease, owner grant, capability contract/enabled/revocation,
+   exact input, independent observation and owner pool before reservation.
+4. The phone uses the existing `mesh_work_pull` and `mesh_work_report` actions,
+   adding `background_probe: {"operation_id": ..., "window_id": ...}` to their
+   arguments. The session remains the original GUI session. Pull exposes only
+   this operation. Pull/accept/start all repeat the same admission checks in the
+   Store writer transaction. Generic allocation-provider or foreground reports
+   cannot substitute for this route. Only the original new `start` transition
+   returns `execute_once: true`.
+5. `event: "onWorkStop"` closes that original window. Duplicate start/window
+   requests never extend it. Stop before a delayed start, Source restart or
+   installed-policy reload leaves a durable closed tombstone. A new callback ID
+   cannot rearm this original operation. Expiry/revocation blocks new effects;
+   inspect/unknown/result/settle can reconcile its original receipt through the
+   same scoped report route after window closure. A new Source without the
+   original private request fails admission closed.
+
+Results use the existing full-result/settlement path. The result blob must be
+a JSON object with exactly `format` (the same probe format), `state`,
+`start_code`, `state_code`, `stop_code` and `release_code`. State is one of
+`started`, `canceled`, `error`, `timeout`, `stopped_before_start`; codes are
+signed 32-bit integers or null. No pixel/blob/free-text field is accepted.
+Settlement remains provider-reported and requires the original recorded result
+and resource-quiescence evidence. A synchronous zero start return is not a
+`STARTED` callback or proof of capture.
+
+Before connecting this seam to the phone, implement one shared cross-process
+execution lock and durable attempted journal for this original GUI session;
+only after `execute_once` and attempted persistence call native. Register state
+and error callbacks before StartScreenCapture, let the OS show its real privacy
+dialog, stop/release on STARTED, onWorkStop, cancellation, lock, timeout or lost
+authorization, and retain unknown cleanup under the original receipt. The
+existing foreground screen-share executor is not widened by this change.
+Acceptance still requires another nonsensitive app or Home visible, real
+WorkScheduler callback evidence, owner decision, native state and cleanup on the
+actual retail phone. Local Source tests establish only the admission seam.

@@ -302,7 +302,7 @@ class Registry:
                                        evidence, verification, epoch, observation_id)
 
     def _observe_in_db(self, db, actor, id, metric, value, unit, source, sample_time=None,
-                       evidence=None, verification='declared', epoch=None, observation_id=None):
+                       evidence=None, verification='declared', epoch=None, observation_id=None, *, admission_check=None):
         actor, identity = _name(actor, 'actor'), _name(id, 'capability_id')
         metric, unit, source = _name(metric, 'metric'), _name(unit, 'unit', 100), _name(source, 'source', 2000)
         if verification not in ('declared', 'verified'):
@@ -318,7 +318,11 @@ class Registry:
         row = self._find(db, identity)
         if row['epoch'] != _epoch(epoch):
             raise Conflict('stale_capability_epoch')
-        if row['revoked'] or row['deadline'] <= self.store.clock():
+        # A private Source callback may measure transport on its exact operation
+        # window without publishing general Registry availability. JSON callers
+        # cannot supply this callable and public observe retains the usual lease.
+        deadline = row['deadline'] if admission_check is None else admission_check(db, row)
+        if row['revoked'] or deadline <= self.store.clock():
             raise Conflict('capability_lease_not_live')
         if actor != row['principal'] and actor not in self.trusted_verifiers:
             raise PermissionError('observation_principal_mismatch')
