@@ -132,7 +132,18 @@ class BusinessWriterStartupTests(unittest.TestCase):
         guard = save('worker-claim-guard.json', canonical(dict(
             format=worker_claim.HTTP_FORMAT, startup_policy=policy, claim=mutation, reservation=reservation,
             original_source=original, command_member=1, owner_token_file=owner_token)))
-        config = dict(port=0, database=str(self.database), activated_ledger_guard=guard, peers=[
+        report = dict(format=commit.REPORT, task_id=body['task_id'], update_id='finish-guarded-claim',
+                      epoch=1, node=node, checkpoint={'answer':'Worker result'}, result='Worker result',
+                      status='completed', notification_mode='private')
+        report_reservation = dict(reservation, operation_id='report-guarded-claim', mutation_sha256=digest(report))
+        report_source = commit.capture_worker_report_source(activation, self.proposal, report_reservation,
+                                                            report, local_holder='target')
+        report_guard = save('worker-report-guard.json', canonical(dict(
+            format=REPORT_FORMAT, startup_policy=policy, report=report, reservation=report_reservation,
+            original_source=report_source, command_member=1, owner_token_file=owner_token)))
+        report_id = dict(id=body['task_id'], epoch=1, update_id=report['update_id'],
+                         operation_id=report_reservation['operation_id'])
+        config = dict(port=0, database=str(self.database), activated_ledger_guard=[guard, report_guard], peers=[
             dict(role='worker', node=node, token_file=worker_token),
             dict(role='worker', node='another-worker', token_file=other_token),
             dict(role='operator', token_file=operator_token)])
@@ -155,7 +166,7 @@ class BusinessWriterStartupTests(unittest.TestCase):
                         (operator, CLAIM, body, 403), (worker, '/v1/claim', {}, 403),
                         (worker, CLAIM, dict(body, task_id='other-eligible'), 400),
                         (worker, CLAIM, dict(body, source_epoch=1), 400),
-                        (worker, RECEIPT, dict(claim_id=self.old_claim), 400)):
+                        (worker, RECEIPT, dict(claim_id=self.old_claim), 403)):
                     with self.assertRaises(HTTPError) as denied:
                         client.request(route, payload)
                     self.assertEqual(denied.exception.code, code)
@@ -191,12 +202,17 @@ class BusinessWriterStartupTests(unittest.TestCase):
 
                 with patch.object(worker_claim, 'confirm_replica_mutation', side_effect=settle):
                     self.assertEqual('settled', worker.request(worker_claim.SETTLE_ROUTE, lookup)['status'])
+                report_body = dict(report_id, **{key: report[key] for key in ('checkpoint', 'result', 'status')})
+                with patch.object(commit, 'confirm_replica_mutation', return_value=admitted(report_reservation)):
+                    completed = worker.request('/v1/task/update', report_body)
+                self.assertEqual('committed', completed['status'])
+                self.assertEqual(completed, operator.request('/v1/task/status', report_id))
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
 
         with sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True) as db:
-            self.assertEqual(('running', 1, node), db.execute("SELECT status,epoch,node FROM tasks "
+            self.assertEqual(('completed', 1, node), db.execute("SELECT status,epoch,node FROM tasks "
                                                              "WHERE id='guarded-claim'").fetchone())
             self.assertEqual(('pending', 0), db.execute("SELECT status,epoch FROM tasks "
                                                        "WHERE id='other-eligible'").fetchone())

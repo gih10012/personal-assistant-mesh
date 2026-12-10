@@ -426,6 +426,14 @@ Worker receipt remains readable under its own ID and cannot release a new
 reservation. Native execution also needs a Worker configured to use the
 guarded claim and the separately guarded runtime update path.
 
+A private receiver can load an array of paths in `activated_ledger_guard`
+to mount these original operations on one listener. All entries must use the
+same activated database and transfer, with distinct original operation IDs.
+The receiver selects claims by `claim_id` and other mutations by
+`operation_id`. Each entry still authenticates the caller and validates the
+complete original request. A claimed task may report after settling its
+claim reservation and obtaining the report's separate reservation.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.

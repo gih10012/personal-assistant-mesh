@@ -54,7 +54,7 @@ class BusinessReplicationTests(unittest.TestCase):
             names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         extra_tables = ['business_dependencies']
         if self.claim_receipts:
-            extra_tables.append(CLAIM_TABLE)
+            extra_tables.extend([CLAIM_TABLE, 'nodes', 'leader', 'outbox'])
         covered = set(CORE) | set(extra_tables) | {'meta'}
         self.config = dict(authority='source-authority', tables=extra_tables, meta_keys=['business_goal'],
             excluded={name: 'Explicit fixture operational/channel exclusion' for name in names - covered})

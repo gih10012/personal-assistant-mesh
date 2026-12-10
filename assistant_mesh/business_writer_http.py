@@ -33,8 +33,9 @@ def reject_unfenced_database(database):
 
 
 class ActivatedTaskMutation:
-    def __init__(self, config):
-        guard = private_json(_path(config['activated_ledger_guard']))
+    def __init__(self, config, guard=None):
+        if guard is None:
+            guard = private_json(_path(config['activated_ledger_guard']))
         common = {'format', 'startup_policy', 'reservation', 'original_source', 'command_member', 'owner_token_file'}
         self.format = guard.get('format') if isinstance(guard, dict) else None
         modes = {FORMAT: 'task_id', CREATE_FORMAT: 'task', REPORT_FORMAT: 'report'}
@@ -64,6 +65,9 @@ class ActivatedTaskMutation:
         if self.format == REPORT_FORMAT:
             report = _worker_report(guard['report'])
             self.worker = report['node']
+            if sum(peer.get('role') == 'worker' and peer.get('node') == self.worker
+                   for peer in config['peers']) != 1:
+                raise ValueError('business_writer_worker_report_peer_required')
             self._configure(activation, transfer, guard['reservation'], report, inspect_worker_report,
                             commit_worker_report, '/v1/task/update')
             self.identity = dict(id=report['task_id'], operation_id=guard['reservation']['operation_id'],
@@ -140,3 +144,53 @@ class ActivatedTaskMutation:
 
 
 ActivatedTaskPause = ActivatedTaskMutation
+
+
+class ActivatedLedgerGuards:
+    """Route predeclared writes on one activated ledger by original identity."""
+
+    def __init__(self, config):
+        from .business_writer_worker_claim import ActivatedWorkerClaim, CLAIM, HTTP_FORMAT, RECEIPT, SETTLE_ROUTE
+        self.claim_routes = (CLAIM, RECEIPT, SETTLE_ROUTE)
+        self.claims = {}
+        self.tasks = {}
+        policy = config['activated_ledger_guard']
+        paths = policy if isinstance(policy, list) else [policy]
+        if not 1 <= len(paths) <= 64:
+            raise ValueError('business_writer_http_guard_count_invalid')
+        self.single = None
+        original = None
+        for path in paths:
+            guard = private_json(_path(path))
+            if not isinstance(guard, dict):
+                raise ValueError('business_writer_http_guard_invalid')
+            if guard.get('format') == HTTP_FORMAT:
+                mount = ActivatedWorkerClaim(config, guard)
+                mounts, key = self.claims, mount.identity['claim_id']
+            else:
+                mount = ActivatedTaskMutation(config, guard)
+                mounts, key = self.tasks, mount.identity['operation_id']
+            activation, transfer, _, _ = mount.operation
+            binding = (activation, transfer)
+            if original is None:
+                original = binding
+            if binding != original or key in self.claims or key in self.tasks:
+                raise ValueError('business_writer_http_guard_binding_conflict')
+            mounts[key] = mount
+            if len(paths) == 1:
+                self.single = mount
+
+    def dispatch(self, method, path, payload, peer):
+        if self.single is not None:
+            return self.single.dispatch(method, path, payload, peer)
+        if not isinstance(payload, dict) or method != 'POST':
+            raise PermissionError('business_writer_http_route_not_authorized')
+        if path in self.claim_routes:
+            mounts, key = self.claims, payload.get('claim_id')
+        elif path in ('/v1/tasks', '/v1/task/update', '/v1/task/control', '/v1/task/status', '/v1/task/settle'):
+            mounts, key = self.tasks, payload.get('operation_id')
+        else:
+            raise PermissionError('business_writer_http_route_not_authorized')
+        if not isinstance(key, str) or key not in mounts:
+            raise PermissionError('business_writer_http_original_operation_required')
+        return mounts[key].dispatch(method, path, payload, peer)

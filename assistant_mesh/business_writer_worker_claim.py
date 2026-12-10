@@ -49,8 +49,8 @@ def _claim_binding(activation, transfer, reservation, mutation, local_holder):
 
 def _pin_claim(db, path, activation, inode, *, historical=False):
     manifest = _pin(db, path, activation, inode, historical=historical)
-    if TABLE not in manifest['tables']:
-        raise ValueError('business_writer_worker_claim_receipts_not_replicated')
+    if not {TABLE, 'nodes', 'leader', 'outbox'} <= set(manifest['tables']):
+        raise ValueError('business_writer_worker_claim_state_not_replicated')
 
 
 def _prior_claim(db, binding):
