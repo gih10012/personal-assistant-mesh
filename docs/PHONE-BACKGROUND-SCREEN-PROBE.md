@@ -91,7 +91,8 @@ diagnostic that can wait on the original device.
 
 The operator can bind an existing `:foreground` pool to the enrolled adapter
 with `POST /v1/phone/screen-probe/pool-bind`. Pass the original `node_id` and
-current `pool_epoch`. The pool must be zero-spend with one
+current `pool_epoch`. After replacing an expired pool epoch, pass the prior
+`binding_epoch` to update that exact binding. The pool must be zero-spend with one
 `screen.read.concurrent` session, and the installed adapter must still allow
 screen reception. Binding capacity leaves the adapter unavailable for ordinary
 GUI work and starts no operation.

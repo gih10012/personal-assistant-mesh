@@ -159,6 +159,14 @@ class PhoneScreenProbeTests(unittest.TestCase):
         self.assertEqual(pool['id'], bound['pool_id'])
         self.assertEqual(0, bound['new_spend_minor'])
         self.assertEqual(bound, self.api.dispatch('POST', POOL_BIND_ROUTE, args, owner))
+        self.f.now += 91
+        replacement = self.f.bridge.define_pool('operator', pool['id'],
+            {'screen.read.concurrent': {'capacity': 1, 'unit': 'session'}}, expected_epoch=pool['epoch'])
+        next_args = dict(args, pool_epoch=replacement['epoch'])
+        with self.assertRaisesRegex(Conflict, 'stale_binding_epoch'):
+            self.api.dispatch('POST', POOL_BIND_ROUTE, next_args, owner)
+        rebound = self.api.dispatch('POST', POOL_BIND_ROUTE, dict(next_args, binding_epoch=bound['epoch']), owner)
+        self.assertEqual((replacement['epoch'], bound['epoch'] + 1), (rebound['pool_epoch'], rebound['epoch']))
         self.assertFalse(self.f.registry.describe(self.phone.cap)['available'])
         self.assertEqual(0, self.f.row_count('phone_screen_probes'))
         self.assertEqual(0, self.f.row_count('managed_allocations'))

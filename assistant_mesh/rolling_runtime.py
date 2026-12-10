@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import socketserver
@@ -26,6 +27,7 @@ import time
 PROTOCOL = 1
 MAX_MESSAGE = 256 * 1024
 LIVE_STATES = ('starting', 'standby', 'active', 'draining', 'retained')
+_DURABLE_CLAIM = re.compile(r'(?:c1-[1-9][0-9]{9,13}-[0-9a-f]{32}|c2-[1-9][0-9]{9,13}-[0-9a-f]{32}-[0-9a-f]{64})')
 
 
 def _json(value):
@@ -44,6 +46,41 @@ def _error(error):
     if code.startswith('runtime_') and len(code) <= 100 and all(c.islower() or c == '_' for c in code):
         return code
     return 'runtime_request_rejected'
+
+
+def _record_claim_reconciliation(db, runner, work, payload):
+    if not isinstance(payload, dict) or set(payload) != {'claim', 'phase', 'receipt'}:
+        raise ValueError('runtime_claim_reconciliation_invalid')
+    claim, phase, receipt = (payload[key] for key in ('claim', 'phase', 'receipt'))
+    if (not isinstance(claim, str) or _DURABLE_CLAIM.fullmatch(claim) is None
+            or phase not in ('empty', 'assignment_fenced')
+            or not isinstance(receipt, dict) or set(receipt) != {'claim_id', 'task_id', 'task_epoch', 'recorded_at'}
+            or receipt['claim_id'] != claim
+            or type(receipt['recorded_at']) not in (float, int) or not 0 < receipt['recorded_at'] < 10 ** 14):
+        raise ValueError('runtime_claim_reconciliation_invalid')
+    if phase == 'empty':
+        if receipt['task_id'] is not None or receipt['task_epoch'] is not None:
+            raise ValueError('runtime_claim_reconciliation_invalid')
+    else:
+        _name(receipt['task_id'])
+        if type(receipt['task_epoch']) is not int or receipt['task_epoch'] < 1:
+            raise ValueError('runtime_claim_reconciliation_invalid')
+
+    operation = 'claim-resolution:' + claim
+    encoded = _json(dict(payload, runner=runner))
+    result = {'claim_reconciled': claim}
+    previous = db.execute('SELECT kind,request FROM operations WHERE id=?', (operation,)).fetchone()
+    if previous is not None:
+        if previous['kind'] != 'claim_reconciliation' or previous['request'] != encoded:
+            raise ValueError('runtime_claim_reconciliation_conflict')
+        return result
+    if work not in ({'phase': 'unknown', 'claim': claim}, {'phase': 'claiming', 'claim': claim}):
+        raise ValueError('runtime_claim_mismatch')
+    db.execute('INSERT INTO operations VALUES(?,?,?,?,?)',
+               (operation, 'claim_reconciliation', encoded, _json(result), time.time()))
+    db.execute("UPDATE runners SET work=NULL,note=CASE WHEN note='receipt_reconciliation_required' "
+               "THEN NULL ELSE note END WHERE id=?", (runner,))
+    return result
 
 
 def private_directory(path):
@@ -342,8 +379,12 @@ class RuntimeStore:
                 elif action == 'unknown':
                     if work:
                         work['phase'] = 'unknown'
-                        db.execute('UPDATE runners SET work=?,note=? WHERE id=?',
+                        db.execute("UPDATE runners SET work=?,note=CASE WHEN note='owner_drain' THEN note ELSE ? END WHERE id=?",
                             (_json(work), 'receipt_reconciliation_required', runner))
+                elif action == 'claim_reconciled':
+                    result = _record_claim_reconciliation(db, runner, work, payload)
+                    return dict(result, state=row['state'],
+                                busy=self._runner(db, runner)['work'] is not None, protocol=PROTOCOL)
                 elif action == 'checkpoint':
                     task = payload.get('task')
                     if (payload.get('safe') is True and isinstance(task, dict)

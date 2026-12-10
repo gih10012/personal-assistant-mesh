@@ -99,6 +99,24 @@ class RollingRuntimeStoreTests(unittest.TestCase):
         self.store.activate('rollback-original', old[0])
         self.assertTrue(self.call(old, 'admit', {'claim': 'accepted'})['admitted'])
 
+    def test_unknown_claim_resolution_keeps_original_receipt_and_owner_drain(self):
+        runner = self.runner('original')
+        self.store.activate('activate-original', runner[0])
+        claim = 'c1-1796903000-' + 'a' * 32
+        self.assertTrue(self.call(runner, 'admit', {'claim': claim})['admitted'])
+        self.store.drain('owner-drain', runner[0])
+        self.call(runner, 'unknown')
+        receipt = {'claim_id': claim, 'task_id': 'original-task', 'task_epoch': 7, 'recorded_at': 1796903000}
+        payload = {'claim': claim, 'phase': 'assignment_fenced', 'receipt': receipt}
+        with self.assertRaisesRegex(ValueError, 'reconciliation_invalid'):
+            self.call(runner, 'claim_reconciled', dict(payload, phase='empty'))
+        self.assertEqual(claim, self.call(runner, 'claim_reconciled', payload)['claim_reconciled'])
+        self.assertFalse(self.call(runner, 'claim_reconciled', payload)['busy'])
+        self.assertEqual('stopped', self.call(runner, 'quiescent')['state'])
+        with self.store.transaction() as db:
+            record = db.execute("SELECT request FROM operations WHERE kind='claim_reconciliation'").fetchone()
+        self.assertEqual(dict(payload, runner=runner[0]), json.loads(record['request']))
+
     def test_only_idle_current_owner_is_readmitted_after_cooperative_reconnect(self):
         owner = self.runner('owner', autorestart=True)
         self.store.activate('activate-owner', owner[0])
@@ -174,6 +192,9 @@ class _Session:
             return {'admitted': True}
         if action == 'checkpoint' or (action == 'bind' and body['task'] is None):
             self.busy = False
+        if action == 'claim_reconciled':
+            self.busy = False
+            return {'claim_reconciled': body['claim'], 'state': 'active', 'busy': False}
         return {'state': 'active', 'busy': self.busy}
 
 
@@ -268,21 +289,24 @@ class RollingWorkerBoundaryTests(unittest.TestCase):
         self.assertTrue(gate.unknown)
         self.assertFalse(any(action == 'checkpoint' for action, _ in session.actions))
 
-    def test_lost_claim_reads_the_original_id_and_only_releases_proven_empty_poll(self):
+    def test_lost_claim_reads_the_original_id_until_empty_or_fenced(self):
         from assistant_mesh.worker_claim_receipts import CLAIM, FORMAT, RECEIPT
 
         class Authority:
             def __init__(self, assigned):
                 self.assigned, self.calls = assigned, []
+                self.phase = 'unconfirmed' if assigned else 'empty'
 
             def request(self, route, body):
                 self.calls.append((route, body['claim_id']))
                 if route == CLAIM:
                     raise OSError('lost original response')
-                return {'format': FORMAT, 'replayed': True, 'task': None,
+                self.asserted_read = body['reconcile']
+                return {'format': FORMAT, 'replayed': True, 'task': None, 'claim_id': body['claim_id'],
+                        'phase': self.phase,
                         'receipt': {'claim_id': body['claim_id'],
                                     'task_id': 'original' if self.assigned else None,
-                                    'task_epoch': 1 if self.assigned else None}}
+                                    'task_epoch': 1 if self.assigned else None, 'recorded_at': 1796903000}}
 
         for assigned in (False, True):
             session, authority = _Session(), Authority(assigned)
@@ -294,6 +318,15 @@ class RollingWorkerBoundaryTests(unittest.TestCase):
             self.assertEqual(assigned, gate.unknown)
             self.assertIsNone(gate.task)
             self.assertEqual(assigned, session.busy)
+            self.assertTrue(authority.asserted_read)
+            if assigned:
+                authority.phase = 'assignment_fenced'
+                gate.next_claim_read = 0
+                gate.reconcile_claim()
+                self.assertEqual([(CLAIM, identity), (RECEIPT, identity), (RECEIPT, identity)], authority.calls)
+                self.assertFalse(gate.unknown)
+                self.assertFalse(session.busy)
+                self.assertIsNone(gate.task)
 
     def test_lost_safe_control_checkpoint_ack_only_retries_same_local_metadata(self):
         session, authority = _Session(), _Authority(self.task())

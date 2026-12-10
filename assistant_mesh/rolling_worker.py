@@ -137,6 +137,9 @@ class ClaimGate:
         self.task, self.final_update = None, None
         self.unknown = False
         self.pending_checkpoint = None
+        self.unsettled_claim = None
+        self.claim_backoff = BoundedBackoff(2, 30)
+        self.next_claim_read = 0
 
     def __getattr__(self, name):
         return getattr(self.original, name)
@@ -148,23 +151,28 @@ class ClaimGate:
         except (OSError, ValueError):
             pass
 
-    def _observe_failed_claim(self, claim):
-        """Read the same authority ID. A lost claim is never executed here."""
+    def reconcile_claim(self):
+        """Retire a claim-only hold from its original read-back, without handing off work."""
+        claim = self.unsettled_claim
+        if claim is None or time.monotonic() < self.next_claim_read:
+            return
+        self.next_claim_read = time.monotonic() + self.claim_backoff.failed()
         try:
-            observed = self.original.request(RECEIPT, {'claim_id': claim})
+            observed = self.original.request(RECEIPT, {'claim_id': claim, 'reconcile': True})
             receipt = observed.get('receipt')
             if (observed.get('format') != CLAIM_FORMAT or observed.get('replayed') is not True
+                    or observed.get('claim_id') != claim or observed.get('task') is not None
+                    or observed.get('phase') not in ('empty', 'assignment_fenced')
                     or not isinstance(receipt, dict) or receipt.get('claim_id') != claim):
-                return False
-            task_id, epoch = receipt.get('task_id'), receipt.get('task_epoch')
-            if task_id is None and epoch is None:
-                self.session.call('bind', {'claim': claim, 'task': None})
-                return True
-            if isinstance(task_id, str) and type(epoch) is int and epoch > 0:
-                self.session.call('bind', {'claim': claim, 'task': {'id': task_id, 'epoch': epoch}})
+                return
+            response = self.session.call('claim_reconciled', {'claim': claim, 'phase': observed['phase'], 'receipt': receipt})
+            if response.get('claim_reconciled') == claim:
+                self.unsettled_claim = None
+                self.unknown = False
+                self.next_claim_read = 0
+                self.claim_backoff.reset()
         except (OSError, ValueError, AttributeError, urllib.error.URLError):
             pass
-        return False
 
     def request(self, route, body=None):
         if route == '/v1/claim':
@@ -188,8 +196,10 @@ class ClaimGate:
                 identity = {k: task[k] for k in ('id', 'epoch')} if task else None
                 self.session.call('bind', {'claim': claim, 'task': identity})
             except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
-                if not self.durable_claims or not self._observe_failed_claim(claim):
-                    self._unknown()
+                self._unknown()
+                if self.durable_claims:
+                    self.unsettled_claim = claim
+                    self.reconcile_claim()
                 raise
             self.task, self.final_update = copy.deepcopy(task), None
             return result
@@ -248,6 +258,8 @@ def run_worker(factory, session=None):
                          durable_claims=getattr(worker, 'config', {}).get('durable_worker_claims') is True)
         worker.client = gate
         while not worker.stop.is_set():
+            if session.connected and gate.unsettled_claim is not None:
+                gate.reconcile_claim()
             if gate.pending_checkpoint is not None:
                 try:
                     gate.flush_checkpoint()

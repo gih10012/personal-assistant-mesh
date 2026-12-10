@@ -224,8 +224,11 @@ class PhoneScreenProbe:
 
     def bind_pool(self, payload):
         """Bind existing owner capacity without announcing a live phone."""
-        if (not isinstance(payload, dict) or set(payload) != {'node_id', 'pool_epoch'}
-                or type(payload['pool_epoch']) is not int or payload['pool_epoch'] < 1):
+        required = {'node_id', 'pool_epoch'}
+        if (not isinstance(payload, dict) or not required <= set(payload) <= required | {'binding_epoch'}
+                or type(payload['pool_epoch']) is not int or payload['pool_epoch'] < 1
+                or ('binding_epoch' in payload
+                    and (type(payload['binding_epoch']) is not int or payload['binding_epoch'] < 1))):
             raise ValueError('phone_screen_probe_exact_pool_required')
         node_id = _identifier(payload['node_id'], 'phone_screen_probe_node')
         capability = node_id + ':ui-control-v1'
@@ -247,7 +250,8 @@ class PhoneScreenProbe:
 
             return self.authority.api.allocations.bind_pool(
                 'operator', capability, adapter['epoch'], capability + ':foreground', payload['pool_epoch'],
-                dimension, 1, 'session', installed_capability_check=check)
+                dimension, 1, 'session', expected_epoch=payload.get('binding_epoch'),
+                installed_capability_check=check)
 
     def pending(self, node, value):
         if value != {'session_id': node['session_id']} or not node.get('_control_service'):
