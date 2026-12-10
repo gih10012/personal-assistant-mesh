@@ -135,6 +135,7 @@ class WorkerMaintenanceTests(unittest.TestCase):
 
         self.now += claims.NEW_ID_WINDOW + 1
         self.assertEqual(dict(standard, **claim, phase='empty'), post('POST', claims.RECEIPT, reconcile, self.a))
+        self.assertEqual(dict(standard, **claim, phase='empty'), post('POST', claims.CLOSE, claim, self.a))
         self.assertEqual(dict(standard, **claim, phase='unconfirmed', receipt=None, replayed=False),
                          post('POST', claims.RECEIPT, reconcile, self.b))
         unknown = {'claim_id': 'c1-{}-{}'.format(self.now - claims.NEW_ID_WINDOW - 1, '2' * 32),
@@ -163,8 +164,11 @@ class WorkerMaintenanceTests(unittest.TestCase):
         original = {'format': claims.FORMAT, 'receipt': assigned['receipt'], 'task': None,
                     'replayed': True, 'claim_id': claim['claim_id']}
         self.assertEqual(dict(original, phase='unconfirmed'), post('POST', claims.RECEIPT, reconcile, self.a))
+        self.assertEqual(dict(original, phase='unconfirmed'), post('POST', claims.CLOSE, claim, self.a))
         self.now = assigned['task']['deadline']
         self.assertEqual(dict(original, phase='assignment_fenced'), post('POST', claims.RECEIPT, reconcile, self.a))
+        self.now += claims.NEW_ID_WINDOW
+        self.assertEqual(dict(original, phase='assignment_fenced'), post('POST', claims.CLOSE, claim, self.a))
         self.assertEqual([('POST', '/v1/claim', self.a['node'])], self.calls)
 
         self.store.heartbeat(self.a['node'], ['a'])
@@ -174,6 +178,54 @@ class WorkerMaintenanceTests(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
         self.assertEqual(dict(original, phase='unconfirmed'), post('POST', claims.RECEIPT, reconcile, self.a))
+
+    def test_close_expired_claim_fences_admission_across_clock_rollback_and_retention(self):
+        issued_at = self.now = 1795120000
+        task_id = self.task('untouched-by-close')
+        claims.install_dispatch(self.api)
+        maintenance.attach(self.api)
+        post = self.api.dispatch
+        claim = {'claim_id': 'c1-{}-{}'.format(issued_at, '1' * 32)}
+        reconcile = dict(claim, reconcile=True)
+        legacy_absence = {'format': claims.FORMAT, 'receipt': None, 'task': None, 'replayed': False}
+        unknown = dict(legacy_absence, **claim, phase='unconfirmed')
+        self.now = issued_at + claims.NEW_ID_WINDOW
+        self.assertEqual(unknown, post('POST', claims.CLOSE, claim, self.a))
+        with self.store.transaction() as db:
+            self.assertIsNone(claims.read_receipt(db, self.a['node'], claim['claim_id']))
+
+        self.now += 1
+        with self.assertRaises(PermissionError):
+            post('POST', claims.CLOSE, claim, self.operator)
+        with self.assertRaises(PermissionError):
+            post('POST', claims.CLOSE, claim, dict(self.a, node='unregistered'))
+        with self.assertRaisesRegex(ValueError, 'arguments_invalid'):
+            post('POST', claims.CLOSE, reconcile, self.a)
+        self.assertEqual(unknown, post('POST', claims.RECEIPT, reconcile, self.a))
+        tombstone = dict(claim, task_id=None, task_epoch=0, recorded_at=self.now)
+        closed = dict(legacy_absence, **claim, phase='admission_closed', receipt=tombstone, replayed=True)
+        self.assertEqual(closed, post('POST', claims.CLOSE, claim, self.a))
+        self.now += 1
+        self.assertEqual(closed, post('POST', claims.CLOSE, claim, self.a))
+        self.assertEqual(closed, post('POST', claims.RECEIPT, reconcile, self.a))
+        self.assertEqual(unknown, post('POST', claims.RECEIPT, reconcile, self.b))
+        self.assertEqual(legacy_absence, post('POST', claims.RECEIPT, claim, self.a))
+
+        self.now = issued_at
+        with self.assertRaisesRegex(claims.Conflict, 'worker_claim_admission_closed'):
+            post('POST', claims.CLAIM, claim, self.a)
+        self.assertEqual([], self.calls)
+        self.assertEqual('pending', self.store.task_status(task_id)['status'])
+
+        self.store.heartbeat(self.b['node'], ['b'])
+        empty = {'claim_id': 'c1-{}-{}'.format(self.now, '2' * 32)}
+        self.assertIsNone(post('POST', claims.CLAIM, empty, self.b)['task'])
+        self.now = tombstone['recorded_at'] + claims.EMPTY_RETENTION + 1
+        self.store.heartbeat(self.a['node'], ['a'])
+        fresh = {'claim_id': 'c1-{}-{}'.format(self.now, '3' * 32)}
+        self.assertEqual(task_id, post('POST', claims.CLAIM, fresh, self.a)['task']['id'])
+        self.assertEqual(legacy_absence, post('POST', claims.RECEIPT, empty, self.b))
+        self.assertEqual(closed, post('POST', claims.RECEIPT, reconcile, self.a))
 
     def test_exact_claim_preserves_queue_and_recovers_original_receipt(self):
         self.now = 1795120000

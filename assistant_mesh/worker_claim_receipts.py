@@ -12,10 +12,14 @@ from .store import Conflict
 
 CLAIM = '/v1/worker-claim'
 RECEIPT = '/v1/worker-claim/receipt'
+CLOSE = '/v1/worker-claim/close'
 FORMAT = 'amita-worker-claim/1'
 TABLE = 'worker_claim_receipts'
 NEW_ID_WINDOW = 120
 EMPTY_RETENTION = 3600
+# A NULL task with epoch zero closes future admission. Historical execution
+# remains unknown. A durable empty result uses NULL for both fields.
+ADMISSION_CLOSED_EPOCH = 0
 CLAIM_ID = re.compile(r'(c1|c2)-([1-9][0-9]{9,13})-[0-9a-f]{32}(?:-([0-9a-f]{64}))?')
 
 
@@ -55,9 +59,16 @@ def read_receipt(db, node, claim_id):
     return dict(row) if row is not None else None
 
 
+def _admission_closed(receipt):
+    return (receipt is not None and receipt['task_id'] is None
+            and receipt['task_epoch'] == ADMISSION_CLOSED_EPOCH)
+
+
 def _reconciliation_phase(store, db, node, receipt):
     if receipt is None:
         return 'unconfirmed'
+    if _admission_closed(receipt):
+        return 'admission_closed'
     task_id, epoch = receipt['task_id'], receipt['task_epoch']
     if task_id is None and epoch is None:
         return 'empty'
@@ -73,6 +84,10 @@ def record_receipt(db, node, claim_id, task, now):
     task_id, epoch = (task['id'], task['epoch']) if task is not None else (None, None)
     if task is not None and (not isinstance(task_id, str) or type(epoch) is not int or epoch < 1):
         raise ValueError('worker_claim_original_identity_invalid')
+    return _insert_receipt(db, node, claim_id, task_id, epoch, now)
+
+
+def _insert_receipt(db, node, claim_id, task_id, epoch, now):
     db.execute('INSERT INTO worker_claim_receipts(node,claim_id,task_id,task_epoch,recorded_at) VALUES(?,?,?,?,?)',
                (node, claim_id, task_id, epoch, now))
     return dict(claim_id=claim_id, task_id=task_id, task_epoch=epoch, recorded_at=now)
@@ -124,7 +139,7 @@ def install_dispatch(api):
         return original_claim_in_db(db, node, task_ids=task_ids)
 
     def dispatch(method, route, payload, peer):
-        if route not in (CLAIM, RECEIPT):
+        if route not in (CLAIM, RECEIPT, CLOSE):
             return previous(method, route, payload, peer)
         if method != 'POST' or not isinstance(peer, dict) or peer.get('role') != 'worker':
             raise PermissionError('worker_claim_authenticated_worker_required')
@@ -138,6 +153,7 @@ def install_dispatch(api):
         issued_at, task_digest = parse_claim(identity)
         exact = route == CLAIM and task_digest is not None
         reconcile = route == RECEIPT and payload.get('reconcile') is True
+        close = route == CLOSE
         arguments = {'claim_id'}
         if exact:
             arguments.add('task_id')
@@ -152,9 +168,17 @@ def install_dispatch(api):
         # SQLite. Preserve that order across the wrapped legacy dispatcher.
         with maintenance.locks[node], original_transaction() as db:
             old = read_receipt(db, node, identity)
-            if old is not None or route == RECEIPT:
+            if close and old is None:
+                now = store.clock()
+                if now > issued_at + NEW_ID_WINDOW:
+                    old = _insert_receipt(db, node, identity, None, ADMISSION_CLOSED_EPOCH, now)
+            if not (close or reconcile) and _admission_closed(old):
+                if route == CLAIM:
+                    raise Conflict('worker_claim_admission_closed')
+                old = None
+            if old is not None or route != CLAIM:
                 response = {'format': FORMAT, 'receipt': old, 'task': None, 'replayed': old is not None}
-                if reconcile:
+                if close or reconcile:
                     response.update(claim_id=identity, phase=_reconciliation_phase(store, db, node, old))
                 return response
             now = store.clock()
@@ -177,9 +201,8 @@ def install_dispatch(api):
             if exact and task is not None and (not state['selector_used'] or task['id'] != task_id):
                 # A legacy fallback must never commit a different assignment.
                 raise Conflict('worker_exact_claim_selection_unconfirmed')
-            # Only empty poll metadata expires. Every task assignment receipt
-            # remains durable even after its execution lease ends.
-            db.execute('DELETE FROM worker_claim_receipts WHERE task_id IS NULL AND recorded_at<?',
+            # Preserve assignment receipts and admission closures permanently.
+            db.execute('DELETE FROM worker_claim_receipts WHERE task_id IS NULL AND task_epoch IS NULL AND recorded_at<?',
                        (now - EMPTY_RETENTION,))
             receipt = record_receipt(db, node, identity, task, now)
             return {'format': FORMAT, 'receipt': receipt, 'task': task, 'replayed': False}
