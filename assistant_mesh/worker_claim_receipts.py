@@ -13,6 +13,7 @@ from .store import Conflict
 CLAIM = '/v1/worker-claim'
 RECEIPT = '/v1/worker-claim/receipt'
 FORMAT = 'amita-worker-claim/1'
+TABLE = 'worker_claim_receipts'
 NEW_ID_WINDOW = 120
 EMPTY_RETENTION = 3600
 CLAIM_ID = re.compile(r'(c1|c2)-([1-9][0-9]{9,13})-[0-9a-f]{32}(?:-([0-9a-f]{64}))?')
@@ -48,6 +49,29 @@ def confirm(response, identity):
     return task
 
 
+def read_receipt(db, node, claim_id):
+    row = db.execute('SELECT claim_id,task_id,task_epoch,recorded_at FROM worker_claim_receipts '
+                     'WHERE node=? AND claim_id=?', (node, claim_id)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def record_receipt(db, node, claim_id, task, now):
+    task_id, epoch = (task['id'], task['epoch']) if task is not None else (None, None)
+    if task is not None and (not isinstance(task_id, str) or type(epoch) is not int or epoch < 1):
+        raise ValueError('worker_claim_original_identity_invalid')
+    db.execute('INSERT INTO worker_claim_receipts(node,claim_id,task_id,task_epoch,recorded_at) VALUES(?,?,?,?,?)',
+               (node, claim_id, task_id, epoch, now))
+    return dict(claim_id=claim_id, task_id=task_id, task_epoch=epoch, recorded_at=now)
+
+
+def install_schema(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS worker_claim_receipts(
+        node TEXT NOT NULL, claim_id TEXT NOT NULL, task_id TEXT, task_epoch INTEGER,
+        recorded_at REAL NOT NULL, PRIMARY KEY(node, claim_id))''')
+    db.execute('''CREATE INDEX IF NOT EXISTS worker_claim_receipts_empty_time
+        ON worker_claim_receipts(recorded_at) WHERE task_id IS NULL''')
+
+
 def install_dispatch(api):
     """Attach to the existing API, without replacing its claim algorithm."""
     if getattr(api, '_worker_claim_receipts_installed', False):
@@ -58,11 +82,7 @@ def install_dispatch(api):
     active = threading.local()
 
     with original_transaction() as db:
-        db.execute('''CREATE TABLE IF NOT EXISTS worker_claim_receipts(
-            node TEXT NOT NULL, claim_id TEXT NOT NULL, task_id TEXT, task_epoch INTEGER,
-            recorded_at REAL NOT NULL, PRIMARY KEY(node, claim_id))''')
-        db.execute('''CREATE INDEX IF NOT EXISTS worker_claim_receipts_empty_time
-            ON worker_claim_receipts(recorded_at) WHERE task_id IS NULL''')
+        install_schema(db)
 
     @contextmanager
     def transaction():
@@ -111,12 +131,9 @@ def install_dispatch(api):
         # Original maintenance acquires this per-node RLock before touching
         # SQLite. Preserve that order across the wrapped legacy dispatcher.
         with maintenance.locks[node], original_transaction() as db:
-            old = db.execute(
-                'SELECT claim_id,task_id,task_epoch,recorded_at FROM worker_claim_receipts WHERE node=? AND claim_id=?',
-                (node, identity)).fetchone()
+            old = read_receipt(db, node, identity)
             if old is not None or route == RECEIPT:
-                return {'format': FORMAT, 'receipt': dict(old) if old is not None else None,
-                        'task': None, 'replayed': old is not None}
+                return {'format': FORMAT, 'receipt': old, 'task': None, 'replayed': old is not None}
             now = store.clock()
             if abs(now - issued_at) > NEW_ID_WINDOW:
                 raise Conflict('worker_claim_admission_expired')
@@ -137,16 +154,11 @@ def install_dispatch(api):
             if exact and task is not None and (not state['selector_used'] or task['id'] != task_id):
                 # A legacy fallback must never commit a different assignment.
                 raise Conflict('worker_exact_claim_selection_unconfirmed')
-            task_id, epoch = (task['id'], task['epoch']) if task is not None else (None, None)
-            if task is not None and (not isinstance(task_id, str) or type(epoch) is not int or epoch < 1):
-                raise ValueError('worker_claim_original_identity_invalid')
             # Only empty poll metadata expires. Every task assignment receipt
             # remains durable even after its execution lease ends.
             db.execute('DELETE FROM worker_claim_receipts WHERE task_id IS NULL AND recorded_at<?',
                        (now - EMPTY_RETENTION,))
-            db.execute('INSERT INTO worker_claim_receipts VALUES(?,?,?,?,?)',
-                       (node, identity, task_id, epoch, now))
-            receipt = dict(claim_id=identity, task_id=task_id, task_epoch=epoch, recorded_at=now)
+            receipt = record_receipt(db, node, identity, task, now)
             return {'format': FORMAT, 'receipt': receipt, 'task': task, 'replayed': False}
 
     store.transaction = transaction

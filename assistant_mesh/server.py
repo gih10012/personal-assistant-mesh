@@ -29,10 +29,17 @@ class API:
         self.activated_ledger_guard = None
         if 'activated_ledger_guard' in config:
             from .business_writer_http import ActivatedTaskMutation
+            from .business_writer_startup import _path
+            from .business_writer_worker_claim import ActivatedWorkerClaim, HTTP_FORMAT
+            from .config import private_json
             self.peers = [(read_secret(peer['token_file']), peer) for peer in config['peers']]
             if len({secret for secret, _ in self.peers}) != len(self.peers):
                 raise ValueError('ambiguous_activated_ledger_credential')
-            self.activated_ledger_guard = ActivatedTaskMutation(config)
+            guard = private_json(_path(config['activated_ledger_guard']))
+            if isinstance(guard, dict) and guard.get('format') == HTTP_FORMAT:
+                self.activated_ledger_guard = ActivatedWorkerClaim(config, guard)
+            else:
+                self.activated_ledger_guard = ActivatedTaskMutation(config)
             return
         from .channel_authority import validate_config as validate_carrier_config, validate_peer as validate_carrier_peer
         carrier_config = validate_carrier_config(config['channel_carrier']) if 'channel_carrier' in config else None

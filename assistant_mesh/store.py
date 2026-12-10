@@ -201,24 +201,30 @@ class Store:
         if not isinstance(capabilities, list) or not all(isinstance(x, str) for x in capabilities):
             raise ValueError('invalid_capabilities')
         with self.transaction() as db:
-            db.execute('INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?)',
-                       (node, json.dumps(capabilities), float(score), self.clock(), json.dumps(details or {})))
-            leader = db.execute('SELECT * FROM leader').fetchone()
-            if leader['node'] == node and leader['deadline'] > self.clock():
-                db.execute('UPDATE leader SET deadline=?', (self.clock() + 90,))
-            return dict(db.execute('SELECT * FROM leader').fetchone())
+            return self._heartbeat_in_db(db, node, capabilities, score, details)
+
+    def _heartbeat_in_db(self, db, node, capabilities, score=0, details=None):
+        db.execute('INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?)',
+                   (node, json.dumps(capabilities), float(score), self.clock(), json.dumps(details or {})))
+        leader = db.execute('SELECT * FROM leader').fetchone()
+        if leader['node'] == node and leader['deadline'] > self.clock():
+            db.execute('UPDATE leader SET deadline=?', (self.clock() + 90,))
+        return dict(db.execute('SELECT * FROM leader').fetchone())
 
     def elect(self):
         with self.transaction() as db:
-            now = self.clock()
-            current = dict(db.execute('SELECT * FROM leader').fetchone())
-            if current['deadline'] > now:
-                return current
-            nodes = db.execute('SELECT * FROM nodes WHERE seen>? ORDER BY score DESC,id', (now - 60,)).fetchall()
-            candidates = [n for n in nodes if 'leader' in json.loads(n['capabilities'])]
-            node = candidates[0]['id'] if candidates else None
-            db.execute('UPDATE leader SET node=?,epoch=epoch+1,deadline=?', (node, now + 90 if node else 0))
-            return dict(db.execute('SELECT * FROM leader').fetchone())
+            return self._elect_in_db(db)
+
+    def _elect_in_db(self, db):
+        now = self.clock()
+        current = dict(db.execute('SELECT * FROM leader').fetchone())
+        if current['deadline'] > now:
+            return current
+        nodes = db.execute('SELECT * FROM nodes WHERE seen>? ORDER BY score DESC,id', (now - 60,)).fetchall()
+        candidates = [n for n in nodes if 'leader' in json.loads(n['capabilities'])]
+        node = candidates[0]['id'] if candidates else None
+        db.execute('UPDATE leader SET node=?,epoch=epoch+1,deadline=?', (node, now + 90 if node else 0))
+        return dict(db.execute('SELECT * FROM leader').fetchone())
 
     def create_task(self, text, required=None, parent_id=None, task_id=None, context=None):
         with self.transaction() as db:

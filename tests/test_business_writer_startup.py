@@ -19,6 +19,7 @@ from urllib.error import HTTPError
 
 from assistant_mesh import business_writer_commit as commit
 from assistant_mesh import business_writer_startup as startup
+from assistant_mesh import business_writer_worker_claim as worker_claim
 from assistant_mesh.business_journal import PREFIX, canonical, digest
 from assistant_mesh.business_recovery import prepare_recovery
 from assistant_mesh.business_writer_activation import activate_ledger
@@ -27,6 +28,7 @@ from assistant_mesh.business_writer_handoff import assemble_transfer, sign_sourc
 from assistant_mesh.business_writer_http import CREATE_FORMAT as HTTP_CREATE_FORMAT, FORMAT as HTTP_FORMAT, REPORT_FORMAT
 from assistant_mesh.business_writer_reservation import RESERVE
 from assistant_mesh.server import API, serve
+from assistant_mesh.worker_claim_receipts import CLAIM, RECEIPT, exact_claim_id, record_receipt
 from tests.test_business_replication import BusinessReplicationTests
 
 
@@ -34,10 +36,15 @@ from tests.test_business_replication import BusinessReplicationTests
 class BusinessWriterStartupTests(unittest.TestCase):
     def setUp(self):
         fixture = BusinessReplicationTests('test_recover_only_verified_rows_from_the_sealed_source')
-        fixture.setUp()
+        fixture.setUp(claim_receipts=True)
         self.addCleanup(fixture.doCleanups)
         self.fixture = fixture
         self.root = fixture.root
+        for task_id in ('other-eligible', 'guarded-claim'):
+            fixture.store.create_task(task_id, task_id=task_id, context={'session_scope': task_id})
+        self.old_claim = exact_claim_id('original')
+        with fixture.store.transaction() as db:
+            record_receipt(db, 'fixture-worker', self.old_claim, None, fixture.store.clock())
         fixture.baseline()
         fixture.seal()
         template = fixture.template()
@@ -81,6 +88,155 @@ class BusinessWriterStartupTests(unittest.TestCase):
         self.current['barrier']['operation_id'] = 'new-startup-barrier'
         self.current['barrier']['index'] = 3
         self.current['barrier']['digest'] = digest(['new-startup-barrier', digest(proposal)])
+
+    def test_guarded_worker_claim_preserves_the_original_receipt_and_lease(self):
+        def save(name, value):
+            path = self.root / name
+            path.write_text(value)
+            path.chmod(0o600)
+            return str(path)
+
+        node = 'fixture-worker'
+        worker_token = save('claim-worker', 'test worker ' + '0' * 32)
+        other_token = save('claim-other', 'test other worker ' + '0' * 32)
+        operator_token = save('claim-operator', 'test operator ' + '0' * 32)
+        owner_token = save('claim-voter-owner', 'test voter owner ' + '0' * 32)
+        voters = dict(voters=[dict(member=m, control_url='http://127.0.0.1:' + str(8000 + m),
+                                   token_file=operator_token) for m in (1, 2)])
+        Path(self.config['voter_config']).write_text(canonical(voters))
+        policy = save('claim-startup.json', canonical(self.config))
+        activation = json.loads(Path(self.config['activation']).read_text())
+
+        def operation(task_id, claim_id=None):
+            mutation = dict(format=worker_claim.MUTATION, claim_id=claim_id or exact_claim_id(task_id),
+                            task_id=task_id, worker_node=node, source_epoch=0, capabilities=['leader'])
+            reservation = dict(format=RESERVE, operation_id=mutation['claim_id'], grant=self.config['sole_live_grant'],
+                               mutation_sha256=digest(mutation),
+                               **{key: self.proposal[key] for key in ('role', 'group', 'scope')})
+            original = worker_claim.capture_worker_claim_source(activation, self.proposal, reservation, mutation,
+                                                               local_holder='target')
+            return reservation, mutation, original
+
+        def admitted(reservation):
+            barrier = 'claim-majority-barrier'
+            return dict(status='reservation_confirmed', receipt=activation['receipt'], members=[1, 2],
+                        replica_writer_reservation=reservation['operation_id'],
+                        command_receipt=dict(reservation, format='amita-replica-writer-reservation-receipt/1',
+                                             index=3, term=1, status='applied', request_sha256=digest(reservation)),
+                        barrier=dict(format='amita-quorum-digest/1', operation_id=barrier, index=4, term=1,
+                                     digest=digest([barrier, digest(self.proposal), digest(reservation)])))
+
+        reservation, mutation, original = operation('guarded-claim')
+        body = {key: mutation[key] for key in ('task_id', 'source_epoch', 'claim_id')}
+        lookup = dict(claim_id=body['claim_id'])
+        guard = save('worker-claim-guard.json', canonical(dict(
+            format=worker_claim.HTTP_FORMAT, startup_policy=policy, claim=mutation, reservation=reservation,
+            original_source=original, command_member=1, owner_token_file=owner_token)))
+        config = dict(port=0, database=str(self.database), activated_ledger_guard=guard, peers=[
+            dict(role='worker', node=node, token_file=worker_token),
+            dict(role='worker', node='another-worker', token_file=other_token),
+            dict(role='operator', token_file=operator_token)])
+        unconfirmed = ValueError('business_writer_mutation_unconfirmed:' + body['claim_id'])
+        ready = Queue()
+        before = self.fingerprint()
+        with patch('assistant_mesh.server.Store', side_effect=AssertionError('unfenced Store opened')), \
+                patch('assistant_mesh.server._start_channel', side_effect=AssertionError('channel started')), \
+                patch.object(worker_claim, 'confirm_replica_mutation',
+                             side_effect=[unconfirmed, admitted(reservation)]) as confirm:
+            thread = Thread(target=serve, args=(config, lambda server, *_: ready.put(server)), daemon=True)
+            thread.start()
+            server = ready.get(timeout=5)
+            try:
+                url = 'http://127.0.0.1:' + str(server.server_port)
+                worker, other, operator = (Client(dict(control_url=url, token_file=token))
+                                           for token in (worker_token, other_token, operator_token))
+                for client, route, payload, code in (
+                        (other, CLAIM, body, 403), (other, RECEIPT, lookup, 403),
+                        (operator, CLAIM, body, 403), (worker, '/v1/claim', {}, 403),
+                        (worker, CLAIM, dict(body, task_id='other-eligible'), 400),
+                        (worker, CLAIM, dict(body, source_epoch=1), 400),
+                        (worker, RECEIPT, dict(claim_id=self.old_claim), 400)):
+                    with self.assertRaises(HTTPError) as denied:
+                        client.request(route, payload)
+                    self.assertEqual(denied.exception.code, code)
+                self.assertEqual('unknown', worker.request(RECEIPT, lookup)['status'])
+                self.assertEqual('unknown', worker.request(worker_claim.SETTLE_ROUTE, lookup)['status'])
+                confirm.assert_not_called()
+                failed = worker.request(CLAIM, body)
+                self.assertIsNone(failed['task'])
+                self.assertIsNone(failed['receipt'])
+                self.assertEqual(failed['reason'], 'majority_reservation_unconfirmed')
+                self.assertEqual(self.fingerprint(), before)
+                with self.assertRaises(ValueError):
+                    worker_claim.confirm_worker_claim(failed, worker_node=node, **body)
+
+                fresh = worker.request(CLAIM, body)
+                assignment = worker_claim.confirm_worker_claim(fresh, worker_node=node, **body)
+                self.assertEqual((assignment['id'], assignment['node'], assignment['epoch']), ('guarded-claim', node, 1))
+                readback = worker.request(RECEIPT, lookup)
+                self.assertEqual(fresh['receipt'], readback['receipt'])
+                self.assertEqual(fresh['evidence_sha256'], readback['evidence_sha256'])
+                self.assertTrue(readback['replayed'])
+                self.assertIsNone(readback['task'])
+                self.assertEqual(readback, worker.request(CLAIM, body))
+                with self.assertRaises(ValueError):
+                    worker_claim.confirm_worker_claim(readback, worker_node=node, **body)
+                self.assertEqual(confirm.call_count, 2)
+
+                def settle(transfer, command, **kwargs):
+                    self.assertEqual(self.proposal, transfer)
+                    self.assertEqual(body['claim_id'], command['reservation_operation_id'])
+                    self.assertEqual(fresh['evidence_sha256'], command['evidence_sha256'])
+                    return dict(status='settlement_confirmed', receipt=activation['receipt'], command_receipt=command)
+
+                with patch.object(worker_claim, 'confirm_replica_mutation', side_effect=settle):
+                    self.assertEqual('settled', worker.request(worker_claim.SETTLE_ROUTE, lookup)['status'])
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+        with sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True) as db:
+            self.assertEqual(('running', 1, node), db.execute("SELECT status,epoch,node FROM tasks "
+                                                             "WHERE id='guarded-claim'").fetchone())
+            self.assertEqual(('pending', 0), db.execute("SELECT status,epoch FROM tasks "
+                                                       "WHERE id='other-eligible'").fetchone())
+            self.assertEqual(('needs_review', canonical(self.fixture.unknown)), db.execute(
+                "SELECT status,checkpoint FROM tasks WHERE id='original'").fetchone())
+            self.assertEqual(1, db.execute("SELECT COUNT(*) FROM " + PREFIX + "events "
+                "WHERE table_name='worker_claim_receipts'").fetchone()[0])
+
+        old_reservation, old_mutation, old_source = operation('original', self.old_claim)
+        before = self.fingerprint()
+        with patch.object(worker_claim, 'confirm_replica_mutation', side_effect=AssertionError('legacy receipt replayed')):
+            old = worker_claim.commit_worker_claim(activation, self.proposal, old_reservation, old_mutation,
+                local_holder='target', original_source=old_source, voters=voters, command_member=1,
+                owner_token_file=Path(owner_token))
+        self.assertEqual('recorded', old['status'])
+        self.assertEqual(self.old_claim, old['receipt']['claim_id'])
+        self.assertEqual(self.fingerprint(), before)
+
+        pending, intended, pin = operation('other-eligible')
+        args = activation, self.proposal, pending, intended
+        source = dict(local_holder='target', original_source=pin)
+        admission = dict(voters=voters, command_member=1, owner_token_file=Path(owner_token))
+
+        def interrupted(db, key, value):
+            if value['format'] == commit.COMMITTED:
+                raise sqlite3.OperationalError('failed to commit claim receipt')
+            commit._record(db, key, value)
+
+        with patch.object(worker_claim, 'confirm_replica_mutation', return_value=admitted(pending)), \
+                patch.object(worker_claim, '_record', side_effect=interrupted):
+            with self.assertRaises(sqlite3.OperationalError):
+                worker_claim.commit_worker_claim(*args, **source, **admission)
+        with patch.object(worker_claim, 'confirm_replica_mutation', side_effect=AssertionError('unknown was replayed')):
+            self.assertEqual(dict(status='unknown'), worker_claim.inspect_worker_claim(*args, **source))
+            self.assertEqual(dict(status='unknown'), worker_claim.commit_worker_claim(*args, **source, **admission))
+        with sqlite3.connect(self.database.as_uri() + '?mode=ro', uri=True) as db:
+            self.assertEqual(('pending', 0), db.execute("SELECT status,epoch FROM tasks "
+                                                       "WHERE id='other-eligible'").fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM worker_claim_receipts WHERE claim_id=?',
+                                         (pending['operation_id'],)).fetchone())
 
     def test_operator_command_uses_the_live_grant_protocol(self):
         policy = self.root / 'startup-policy.json'

@@ -396,6 +396,36 @@ committed or explicitly not-executed receipt can settle the reservation.
 Reporting on tasks with a phone, Claw, Chat or remote delegation hook
 requires its original receiver. This mount covers core task reports.
 
+### Admit one exact Worker claim
+
+Use a private `amita-business-writer-http-worker-claim/1` guard with the same
+startup policy, original source pin, voter command member and owner token file
+as the other guards. The signed business manifest must cover
+`worker_claim_receipts`. Configure one `worker` bearer for the exact Worker
+node in `peers`.
+
+Save `claim` with format `amita-business-worker-claim/1` and fields `claim_id`,
+`worker_node`, `task_id`, `source_epoch` and `capabilities`. Generate the
+original `claim_id` with `worker_claim_receipts.exact_claim_id(task_id)` and
+persist it before dispatch. Use the same claim ID for the reservation
+`operation_id`, with `mutation_sha256` set to the canonical digest of `claim`.
+Save the original source pin from `capture_worker_claim_source`. The claim
+submission is fresh presence for the explicitly configured capabilities under
+the majority-confirmed reservation. The Store verifies the exact task and
+predecessor epoch and records any assignment at the next task epoch.
+
+Submit `POST /v1/worker-claim` with the original `claim_id`, `task_id` and
+`source_epoch`. Only the committing call can receive a task, and
+`confirm_worker_claim` checks the original Worker, task and epoch before use.
+Reconcile a missing response with `POST /v1/worker-claim/receipt` using the same
+`claim_id`. Keep an unknown response on that ID. Read-back and duplicates
+return receipt evidence without a task payload. `POST /v1/worker-claim/settle`
+with the same `claim_id` releases only an operation with a durable activated
+ledger receipt and a confirmed majority settlement. A replicated original
+Worker receipt remains readable under its own ID and cannot release a new
+reservation. Native execution also needs a Worker configured to use the
+guarded claim and the separately guarded runtime update path.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.

@@ -178,7 +178,7 @@ def _result(binding):
     return dict(id=binding['task_id'], status='paused')
 
 
-def _existing(db, binding):
+def _existing(db, binding, *, expected_result=None):
     start_id, commit_id = _keys(binding)
     records = {}
     for row in db.execute('SELECT id,fingerprint,response FROM agent_actions WHERE id IN (?,?)', (start_id, commit_id)):
@@ -203,7 +203,7 @@ def _existing(db, binding):
         receipt = records[commit_id]
         if (start_id not in records or receipt.get('started_sha256') != digest(records[start_id])
                 or receipt.get('outcome') != 'committed'
-                or receipt.get('result') != _result(binding)):
+                or receipt.get('result') != (expected_result() if expected_result is not None else _result(binding))):
             raise ValueError('business_writer_original_commit_evidence_conflict')
         return dict(status='committed', receipt=receipt, evidence_sha256=digest(receipt))
     if start_id in records:
