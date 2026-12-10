@@ -470,6 +470,13 @@ retained effects. Keep this candidate outside configured authority paths.
 
 ### Bind the signed disk witnesses to the same transfer
 
+Before preparing the plan, use the [sealed writer preservation
+inventory](../../docs/BUSINESS-WRITER-INVENTORY.md) to bind original task/native,
+action/claim and outbound evidence without copying its private payload. Its
+compact dependency and retained-effects files supply the two existing plan
+digests. They identify preservation work; external readiness and effect closure
+remain unverified.
+
 Keep a private plan JSON with the original `operation_id`, `group`, `scope`,
 `source_holder`, `next_owner`, `previous`, `external_dependencies_manifest_sha256`
 and `retained_effects_sha256`. Use the predecessor from the existing Raft owner

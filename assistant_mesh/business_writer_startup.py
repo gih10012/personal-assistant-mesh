@@ -118,9 +118,13 @@ def _evidence(paths):
     plan, source, target = (private_json(paths[name]) for name in ('plan', 'source', 'target'))
     proposal = assemble_transfer(plan, source, target, paths['source_public_key'], paths['target_public_key'])
     checkpoint = proposal['checkpoint']
+    documents = {}
     for name, key in (('dependencies', 'external_dependencies_manifest_sha256'),
                       ('retained_effects', 'retained_effects_sha256')):
-        _need(digest(private_json(paths[name])) == checkpoint[key], name + '_conflict')
+        documents[name] = private_json(paths[name])
+        _need(digest(documents[name]) == checkpoint[key], name + '_conflict')
+    from .business_writer_inventory import validate_binding_documents
+    validate_binding_documents(documents['dependencies'], documents['retained_effects'], proposal)
     expected = private_json(paths['activation'])
     original = source['body']['evidence']['checkpoint']
     return proposal, expected, original

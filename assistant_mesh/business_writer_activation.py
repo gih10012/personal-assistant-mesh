@@ -99,6 +99,8 @@ def activate_ledger(plan, source, target, source_key, target_key, replica, templ
     if (digest(dependencies) != committed['external_dependencies_manifest_sha256']
             or digest(retained_effects) != committed['retained_effects_sha256']):
         raise ValueError('business_writer_external_evidence_changed')
+    from .business_writer_inventory import validate_binding_documents
+    validate_binding_documents(dependencies, retained_effects, proposal)
     path = ledger_path(directory, proposal)
     _validate_destination(path)
     checkpoint = source['body']['evidence']['checkpoint']
