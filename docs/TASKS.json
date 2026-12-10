@@ -2,9 +2,18 @@
   "schema": 1,
   "project": "personal-assistant-mesh",
   "goal_status": "active",
-  "updated_at": "2026-12-09",
+  "updated_at": "2026-12-11",
   "plan": "docs/PLAN.md",
   "effective_owner_goal": "docs/GOAL.md",
+  "owner_direction_20261211_codex_environments": {
+    "goal": "docs/GOAL.md#2026-12-11-全节点-codex-环境与通用记忆",
+    "status": "已记录，待实施与验收",
+    "scope": "所有能够运行 AMITA Codex Worker 的节点。独立维护 AMITA 配置、原生会话、记忆、Skill、插件和 MCP。",
+    "follow_up": "盘点现有受管配置并延续原会话，按节点和角色部署独立环境，导入本机对 AMITA 有用的通用偏好，再接通受信节点间的有来源记忆同步。",
+    "acceptance": "至少两个节点同步同一个选定条目，各自的 AMITA 记忆、Skill 和插件实用可查。普通 Codex 状态与设备绑定能力通过原入口核对。",
+    "task_ids": ["PAM-003", "PAM-005", "PAM-006", "PAM-010"],
+    "native_goal_created_at": 1795086591
+  },
   "owner_direction_20261209": {
     "goal": "docs/GOAL.md#2026-12-09-总体路线与节点管理",
     "phase_order": "未指定新阶段排序。以下沿原任务并列记录目标、下一步和验收条件。",
