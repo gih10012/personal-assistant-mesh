@@ -49,6 +49,12 @@ and binds it through the original phone session. The notification permission
 dialog opens only when Huawei has assigned a token and notification permission
 is missing. There is no per-message confirmation.
 
+On December 10, the Tokyo receiver enabled this route for the original phone
+with the existing Huawei project service account. The handset's authenticated
+status route confirms the configuration. A token and a real notification
+receipt are both pending. The queued background diagnostic continues to use
+WorkScheduler.
+
 An existing operator or authenticated `owner.notify` worker submits
 `POST /v1/phone/push` with `request_id` and `text` (up to 512 UTF-8 bytes).
 `POST /v1/phone/push/status` accepts the same `request_id` under the same sender

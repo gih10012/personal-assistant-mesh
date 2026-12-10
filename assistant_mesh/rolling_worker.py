@@ -14,7 +14,7 @@ import urllib.error
 
 from .retry import BoundedBackoff
 from .rolling_runtime import request
-from .worker_claim_receipts import CLAIM, FORMAT as CLAIM_FORMAT, RECEIPT, confirm
+from .worker_claim_receipts import CLAIM, CLOSE, FORMAT as CLAIM_FORMAT, NEW_ID_WINDOW, RECEIPT, confirm, parse_claim
 
 
 TERMINAL = ('completed', 'failed', 'needs_review', 'waiting_children',
@@ -138,6 +138,7 @@ class ClaimGate:
         self.unknown = False
         self.pending_checkpoint = None
         self.unsettled_claim = None
+        self.observed_assignment = None
         self.claim_backoff = BoundedBackoff(2, 30)
         self.next_claim_read = 0
 
@@ -159,20 +160,49 @@ class ClaimGate:
         self.next_claim_read = time.monotonic() + self.claim_backoff.failed()
         try:
             observed = self.original.request(RECEIPT, {'claim_id': claim, 'reconcile': True})
-            receipt = observed.get('receipt')
-            if (observed.get('format') != CLAIM_FORMAT or observed.get('replayed') is not True
-                    or observed.get('claim_id') != claim or observed.get('task') is not None
-                    or observed.get('phase') not in ('empty', 'assignment_fenced')
-                    or not isinstance(receipt, dict) or receipt.get('claim_id') != claim):
+            if not self._claim_status(observed, claim):
                 return
-            response = self.session.call('claim_reconciled', {'claim': claim, 'phase': observed['phase'], 'receipt': receipt})
+            issued, _ = parse_claim(claim)
+            if (observed['phase'] == 'unconfirmed' and observed['receipt'] is None
+                    and self.observed_assignment is None and time.time() > issued + NEW_ID_WINDOW):
+                observed = self.original.request(CLOSE, {'claim_id': claim})
+                if not self._claim_status(observed, claim):
+                    return
+            phase, receipt = observed['phase'], observed['receipt']
+            if (phase not in ('empty', 'assignment_fenced', 'admission_closed') or receipt is None
+                    or (self.observed_assignment is not None and phase != 'assignment_fenced')):
+                return
+            response = self.session.call('claim_reconciled', {'claim': claim, 'phase': phase, 'receipt': receipt})
             if response.get('claim_reconciled') == claim:
                 self.unsettled_claim = None
+                self.observed_assignment = None
                 self.unknown = False
                 self.next_claim_read = 0
                 self.claim_backoff.reset()
         except (OSError, ValueError, AttributeError, urllib.error.URLError):
             pass
+
+    def _claim_status(self, observed, claim):
+        if (not isinstance(observed, dict) or observed.get('format') != CLAIM_FORMAT
+                or observed.get('claim_id') != claim or observed.get('task') is not None
+                or observed.get('phase') not in ('unconfirmed', 'empty', 'assignment_fenced', 'admission_closed')
+                or not {'receipt', 'task'} <= set(observed)):
+            return False
+        receipt = observed['receipt']
+        if receipt is None:
+            return observed.get('replayed') is False and observed['phase'] == 'unconfirmed'
+        if (not isinstance(receipt, dict) or set(receipt) != {'claim_id', 'task_id', 'task_epoch', 'recorded_at'}
+                or receipt['claim_id'] != claim or observed.get('replayed') is not True):
+            return False
+        if receipt['task_id'] is not None:
+            if (not isinstance(receipt['task_id'], str) or not receipt['task_id']
+                    or type(receipt['task_epoch']) is not int or receipt['task_epoch'] < 1):
+                return False
+            assignment = (receipt['task_id'], receipt['task_epoch'])
+            if self.observed_assignment is not None and self.observed_assignment != assignment:
+                return False
+            self.observed_assignment = assignment
+        return True
 
     def request(self, route, body=None):
         if route == '/v1/claim':

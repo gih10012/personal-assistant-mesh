@@ -55,6 +55,10 @@ def _pin_claim(db, path, activation, inode, *, historical=False):
 
 def _prior_claim(db, binding):
     receipt = read_receipt(db, binding['worker_node'], binding['claim_id'])
+    if receipt is not None and (receipt['task_id'], receipt['task_epoch']) == (None, 0):
+        if _existing(db, binding) is not None:
+            raise ValueError('business_writer_worker_claim_receipt_conflict')
+        return dict(status='admission_closed', receipt=receipt)
     if receipt is not None and (receipt['task_id'], receipt['task_epoch']) not in (
             (None, None), (binding['task_id'], binding['source_epoch'] + 1)):
         raise ValueError('business_writer_worker_claim_receipt_binding_conflict')

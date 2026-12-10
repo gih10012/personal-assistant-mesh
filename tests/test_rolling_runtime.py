@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from assistant_mesh.rolling_runtime import (LinuxProcess, RuntimeStore, Supervisor, request,
                                             read_status, validate_spec)
@@ -116,6 +117,18 @@ class RollingRuntimeStoreTests(unittest.TestCase):
         with self.store.transaction() as db:
             record = db.execute("SELECT request FROM operations WHERE kind='claim_reconciliation'").fetchone()
         self.assertEqual(dict(payload, runner=runner[0]), json.loads(record['request']))
+
+    def test_closed_admission_releases_wait_and_records_historical_assignment_as_unknown(self):
+        runner = self.runner('original')
+        self.store.activate('activate-original', runner[0])
+        claim = 'c1-1796903000-' + 'b' * 32
+        self.call(runner, 'admit', {'claim': claim})
+        self.call(runner, 'unknown')
+        payload = {'claim': claim, 'phase': 'admission_closed',
+                   'receipt': {'claim_id': claim, 'task_id': None, 'task_epoch': 0, 'recorded_at': 1796903121}}
+        self.assertEqual('unknown', self.call(runner, 'claim_reconciled', payload)['historical_assignment'])
+        self.assertEqual('unknown', self.call(runner, 'claim_reconciled', payload)['historical_assignment'])
+        self.assertTrue(self.call(runner, 'admit', {'claim': 'next-original'})['admitted'])
 
     def test_only_idle_current_owner_is_readmitted_after_cooperative_reconnect(self):
         owner = self.runner('owner', autorestart=True)
@@ -327,6 +340,37 @@ class RollingWorkerBoundaryTests(unittest.TestCase):
                 self.assertFalse(gate.unknown)
                 self.assertFalse(session.busy)
                 self.assertIsNone(gate.task)
+
+    def test_worker_closes_expired_absent_claim_without_resubmitting_it(self):
+        from assistant_mesh.worker_claim_receipts import CLAIM, CLOSE, FORMAT, NEW_ID_WINDOW, RECEIPT
+
+        calls = []
+
+        def request(route, body):
+            claim = body['claim_id']
+            calls.append((route, claim))
+            if route == CLAIM:
+                raise OSError('disconnected before acknowledgement')
+            closed = route == CLOSE
+            return {'format': FORMAT, 'claim_id': claim, 'task': None, 'replayed': closed,
+                    'phase': 'admission_closed' if closed else 'unconfirmed',
+                    'receipt': {'claim_id': claim, 'task_id': None, 'task_epoch': 0,
+                                'recorded_at': 1796904000} if closed else None}
+
+        session = _Session()
+        gate = ClaimGate(type('Authority', (), {'request': staticmethod(request)})(), session, durable_claims=True)
+        issued = 1796903000
+        with patch('assistant_mesh.rolling_worker.time.time', return_value=issued), self.assertRaises(OSError):
+            gate.request('/v1/claim', {})
+        claim = calls[0][1]
+        self.assertEqual([(CLAIM, claim), (RECEIPT, claim)], calls)
+        self.assertTrue(gate.unknown)
+        gate.next_claim_read = 0
+        with patch('assistant_mesh.rolling_worker.time.time', return_value=issued + NEW_ID_WINDOW + 1):
+            gate.reconcile_claim()
+        self.assertEqual([(CLAIM, claim), (RECEIPT, claim), (RECEIPT, claim), (CLOSE, claim)], calls)
+        self.assertFalse(gate.unknown)
+        self.assertIsNone(gate.task)
 
     def test_lost_safe_control_checkpoint_ack_only_retries_same_local_metadata(self):
         session, authority = _Session(), _Authority(self.task())

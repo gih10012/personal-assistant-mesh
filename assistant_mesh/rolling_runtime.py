@@ -53,13 +53,15 @@ def _record_claim_reconciliation(db, runner, work, payload):
         raise ValueError('runtime_claim_reconciliation_invalid')
     claim, phase, receipt = (payload[key] for key in ('claim', 'phase', 'receipt'))
     if (not isinstance(claim, str) or _DURABLE_CLAIM.fullmatch(claim) is None
-            or phase not in ('empty', 'assignment_fenced')
+            or phase not in ('empty', 'assignment_fenced', 'admission_closed')
             or not isinstance(receipt, dict) or set(receipt) != {'claim_id', 'task_id', 'task_epoch', 'recorded_at'}
             or receipt['claim_id'] != claim
             or type(receipt['recorded_at']) not in (float, int) or not 0 < receipt['recorded_at'] < 10 ** 14):
         raise ValueError('runtime_claim_reconciliation_invalid')
-    if phase == 'empty':
-        if receipt['task_id'] is not None or receipt['task_epoch'] is not None:
+    if phase in ('empty', 'admission_closed'):
+        expected = None if phase == 'empty' else 0
+        if (receipt['task_id'] is not None or type(receipt['task_epoch']) is not type(expected)
+                or receipt['task_epoch'] != expected):
             raise ValueError('runtime_claim_reconciliation_invalid')
     else:
         _name(receipt['task_id'])
@@ -69,6 +71,8 @@ def _record_claim_reconciliation(db, runner, work, payload):
     operation = 'claim-resolution:' + claim
     encoded = _json(dict(payload, runner=runner))
     result = {'claim_reconciled': claim}
+    if phase == 'admission_closed':
+        result['historical_assignment'] = 'unknown'
     previous = db.execute('SELECT kind,request FROM operations WHERE id=?', (operation,)).fetchone()
     if previous is not None:
         if previous['kind'] != 'claim_reconciliation' or previous['request'] != encoded:
