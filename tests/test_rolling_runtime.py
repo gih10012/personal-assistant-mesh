@@ -115,6 +115,8 @@ class RollingRuntimeStoreTests(unittest.TestCase):
             ("UPDATE runners SET heartbeat=0 WHERE id=?", (owner[0],)),
             ("UPDATE runners SET birth=NULL WHERE id=?", (owner[0],)),
             ("UPDATE runners SET state='standby' WHERE id=?", (other[0],)),
+            ("UPDATE runners SET state='standby',note='rollback_standby',work=? WHERE id=?",
+             (json.dumps({'phase': 'unknown'}), other[0])),
             ("UPDATE runners SET state='active' WHERE id=?", (other[0],)),
             ("UPDATE runners SET state='retained',pid=NULL,birth=NULL WHERE id=?", (other[0],)),
             ("UPDATE runners SET state='queued' WHERE id=?", (other[0],)),
@@ -124,15 +126,17 @@ class RollingRuntimeStoreTests(unittest.TestCase):
             with self.subTest(sql=sql), self.store.transaction() as db:
                 db.execute("UPDATE runners SET state='standby',work=NULL,note='rollback_standby',heartbeat=?,birth=? WHERE id=?",
                            (time.time(), LinuxProcess.identity(os.getpid()), owner[0]))
-                db.execute("UPDATE runners SET state='stopped' WHERE id=?", (other[0],))
+                db.execute("UPDATE runners SET state='stopped',note=NULL,work=NULL WHERE id=?", (other[0],))
                 db.execute('UPDATE recovery SET enabled=1')
                 db.execute(sql, args)
                 supervisor._recover(db, time.time())
                 self.assertEqual('standby', self.store._runner(db, owner[0])['state'])
         with self.store.transaction() as db:
             db.execute('UPDATE recovery SET enabled=1')
+            db.execute("UPDATE runners SET state='standby',note='rollback_standby' WHERE id=?", (other[0],))
             supervisor._recover(db, time.time())
             self.assertEqual('active', self.store._runner(db, owner[0])['state'])
+            self.assertEqual('standby', self.store._runner(db, other[0])['state'])
             self.assertEqual(2, db.execute('SELECT COUNT(*) FROM runners').fetchone()[0])
         self.assertTrue(self.call(owner, 'admit', {'claim': 'first-after-reconnect'})['admitted'])
 

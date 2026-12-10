@@ -616,15 +616,16 @@ class Supervisor:
                     continue  # Starting, stale or unknown launch: do not duplicate.
                 db.execute('UPDATE recovery SET pending=NULL,next_attempt=NULL WHERE component=?', (recovery['component'],))
             source = self.store._runner(db, recovery['source'])
-            # A retained idle owner can reconnect and cooperatively become a
-            # standby. Re-admit only that owner, never a staged/old standby or
-            # an owner drain. Other possibly live/unknown launches still fence
-            # admission; heartbeat timeout alone cannot prove their death.
+            # A retained idle owner may reconnect and release its work under
+            # the supervisor lock. Already quiescent rollback standbys do not
+            # hold claim admission. Staged launches and unknown work still do.
             if (source['state'] == 'standby' and source['note'] == 'rollback_standby'
                     and source['ready'] and source['work'] is None
                     and LinuxProcess.alive(source['pid'], source['birth'])
                     and source['heartbeat'] is not None and source['heartbeat'] > now - 10
                     and all(row['id'] == source['id'] or row['state'] == 'stopped'
+                        or (row['state'] == 'standby' and row['note'] == 'rollback_standby'
+                            and row['ready'] and row['work'] is None)
                         or (row['state'] != 'queued' and (row['death_confirmed']
                             or LinuxProcess.observe(row['pid'], row['birth']) == 'dead'))
                         for row in rows)):
