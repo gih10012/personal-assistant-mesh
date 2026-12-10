@@ -378,6 +378,24 @@ confirmed settlement receipt. When a request or response is interrupted, the
 same identifiers preserve the same settlement operation. An unknown local
 outcome leaves the reservation held.
 
+### Mount one guarded Worker report
+
+Use guard format `amita-business-writer-http-worker-report/1`. Replace the
+task field with `report`, a private `amita-business-worker-report/1` object
+containing `task_id`, `update_id`, `node`, `epoch`, `checkpoint`, `result`,
+`status`, and the original `notification_mode`. Hash that complete object
+as the Raft mutation and pin the original writer with
+`capture_worker_report_source`.
+
+Only the configured worker identity can submit `POST /v1/task/update` with
+`id`, `update_id`, `epoch`, `operation_id`, `checkpoint`, `result`, and
+`status`. The worker or operator can inspect and settle with just those four
+identifiers. The existing task lease and Leader epoch checks run in the
+commit transaction. An unknown reply keeps the original update ID. Only a
+committed or explicitly not-executed receipt can settle the reservation.
+Reporting on tasks with a phone, Claw, Chat or remote delegation hook
+requires its original receiver. This mount covers core task reports.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.

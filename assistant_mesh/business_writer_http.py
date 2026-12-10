@@ -6,7 +6,10 @@ import sqlite3
 from .business_checkpoint import _read_snapshot
 from .business_journal import digest
 from .business_writer_activation import ACTIVATION, ActivatedLedger
-from .business_writer_commit import commit_task_create, inspect_task_create, inspect_task_pause
+from .business_writer_commit import (
+    _worker_report, commit_task_create, commit_worker_report, inspect_task_create, inspect_task_pause,
+    inspect_worker_report,
+)
 from .business_writer_grant import _client_set
 from .business_writer_reservation import SETTLE, confirm_replica_mutation
 from .business_writer_startup import _configuration, _evidence, _path, _proof
@@ -15,6 +18,7 @@ from .config import private_json
 
 FORMAT = 'amita-business-writer-http-pause/1'
 CREATE_FORMAT = 'amita-business-writer-http-create/1'
+REPORT_FORMAT = 'amita-business-writer-http-worker-report/1'
 SETTLEMENT_FORMAT = 'amita-business-writer-http-settlement/1'
 
 
@@ -33,8 +37,9 @@ class ActivatedTaskMutation:
         guard = private_json(_path(config['activated_ledger_guard']))
         common = {'format', 'startup_policy', 'reservation', 'original_source', 'command_member', 'owner_token_file'}
         self.format = guard.get('format') if isinstance(guard, dict) else None
-        if (self.format not in (FORMAT, CREATE_FORMAT)
-                or set(guard) != common | ({'task'} if self.format == CREATE_FORMAT else {'task_id'})
+        modes = {FORMAT: 'task_id', CREATE_FORMAT: 'task', REPORT_FORMAT: 'report'}
+        mode_field = modes.get(self.format) if isinstance(self.format, str) else None
+        if (mode_field is None or set(guard) != common | {mode_field}
                 or not isinstance(guard['original_source'], dict)):
             raise ValueError('business_writer_http_guard_invalid')
         startup = private_json(_path(guard['startup_policy']))
@@ -55,7 +60,16 @@ class ActivatedTaskMutation:
         self.source = dict(local_holder=holder, original_source=guard['original_source'])
         self.admission = dict(voters=voters, command_member=member,
                               owner_token_file=_path(guard['owner_token_file']))
-        if self.format == CREATE_FORMAT:
+        self.worker = None
+        if self.format == REPORT_FORMAT:
+            report = _worker_report(guard['report'])
+            self.worker = report['node']
+            self._configure(activation, transfer, guard['reservation'], report, inspect_worker_report,
+                            commit_worker_report, '/v1/task/update')
+            self.identity = dict(id=report['task_id'], operation_id=guard['reservation']['operation_id'],
+                                 update_id=report['update_id'], epoch=report['epoch'])
+            self.payload = dict(self.identity, **{key: report[key] for key in ('checkpoint', 'result', 'status')})
+        elif self.format == CREATE_FORMAT:
             task = guard['task']
             self._configure(activation, transfer, guard['reservation'], task, inspect_task_create,
                             commit_task_create, '/v1/tasks')
@@ -78,7 +92,10 @@ class ActivatedTaskMutation:
     def dispatch(self, method, path, payload, peer):
         control = path == self.route
         settle = path == '/v1/task/settle'
-        if peer.get('role') != 'operator' or method != 'POST' or not (control or settle or path == '/v1/task/status'):
+        allowed = peer.get('role') == 'operator' and (self.worker is None or not control)
+        if self.worker is not None and peer.get('role') == 'worker' and peer.get('node') == self.worker:
+            allowed = True
+        if not allowed or method != 'POST' or not (control or settle or path == '/v1/task/status'):
             raise PermissionError('business_writer_http_route_not_authorized')
         if digest(payload) != digest(self.payload if control else self.identity):
             raise ValueError('business_writer_http_original_operation_required')
@@ -89,7 +106,7 @@ class ActivatedTaskMutation:
                 result = self.commit(*self.operation, **self.source, **self.admission)
             else:
                 result = self.inspect(*self.operation, **self.source)
-            if self.format == CREATE_FORMAT and result['status'] == 'unknown':
+            if self.format != FORMAT and result['status'] == 'unknown':
                 result.update(self.identity)
             return dict(result, format=self.format)
         except (OSError, sqlite3.Error, ValueError) as error:
@@ -97,7 +114,7 @@ class ActivatedTaskMutation:
             reason = ('majority_reservation_unconfirmed'
                       if str(error) == 'business_writer_mutation_unconfirmed:' + operation_id
                       else 'activated_ledger_operation_unavailable')
-            identity = self.identity if self.format == CREATE_FORMAT else {'operation_id': operation_id}
+            identity = self.identity if self.format != FORMAT else {'operation_id': operation_id}
             return dict(identity, format=self.format, status='unknown', reason=reason)
 
     def settle(self):

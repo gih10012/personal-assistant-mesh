@@ -17,6 +17,7 @@ from .store import Store
 
 PAUSE = 'amita-business-task-pause/1'
 CREATE = 'amita-business-task-create/1'
+REPORT = 'amita-business-worker-report/1'
 STARTED = 'amita-business-writer-started/1'
 COMMITTED = 'amita-business-writer-commit/1'
 NOT_EXECUTED = 'amita-business-writer-nonexecution/1'
@@ -43,6 +44,21 @@ def _task_create(mutation):
     return mutation
 
 
+def _worker_report(mutation):
+    if (not isinstance(mutation, dict) or set(mutation) != {
+            'format', 'task_id', 'update_id', 'node', 'epoch', 'checkpoint', 'result', 'status', 'notification_mode'}
+            or mutation['format'] != REPORT
+            or not all(_identifier(mutation[key]) for key in ('task_id', 'update_id', 'node'))
+            or not _integer(mutation['epoch'], 1)
+            or (mutation['checkpoint'] is not None and not isinstance(mutation['checkpoint'], dict))
+            or (mutation['result'] is not None and not isinstance(mutation['result'], str))
+            or mutation['status'] not in (None, 'completed', 'failed', 'waiting_auth', 'waiting_backend',
+                                          'waiting_children', 'continuing', 'needs_review')
+            or mutation['notification_mode'] not in ('private', 'channel')):
+        raise ValueError('business_writer_worker_report_invalid')
+    return json.loads(canonical(mutation))
+
+
 def _binding(activation, transfer, reservation, mutation, local_holder):
     _validate(transfer, reservation)
     create = mutation['format'] == CREATE
@@ -63,6 +79,8 @@ def _binding(activation, transfer, reservation, mutation, local_holder):
                    reservation_sha256=digest(reservation))
     if create:
         binding['request_id'] = mutation['request_id']
+    if mutation['format'] == REPORT:
+        binding.update({key: mutation[key] for key in ('update_id', 'node', 'epoch')})
     return path, binding
 
 
@@ -76,6 +94,7 @@ def _pin(db, path, activation, inode, *, historical=False):
             or manifest['sha256'] != original['manifest_sha256']
             or not {'agent_actions', 'tasks'} <= set(manifest['tables'])):
         raise ValueError('business_writer_successor_journal_conflict')
+    return manifest
 
 
 def _keys(binding):
@@ -103,12 +122,16 @@ def capture_task_create_source(activation, transfer, reservation, mutation, *, l
     return _capture_source(activation, transfer, reservation, _task_create(mutation), local_holder)
 
 
+def capture_worker_report_source(activation, transfer, reservation, mutation, *, local_holder):
+    return _capture_source(activation, transfer, reservation, _worker_report(mutation), local_holder)
+
+
 def _capture_source(activation, transfer, reservation, mutation, local_holder):
     path, binding = _binding(activation, transfer, reservation, mutation, local_holder)
     inode = _identity(path)
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode)
-        if mutation['format'] == CREATE:
+        if mutation['format'] in (CREATE, REPORT):
             _existing(db, binding)
     return _source(binding, inode)
 
@@ -119,6 +142,19 @@ def _create_keys(binding):
 
 def _create_claim(binding):
     return dict(format='amita-business-task-create-identity/1', binding=binding)
+
+
+def _report_key(binding):
+    return 'raft-worker-report-' + digest([binding['node'], binding['update_id']])
+
+
+def _check_report_identity(db, binding, started):
+    row = db.execute('SELECT fingerprint,response FROM agent_actions WHERE id=?', (_report_key(binding),)).fetchone()
+    if row is None and not started:
+        return
+    expected = dict(format='amita-business-worker-report-identity/1', binding=binding)
+    if not started or row is None or tuple(row) != (digest(expected), canonical(expected)):
+        raise ValueError('business_writer_worker_report_identity_conflict')
 
 
 def _check_create_identity(db, binding, started):
@@ -136,6 +172,9 @@ def _check_create_identity(db, binding, started):
 def _result(binding):
     if 'request_id' in binding:
         return dict(id=binding['task_id'], request_id=binding['request_id'], status='pending')
+    if 'update_id' in binding:
+        return dict(id=binding['task_id'], update_id=binding['update_id'],
+                    node=binding['node'], epoch=binding['epoch'], ok=True)
     return dict(id=binding['task_id'], status='paused')
 
 
@@ -151,6 +190,8 @@ def _existing(db, binding):
     first = records.get(start_id)
     if 'request_id' in binding:
         _check_create_identity(db, binding, first is not None)
+    if 'update_id' in binding:
+        _check_report_identity(db, binding, first is not None)
     if first is not None and first['format'] == NOT_EXECUTED:
         source = first.get('source')
         if (commit_id in records or first.get('outcome') != 'not_executed' or not isinstance(source, dict)
@@ -186,10 +227,14 @@ def inspect_task_create(activation, transfer, reservation, mutation, *, local_ho
     return _inspect(activation, transfer, reservation, _task_create(mutation), local_holder, original_source)
 
 
+def inspect_worker_report(activation, transfer, reservation, mutation, *, local_holder, original_source):
+    return _inspect(activation, transfer, reservation, _worker_report(mutation), local_holder, original_source)
+
+
 def _inspect(activation, transfer, reservation, mutation, local_holder, original_source):
     path, binding = _binding(activation, transfer, reservation, mutation, local_holder)
     inode = _identity(path)
-    if mutation['format'] == CREATE or original_source is not None:
+    if mutation['format'] != PAUSE or original_source is not None:
         _require_source(original_source, _source(binding, inode))
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode, historical=True)
@@ -228,9 +273,47 @@ def prevent_task_create(activation, transfer, reservation, mutation, *, local_ho
                    owner_token_file=owner_token_file, timeout=timeout)
 
 
-def _apply(db, mutation, binding):
+def commit_worker_report(activation, transfer, reservation, mutation, *, local_holder, original_source,
+                         voters, command_member, owner_token_file, timeout=15):
+    return _decide(activation, transfer, reservation, _worker_report(mutation), local_holder=local_holder,
+                   execute=True, original_source=original_source, voters=voters, command_member=command_member,
+                   owner_token_file=owner_token_file, timeout=timeout)
+
+
+def _report_store(db, mutation):
+    # The full receiver's entrance/provider hooks need their own authenticated
+    # dispatch and finalization. Keep those tasks out of the core report route.
+    task_id = mutation['task_id']
+    for table, where, parameters in (
+            ('conversation_reply_policies', 'task_id=?', (task_id,)),
+            ('entrance_events', 'task_id=?', (task_id,)),
+            ('remote_delegations', 'parent_id=? OR child_id=?', (task_id, task_id))):
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                and db.execute('SELECT 1 FROM ' + table + ' WHERE ' + where, parameters).fetchone()):
+            raise ValueError('business_writer_worker_report_entrance_requires_runtime')
+    if (Store._phone_workspace_handoff_operation(db, task_id) is not None
+            or Store._phone_screen_probe_handoff_operation(db, task_id) is not None):
+        raise ValueError('business_writer_worker_report_phone_requires_runtime')
+    store = Store.__new__(Store)
+    store.clock = time.time
+    store.notification_policy = {'mode': mutation['notification_mode']}
+    return store
+
+
+def _apply(db, mutation, binding, manifest):
     if mutation['format'] == PAUSE:
         return Store._control_task_in_db(db, binding['task_id'], 'pause', time.time)
+    if mutation['format'] == REPORT:
+        store = _report_store(db, mutation)
+        task = db.execute('SELECT * FROM tasks WHERE id=?', (binding['task_id'],)).fetchone()
+        if task is None or json.loads(task['context']).get('remote_proxy'):
+            raise ValueError('business_writer_worker_report_original_local_task_required')
+        if (task['parent_id'] is None and mutation['status'] not in (None, 'waiting_children', 'continuing')
+                and 'outbox' not in manifest['tables']):
+            raise ValueError('business_writer_worker_report_outbox_coverage_required')
+        store._update_task_in_db(db, binding['task_id'], binding['node'], binding['epoch'],
+                                 mutation['checkpoint'], mutation['result'], mutation['status'])
+        return _result(binding)
     if db.execute('SELECT 1 FROM tasks WHERE id=?', (binding['task_id'],)).fetchone():
         raise ValueError('business_writer_task_create_identity_conflict')
     Store._insert_task_in_db(db, mutation['input'], mutation['required'], None, binding['task_id'],
@@ -244,7 +327,7 @@ def _decide(activation, transfer, reservation, mutation, *, local_holder, execut
     path, binding = _binding(activation, transfer, reservation, mutation, local_holder)
     inode = _identity(path)
     source = _source(binding, inode)
-    if not execute or mutation['format'] == CREATE or original_source is not None:
+    if not execute or mutation['format'] != PAUSE or original_source is not None:
         _require_source(original_source, source)
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode, historical=True)
@@ -263,7 +346,7 @@ def _decide(activation, transfer, reservation, mutation, *, local_holder, execut
     with closing(_connect(path, readonly=False)) as db, db:
         db.execute('PRAGMA recursive_triggers=ON')
         db.execute('BEGIN IMMEDIATE')
-        _pin(db, path, activation, inode)
+        manifest = _pin(db, path, activation, inode)
         previous = _existing(db, binding)
         if previous is not None:
             return previous
@@ -271,14 +354,34 @@ def _decide(activation, transfer, reservation, mutation, *, local_holder, execut
             claim = _create_claim(binding)
             for key in _create_keys(binding):
                 _record(db, key, claim)
-        if execute:
+        if mutation['format'] == REPORT:
+            claim = dict(format='amita-business-worker-report-identity/1', binding=binding)
+            _record(db, _report_key(binding), claim)
+            # The core report is entirely transactional. Keep its start with
+            # the state and result, so a rejected lease or report rolls back all.
+            db.execute('SAVEPOINT worker_report')
+            try:
+                result = _apply(db, mutation, binding, manifest)
+            except ValueError:
+                db.execute('ROLLBACK TO worker_report')
+                db.execute('RELEASE worker_report')
+                receipt = dict(observation, format=NOT_EXECUTED, source=source, outcome='not_executed')
+                _record(db, start_id, receipt)
+            else:
+                db.execute('RELEASE worker_report')
+                started = dict(observation, format=STARTED)
+                _record(db, start_id, started)
+                receipt = dict(format=COMMITTED, binding=binding, started_sha256=digest(started),
+                               outcome='committed', result=result)
+                _record(db, commit_id, receipt)
+        elif execute:
             started = dict(observation, format=STARTED)
             _record(db, start_id, started)
             db.commit()
             # Only the caller that inserted the durable start may execute.
             db.execute('BEGIN IMMEDIATE')
             _pin(db, path, activation, inode)
-            result = _apply(db, mutation, binding)
+            result = _apply(db, mutation, binding, manifest)
             receipt = dict(format=COMMITTED, binding=binding, started_sha256=digest(started), outcome='committed', result=result)
             _record(db, commit_id, receipt)
         else:

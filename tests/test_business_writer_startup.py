@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 from threading import Thread
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -23,7 +24,7 @@ from assistant_mesh.business_recovery import prepare_recovery
 from assistant_mesh.business_writer_activation import activate_ledger
 from assistant_mesh.business_writer_grant import Client, _expected
 from assistant_mesh.business_writer_handoff import assemble_transfer, sign_source, sign_target
-from assistant_mesh.business_writer_http import CREATE_FORMAT as HTTP_CREATE_FORMAT, FORMAT as HTTP_FORMAT
+from assistant_mesh.business_writer_http import CREATE_FORMAT as HTTP_CREATE_FORMAT, FORMAT as HTTP_FORMAT, REPORT_FORMAT
 from assistant_mesh.business_writer_reservation import RESERVE
 from assistant_mesh.server import API, serve
 from tests.test_business_replication import BusinessReplicationTests
@@ -267,6 +268,81 @@ class BusinessWriterStartupTests(unittest.TestCase):
 
     def fingerprint(self):
         return hashlib.sha256(self.database.read_bytes()).hexdigest()
+
+    def test_guarded_worker_report_binds_worker_epoch_and_completes_once(self):
+        def save(name, value):
+            path = self.root / name
+            path.write_text(value)
+            path.chmod(0o600)
+            return str(path)
+
+        worker = {'role': 'worker', 'node': 'original-worker'}
+        worker_token = save('report-worker', 'fixture worker ' + '0' * 32)
+        operator = save('report-operator', 'fixture operator ' + '0' * 32)
+        voters = {'voters': [dict(member=member, control_url='http://127.0.0.1:' + str(8000 + member),
+                                   token_file=operator) for member in (1, 2)]}
+        Path(self.config['voter_config']).write_text(canonical(voters))
+        policy = save('report-policy.json', canonical(self.config))
+        activation = json.loads(Path(self.config['activation']).read_text())
+        with sqlite3.connect(self.database) as db:
+            db.execute('PRAGMA recursive_triggers=ON')
+            deadline = time.time() + 60
+            db.execute('UPDATE leader SET node=?,epoch=2,deadline=?', (worker['node'], deadline))
+            db.execute("UPDATE tasks SET status='running',node=?,epoch=4,leader_epoch=2,deadline=? WHERE id='child'",
+                       (worker['node'], deadline))
+
+        def mount(update_id, epoch):
+            report = dict(format=commit.REPORT, task_id='child', update_id=update_id, epoch=epoch,
+                          node=worker['node'], checkpoint={'answer': 'Fixture result'}, result='Fixture result',
+                          status='completed', notification_mode='private')
+            reservation = dict({key: self.proposal[key] for key in ('role', 'group', 'scope')}, format=RESERVE,
+                               operation_id='op-' + update_id, mutation_sha256=digest(report),
+                               grant=self.config['sole_live_grant'])
+            source = commit.capture_worker_report_source(activation, self.proposal, reservation, report,
+                                                         local_holder='target')
+            guard = save(update_id + '.json', canonical(dict(format=REPORT_FORMAT, startup_policy=policy,
+                         report=report, reservation=reservation, original_source=source, command_member=1,
+                         owner_token_file=operator)))
+            api = API(dict(port=0, peers=[dict(worker, token_file=worker_token),
+                                         dict(role='operator', token_file=operator)],
+                           activated_ledger_guard=guard))
+            identity = dict(id=report['task_id'], update_id=update_id, epoch=epoch,
+                            operation_id=reservation['operation_id'])
+            admission = dict(status='reservation_confirmed', receipt=activation['receipt'],
+                             replica_writer_reservation=reservation['operation_id'], command_receipt=reservation,
+                             members=[1, 2], barrier=self.current['barrier'])
+            payload = dict(identity, **{key: report[key] for key in ('checkpoint', 'result', 'status')})
+            return api, identity, payload, admission
+
+        api, identity, payload, admission = mount('original-finish', 4)
+        route = '/v1/task/update'
+        with patch.object(commit, 'confirm_replica_mutation',
+                          side_effect=[TimeoutError(), admission]) as confirm:
+            with self.assertRaises(PermissionError):
+                api.dispatch('POST', route, payload, dict(worker, node='foreign-worker'))
+            with self.assertRaises(PermissionError):
+                api.dispatch('POST', route, payload, {'role': 'operator'})
+            with self.assertRaises(ValueError):
+                api.dispatch('POST', route, dict(payload, result='altered'), worker)
+            self.assertEqual('unknown', api.dispatch('POST', route, payload, worker)['status'])
+            with sqlite3.connect(self.database) as db:
+                self.assertEqual(('running', None), db.execute("SELECT status,result FROM tasks WHERE id='child'").fetchone())
+            committed = api.dispatch('POST', route, payload, worker)
+            self.assertEqual('committed', committed['status'])
+            self.assertEqual(dict(ok=True, id='child', node=worker['node'], epoch=4, update_id='original-finish'),
+                             committed['receipt']['result'])
+            self.assertEqual(committed, api.dispatch('POST', route, payload, worker))
+            self.assertEqual(committed, api.dispatch('POST', '/v1/task/status', identity, {'role': 'operator'}))
+            self.assertEqual(2, confirm.call_count)
+        with sqlite3.connect(self.database) as db:
+            self.assertEqual(('completed', 'Fixture result'),
+                             db.execute("SELECT status,result FROM tasks WHERE id='child'").fetchone())
+
+        stale, stale_id, stale_body, stale_admission = mount('stale-report', 3)
+        with patch.object(commit, 'confirm_replica_mutation', return_value=stale_admission):
+            excluded = stale.dispatch('POST', route, stale_body, worker)
+        self.assertEqual('not_executed', excluded['status'])
+        self.assertEqual(excluded, stale.dispatch('POST', '/v1/task/status', stale_id, worker))
 
     def test_guarded_operator_creates_the_original_root_task(self):
         def save(name, value):
