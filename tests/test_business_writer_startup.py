@@ -27,6 +27,7 @@ from assistant_mesh.business_writer_grant import Client, _expected
 from assistant_mesh.business_writer_handoff import assemble_transfer, sign_source, sign_target
 from assistant_mesh.business_writer_http import CREATE_FORMAT as HTTP_CREATE_FORMAT, FORMAT as HTTP_FORMAT, REPORT_FORMAT
 from assistant_mesh.business_writer_reservation import RESERVE
+from assistant_mesh.business_writer_task_admission import INTAKE_FORMAT
 from assistant_mesh.server import API, serve
 from assistant_mesh.worker_claim_receipts import CLAIM, RECEIPT, exact_claim_id, record_receipt
 from tests.test_business_replication import BusinessReplicationTests
@@ -515,6 +516,80 @@ class BusinessWriterStartupTests(unittest.TestCase):
             excluded = stale.dispatch('POST', route, stale_body, worker)
         self.assertEqual('not_executed', excluded['status'])
         self.assertEqual(excluded, stale.dispatch('POST', '/v1/task/status', stale_id, worker))
+
+    def test_enrolled_operator_intake_persists_each_original_task_before_reservation(self):
+        def save(name, value):
+            path = self.root / name
+            path.write_text(value)
+            path.chmod(0o600)
+            return str(path)
+
+        operator = save('intake-operator', 'fixture operator ' + '0' * 32)
+        owner = save('intake-voters-owner', 'fixture voter owner ' + '0' * 32)
+        viewers = {'role': 'viewer'}
+        peer = {'role': 'operator'}
+        voters = {'voters': [dict(member=member, control_url='http://127.0.0.1:' + str(8000 + member),
+                                   token_file=operator) for member in (1, 2)]}
+        Path(self.config['voter_config']).write_text(canonical(voters))
+        activation = json.loads(Path(self.config['activation']).read_text())
+        policy = save('intake-startup.json', canonical(self.config))
+        directory = self.root / 'intents'
+        directory.mkdir(mode=0o700)
+        stat = self.database.stat()
+        ledger_file = dict(device=stat.st_dev, inode=stat.st_ino, activation_sha256=digest(activation))
+        guard = save('intake-guard.json', canonical(dict(format=INTAKE_FORMAT, startup_policy=policy, command_member=1,
+                     owner_token_file=owner, intent_directory=str(directory), ledger_file=ledger_file)))
+        config = dict(port=0, peers=[dict(peer, token_file=operator)], activated_ledger_guard=guard,
+                      database=str(self.database))
+        identity = dict(id='new-on-active-receiver', operation_id='original-intake-op', request_id='original-intake-request')
+        payload = dict(identity, input='Private exact owner task', required=['leader'], context={})
+        unknown = dict(identity, format=HTTP_CREATE_FORMAT, status='unknown')
+        path = directory / (digest(identity['operation_id']) + '.json')
+        confirms = []
+
+        def reserve(transfer, reservation, configured_voters, **options):
+            self.assertEqual(self.proposal, transfer)
+            self.assertEqual(voters, configured_voters)
+            self.assertEqual(1, options['command_member'])
+            self.assertEqual(0o600, path.stat().st_mode & 0o777)
+            intent = json.loads(path.read_text())
+            self.assertEqual(identity, intent['identity'])
+            self.assertEqual(reservation, intent['reservation'])
+            confirms.append(reservation)
+            if len(confirms) == 1:
+                raise ValueError('business_writer_mutation_unconfirmed:' + identity['operation_id'])
+            return dict(receipt=activation['receipt'], status='reservation_confirmed', members=[1, 2],
+                        command_receipt=reservation, barrier=self.current['barrier'],
+                        replica_writer_reservation=identity['operation_id'])
+
+        with patch.object(commit, 'confirm_replica_mutation', side_effect=reserve):
+            api = API(config)
+            self.assertEqual(unknown, api.dispatch('POST', '/v1/task/status', identity, peer))
+            with self.assertRaises(PermissionError):
+                api.dispatch('POST', '/v1/tasks', payload, viewers)
+            self.assertFalse(path.exists())
+            self.assertEqual(dict(unknown, reason='majority_reservation_unconfirmed'),
+                             api.dispatch('POST', '/v1/tasks', payload, peer))
+            api = API(config)
+            with self.assertRaisesRegex(ValueError, 'original_intent_changed'):
+                api.dispatch('POST', '/v1/tasks', dict(payload, input='Different content'), peer)
+            with patch('assistant_mesh.business_writer_http.confirm_replica_mutation',
+                       return_value=dict(receipt=activation['receipt'], status='settlement_confirmed',
+                                         command_receipt={'fixture': 'confirmed'})) as settle:
+                result = api.dispatch('POST', '/v1/tasks', payload, peer)
+            self.assertEqual(('committed', 'settled'), (result['status'], result['settlement']))
+            self.assertEqual(result['evidence_sha256'], settle.call_args.args[1]['evidence_sha256'])
+            self.assertEqual(result['receipt'], api.dispatch('POST', '/v1/task/status', identity, peer)['receipt'])
+            self.assertEqual(confirms[0], confirms[1])
+
+        moved = self.database.with_name('original-live.db')
+        self.database.rename(moved)
+        shutil.copy2(moved, self.database)
+        with self.assertRaisesRegex(ValueError, 'original_ledger_required'):
+            API(config)
+        remote = dict(payload, id='new-after-copy', operation_id='new-op-after-copy', request_id='new-receipt')
+        with self.assertRaisesRegex(ValueError, 'original_ledger_required'):
+            api.dispatch('POST', '/v1/tasks', remote, peer)
 
     def test_guarded_operator_creates_the_original_root_task(self):
         def save(name, value):

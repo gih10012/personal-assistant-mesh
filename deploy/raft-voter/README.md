@@ -434,6 +434,26 @@ The receiver selects claims by `claim_id` and other mutations by
 complete original request. A claimed task may report after settling its
 claim reservation and obtaining the report's separate reservation.
 
+### Accept new operator root tasks
+
+Add an `amita-business-writer-http-task-intake/1` policy when the same
+activated ledger should accept new root tasks without preparing each guard by
+hand. Its fields are `format`, `startup_policy`, `command_member`,
+`owner_token_file`, `intent_directory`, and `ledger_file`. The directory must
+be an existing owner-only directory outside Git. The ledger file pin contains
+the original activation JSON's canonical `activation_sha256` and the
+activated file's `device` and `inode`. Preserve the intent directory and
+ledger together when maintaining this holder.
+
+Using the existing guarded `task-create` CLI or authenticated
+`POST /v1/tasks`, supply the original task ID, request ID, operation ID,
+input, requirements and context. The server persists the exact request and
+writer file pin before contacting voters. After a terminal result, it tries
+to settle from the saved receipt. A lost acknowledgement is reconciled with
+the same IDs through `/v1/task/status` and, if settlement remains unknown,
+`/v1/task/settle`. This policy creates pending roots in the activated
+ledger. Workers and public entry processes need their own qualified routes.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.

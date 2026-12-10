@@ -72,7 +72,7 @@ def _reserved_task_command(args, parser, config):
                 value = _reserved_task_reply(client.request('/v1/task/control', dict(identity, command='pause')),
                                              identity, format)
             elif args.command == 'task-create':
-                value = _reserved_task_reply(client.request('/v1/tasks', dict(identity, **content)),
+                value = _reserved_task_reply(client.request('/v1/tasks', dict(identity, **content), timeout=35),
                                              identity, format, mutation_sha256)
     except HTTPError:
         raise

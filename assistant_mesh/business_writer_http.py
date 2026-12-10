@@ -32,8 +32,26 @@ def reject_unfenced_database(database):
                 raise ValueError('business_writer_activated_guard_required')
 
 
+def task_authority(config, guard):
+    startup = private_json(_path(guard['startup_policy']))
+    paths = _configuration(startup)
+    transfer, activation, _ = _evidence(paths)
+    _proof(startup, transfer, activation, activation)
+    holder = startup['holder']
+    if (Path(activation['database']) != paths['database']
+            or ('database' in config and Path(config['database']) != paths['database'])
+            or config.get('node_id', holder) != holder):
+        raise ValueError('business_writer_http_ledger_binding_conflict')
+    voters = private_json(paths['voter_config'])
+    member = guard['command_member']
+    if type(member) is not int or member not in _client_set(voters):
+        raise ValueError('business_writer_command_member_invalid')
+    return activation, transfer, holder, dict(voters=voters, command_member=member,
+                                               owner_token_file=_path(guard['owner_token_file']))
+
+
 class ActivatedTaskMutation:
-    def __init__(self, config, guard=None):
+    def __init__(self, config, guard=None, *, authority=None):
         if guard is None:
             guard = private_json(_path(config['activated_ledger_guard']))
         common = {'format', 'startup_policy', 'reservation', 'original_source', 'command_member', 'owner_token_file'}
@@ -43,24 +61,8 @@ class ActivatedTaskMutation:
         if (mode_field is None or set(guard) != common | {mode_field}
                 or not isinstance(guard['original_source'], dict)):
             raise ValueError('business_writer_http_guard_invalid')
-        startup = private_json(_path(guard['startup_policy']))
-        paths = _configuration(startup)
-        transfer, activation, _ = _evidence(paths)
-        # Validate the saved activation against the signed transfer before the
-        # pinned SQLite read below compares it with the ledger's activation.
-        _proof(startup, transfer, activation, activation)
-        holder = startup['holder']
-        if (Path(activation['database']) != paths['database']
-                or ('database' in config and Path(config['database']) != paths['database'])
-                or config.get('node_id', holder) != holder):
-            raise ValueError('business_writer_http_ledger_binding_conflict')
-        voters = private_json(paths['voter_config'])
-        member = guard['command_member']
-        if type(member) is not int or member not in _client_set(voters):
-            raise ValueError('business_writer_command_member_invalid')
+        activation, transfer, holder, self.admission = authority or task_authority(config, guard)
         self.source = dict(local_holder=holder, original_source=guard['original_source'])
-        self.admission = dict(voters=voters, command_member=member,
-                              owner_token_file=_path(guard['owner_token_file']))
         self.worker = None
         if self.format == REPORT_FORMAT:
             report = _worker_report(guard['report'])
@@ -150,8 +152,11 @@ class ActivatedLedgerGuards:
     """Route predeclared writes on one activated ledger by original identity."""
 
     def __init__(self, config):
+        from .business_writer_task_admission import ActivatedTaskAdmission, INTAKE_FORMAT, INTAKE_ROUTES
         from .business_writer_worker_claim import ActivatedWorkerClaim, CLAIM, HTTP_FORMAT, RECEIPT, SETTLE_ROUTE
         self.claim_routes = (CLAIM, RECEIPT, SETTLE_ROUTE)
+        self.intake_routes = INTAKE_ROUTES
+        self.intake = None
         self.claims = {}
         self.tasks = {}
         policy = config['activated_ledger_guard']
@@ -164,6 +169,16 @@ class ActivatedLedgerGuards:
             guard = private_json(_path(path))
             if not isinstance(guard, dict):
                 raise ValueError('business_writer_http_guard_invalid')
+            if guard.get('format') == INTAKE_FORMAT:
+                if self.intake is not None:
+                    raise ValueError('business_writer_http_guard_binding_conflict')
+                self.intake = ActivatedTaskAdmission(config, guard)
+                activation, transfer = self.intake.authority[:2]
+                binding = (activation, transfer)
+                if original is not None and binding != original:
+                    raise ValueError('business_writer_http_guard_binding_conflict')
+                original = binding
+                continue
             if guard.get('format') == HTTP_FORMAT:
                 mount = ActivatedWorkerClaim(config, guard)
                 mounts, key = self.claims, mount.identity['claim_id']
@@ -192,5 +207,7 @@ class ActivatedLedgerGuards:
         else:
             raise PermissionError('business_writer_http_route_not_authorized')
         if not isinstance(key, str) or key not in mounts:
+            if self.intake is not None and path in self.intake_routes and 'request_id' in payload:
+                return self.intake.dispatch(method, path, payload, peer)
             raise PermissionError('business_writer_http_original_operation_required')
         return mounts[key].dispatch(method, path, payload, peer)
