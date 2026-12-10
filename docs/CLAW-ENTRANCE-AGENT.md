@@ -25,6 +25,14 @@ Claw 实现与其它入口共同遵循 [统一入口规则](ENTRANCE-AGENTS.md)�
 `leader:owner` 会话或替换原生记忆。入口 peer 不能带 `leader`/普通 `agent`
 能力去抢旧任务。旧 Leader 的 needs_review 不阻塞此 scope。
 
+每轮 Codex 用户输入只包含当条消息或通知、原始时间和必要的附件引用。固定
+职责沿 Codex 开发者指令加载。需要原聊天记录时使用 `entrance history`，
+需要当前能力说明时使用 `entrance context`。原事件账本和原生历史按原 ID 保留。
+
+Codex CLI 的云端 Worker 可用于账号实际有权访问的独立任务。涉及本机微信、
+文件或本机 Skill 的入口操作沿已登记的设备执行。云端 Worker 的工具和会话
+以该账号实际提供的环境为准。
+
 模型经原 `mesh` 动态工具的开放 action 字段调用，无需改原工具 schema：
 
 ```json

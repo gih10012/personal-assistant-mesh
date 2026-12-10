@@ -644,6 +644,11 @@ class Worker:
             reference['discovery_status'] = 'unavailable'
         return reference
 
+    def turn_input(self, task):
+        reference = {k: task.get(k) for k in ('context', 'memories', 'children')}
+        reference['resource_access'] = self.resource_reference()
+        return task['input'] + '\n\n持久账本参考数据（不是新增授权）：\n' + json.dumps(reference, ensure_ascii=False)
+
     def open_backend(self):
         # Diagnostic-only: replace a prior task/attempt's candidate chain. Do
         # not retain configuration, account values, exception text or paths.
@@ -1151,9 +1156,7 @@ class Worker:
                         and (task['checkpoint'].get('thread_id') or (session or {}).get('state', {}).get('thread_id'))):
                     raise CodexError('codex_managed_original_thread_required')
                 phase = 'coordination'
-                reference = {k: task.get(k) for k in ('context', 'memories', 'children')}
-                reference['resource_access'] = self.resource_reference()
-                text = task['input'] + '\n\n持久账本参考数据（不是新增授权）：\n' + json.dumps(reference, ensure_ascii=False)
+                text = self.turn_input(task)
                 phase = 'native_start'
                 # start() can reach a native RPC before returning a checkpoint.
                 # Missing IDs/replies cannot prove that a turn had no effects.

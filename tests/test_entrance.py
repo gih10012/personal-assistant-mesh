@@ -1,5 +1,6 @@
 """New entrance on exact incumbent 3198 Store, real SQLite, synthetic IO only."""
 import base64
+from contextlib import nullcontext
 import gzip
 import hashlib
 import importlib.util
@@ -91,6 +92,32 @@ class EntranceTests(unittest.TestCase):
         self.finish(task)
         self.assertEqual(before, self.rows('tasks')[0])
         self.assertEqual([], self.rows('outbox'))
+
+    def test_native_resume_gets_the_current_message_without_the_role_or_ledger_dump(self):
+        self.receive(self.message(text='只看这条新消息'))
+        task = self.store.claim('entry')
+        original = task['input']
+        task['memories'] = [{'text': '旧记忆不应作为新输入'}]
+        task['children'] = [{'result': '旧任务不应作为新输入'}]
+        task['sessions'] = {'codex': {'harness': 'codex', 'node': 'entry',
+                            'state': {'thread_id': THREAD, 'codex_auth_home': '/private/auth'}}}
+        cfg = {'node_id': 'entry', 'entrance': POLICY, 'capabilities': [self.policy['capability']],
+               'codex': {'auth_home': '/private/auth', 'strict_auth_home': True,
+                         'workspace': str(self.root), 'model': 'gpt-6-luna'}}
+        client = mock.Mock()
+        client.request.side_effect = lambda route, _body: {'task': task} if route == '/v1/claim' else {'ok': True}
+        worker = EntranceWorker(cfg, client=client)
+        worker.harness = 'codex'
+        agent = mock.Mock(auth_home='/private/auth', managed=None, native_lifecycle=None)
+        agent.start.return_value = {'thread_id': THREAD, 'turn_id': 'original-next-turn'}
+        agent.goal.return_value = None
+        agent.finish.return_value = 'synthetic reply'
+        with mock.patch.object(worker, 'open_backend', return_value=nullcontext(agent)), \
+                mock.patch.object(worker, 'tick'), mock.patch('assistant_mesh.sessions.save'):
+            self.assertTrue(worker.run_once())
+        agent.start.assert_called_once_with('[微信 · 原始时间 2026-10-16T22:50:00.000Z]\n只看这条新消息',
+                                            task['sessions']['codex']['state'])
+        self.assertEqual(original, task['input'])
 
     def test_duplicate_original_input_and_old_outbox_are_never_backfilled_or_recovered(self):
         identity = self.receive()
