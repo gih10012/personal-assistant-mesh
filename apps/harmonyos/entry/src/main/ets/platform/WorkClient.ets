@@ -78,7 +78,7 @@ export class WorkClient implements WorkHost {
     this.engine = new WorkEngine(snapshot, this);
     await this.save(snapshot); this.publish();
     this.timer = setInterval(() => { this.tick(); }, 10000);
-    if (snapshot.config !== null) { scheduleUpdates(this.context, true).catch((): void => {}); }
+    if (snapshot.config !== null) { scheduleUpdates(this.context).catch((): void => {}); }
   }
   async save(snapshot: WorkSnapshot): Promise<void> {
     saveWorkJournal(this.context, false, snapshot);
@@ -141,7 +141,7 @@ export class WorkClient implements WorkHost {
       await this.save((this.engine as WorkEngine).snapshot);
       this.connected = false; this.state.error = ''; this.publish();
     } finally { this.busy = false; }
-    scheduleUpdates(this.context, true).catch((): void => {});
+    scheduleUpdates(this.context).catch((): void => {});
     await this.tick();
   }
   setForeground(value: boolean): void {

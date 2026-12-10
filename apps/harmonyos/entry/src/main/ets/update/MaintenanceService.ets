@@ -7,8 +7,6 @@ import { UpdateCoordinator } from './UpdateCoordinator';
 import { UpdateDB, UpdateState } from './UpdateDB';
 import { UpdateFiles } from './UpdateFiles';
 import { verifyEnvelope } from './UpdateCrypto';
-import { SelfMaintenanceClient } from '../selfmaintenance/SelfMaintenanceClient';
-import { workspaceScheduled } from '../platform/WorkspaceWorkJournal';
 
 // UIAbility façade. Only trusted owner bootstrap import can set/replace a route.
 export class MaintenanceService {
@@ -41,8 +39,7 @@ export class MaintenanceService {
       requireUpdate(this.foreground(), 'update_foreground_required');
       await db.configure(JSON.stringify(value), owner);
     } finally { if (owner.length > 0) { await db.release(owner); } await db.close(); }
-    await scheduleUpdates(this.context, value.enabled || workspaceScheduled(this.context) ||
-      await new SelfMaintenanceClient(this.context).isEnabled());
+    await this.restoreSchedule();
   }
   async setEnabled(enabled: boolean): Promise<void> {
     const db: UpdateDB = await UpdateDB.open(this.context);
@@ -88,16 +85,7 @@ export class MaintenanceService {
       await new UpdateCoordinator(this.context).activateIfComplete(db, owner, state.pending, manifest, new UpdateFiles(this.context));
     } finally { if (owner.length > 0) { await db.release(owner); } await db.close(); }
   }
-  async restoreSchedule(): Promise<void> {
-    const db: UpdateDB = await UpdateDB.open(this.context);
-    let enabled: boolean = false;
-    try {
-      const raw: string = (await db.state()).trust;
-      if (raw.length > 0) { enabled = (JSON.parse(raw) as UpdateTrust).enabled; }
-    } finally { await db.close(); }
-    await scheduleUpdates(this.context, enabled || workspaceScheduled(this.context) ||
-      await new SelfMaintenanceClient(this.context).isEnabled());
-  }
+  restoreSchedule(): Promise<void> { return scheduleUpdates(this.context); }
   async status(): Promise<UpdateStatus> {
     const db: UpdateDB = await UpdateDB.open(this.context);
     try {
