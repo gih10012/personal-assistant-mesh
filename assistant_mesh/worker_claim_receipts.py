@@ -55,6 +55,20 @@ def read_receipt(db, node, claim_id):
     return dict(row) if row is not None else None
 
 
+def _reconciliation_phase(store, db, node, receipt):
+    if receipt is None:
+        return 'unconfirmed'
+    task_id, epoch = receipt['task_id'], receipt['task_epoch']
+    if task_id is None and epoch is None:
+        return 'empty'
+    if not isinstance(task_id, str) or type(epoch) is not int or epoch < 1:
+        return 'unconfirmed'
+    task = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+    if task is None or store._task_is_live(db, task, node, epoch):
+        return 'unconfirmed'
+    return 'assignment_fenced'
+
+
 def record_receipt(db, node, claim_id, task, now):
     task_id, epoch = (task['id'], task['epoch']) if task is not None else (None, None)
     if task is not None and (not isinstance(task_id, str) or type(epoch) is not int or epoch < 1):
@@ -123,7 +137,13 @@ def install_dispatch(api):
         identity = payload['claim_id']
         issued_at, task_digest = parse_claim(identity)
         exact = route == CLAIM and task_digest is not None
-        if set(payload) != ({'claim_id', 'task_id'} if exact else {'claim_id'}):
+        reconcile = route == RECEIPT and payload.get('reconcile') is True
+        arguments = {'claim_id'}
+        if exact:
+            arguments.add('task_id')
+        if reconcile:
+            arguments.add('reconcile')
+        if set(payload) != arguments:
             raise ValueError('worker_claim_arguments_invalid')
         task_id = payload.get('task_id')
         if exact and _task_digest(task_id) != task_digest:
@@ -133,7 +153,10 @@ def install_dispatch(api):
         with maintenance.locks[node], original_transaction() as db:
             old = read_receipt(db, node, identity)
             if old is not None or route == RECEIPT:
-                return {'format': FORMAT, 'receipt': old, 'task': None, 'replayed': old is not None}
+                response = {'format': FORMAT, 'receipt': old, 'task': None, 'replayed': old is not None}
+                if reconcile:
+                    response.update(claim_id=identity, phase=_reconciliation_phase(store, db, node, old))
+                return response
             now = store.clock()
             if abs(now - issued_at) > NEW_ID_WINDOW:
                 raise Conflict('worker_claim_admission_expired')

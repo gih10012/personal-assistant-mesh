@@ -121,6 +121,60 @@ class WorkerMaintenanceTests(unittest.TestCase):
         with self.store.transaction() as db:
             self.assertEqual('pending', db.execute('SELECT status FROM tasks WHERE id=?', (replacement,)).fetchone()[0])
 
+    def test_reconcile_only_reports_the_same_workers_durable_receipt(self):
+        self.now = 1795120000
+        self.store.heartbeat(self.a['node'], ['a'])
+        claims.install_dispatch(self.api)
+        maintenance.attach(self.api)
+        post = self.api.dispatch
+        claim = {'claim_id': 'c1-{}-{}'.format(self.now, '1' * 32)}
+        reconcile = dict(claim, reconcile=True)
+        recorded = post('POST', claims.CLAIM, claim, self.a)['receipt']
+        standard = {'format': claims.FORMAT, 'receipt': recorded, 'task': None, 'replayed': True}
+        self.assertEqual(standard, post('POST', claims.RECEIPT, claim, self.a))
+
+        self.now += claims.NEW_ID_WINDOW + 1
+        self.assertEqual(dict(standard, **claim, phase='empty'), post('POST', claims.RECEIPT, reconcile, self.a))
+        self.assertEqual(dict(standard, **claim, phase='unconfirmed', receipt=None, replayed=False),
+                         post('POST', claims.RECEIPT, reconcile, self.b))
+        unknown = {'claim_id': 'c1-{}-{}'.format(self.now - claims.NEW_ID_WINDOW - 1, '2' * 32),
+                   'reconcile': True}
+        self.assertEqual(dict(standard, claim_id=unknown['claim_id'], phase='unconfirmed', receipt=None, replayed=False),
+                         post('POST', claims.RECEIPT, unknown, self.a))
+        with self.assertRaises(PermissionError):
+            post('POST', claims.RECEIPT, reconcile, self.operator)
+        for invalid in (dict(claim, reconcile=1), dict(claim, reconcile=False), dict(reconcile, task_id='other')):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'arguments_invalid'):
+                post('POST', claims.RECEIPT, invalid, self.a)
+        with self.assertRaisesRegex(ValueError, 'arguments_invalid'):
+            post('POST', claims.CLAIM, reconcile, self.a)
+        self.assertEqual([('POST', '/v1/claim', self.a['node'])], self.calls)
+
+    def test_reconcile_fences_the_original_assignment_after_its_lease_ends(self):
+        self.now = 1795120000
+        self.store.heartbeat(self.a['node'], ['a'])
+        task_id = self.task('original-assignment')
+        claims.install_dispatch(self.api)
+        maintenance.attach(self.api)
+        post = self.api.dispatch
+        claim = {'claim_id': 'c1-{}-{}'.format(self.now, '1' * 32)}
+        reconcile = dict(claim, reconcile=True)
+        assigned = post('POST', claims.CLAIM, claim, self.a)
+        original = {'format': claims.FORMAT, 'receipt': assigned['receipt'], 'task': None,
+                    'replayed': True, 'claim_id': claim['claim_id']}
+        self.assertEqual(dict(original, phase='unconfirmed'), post('POST', claims.RECEIPT, reconcile, self.a))
+        self.now = assigned['task']['deadline']
+        self.assertEqual(dict(original, phase='assignment_fenced'), post('POST', claims.RECEIPT, reconcile, self.a))
+        self.assertEqual([('POST', '/v1/claim', self.a['node'])], self.calls)
+
+        self.store.heartbeat(self.a['node'], ['a'])
+        renewed = self.store.claim(self.a['node'])
+        self.assertEqual((task_id, assigned['task']['epoch'] + 1), (renewed['id'], renewed['epoch']))
+        self.assertEqual(dict(original, phase='assignment_fenced'), post('POST', claims.RECEIPT, reconcile, self.a))
+        with self.store.transaction() as db:
+            db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
+        self.assertEqual(dict(original, phase='unconfirmed'), post('POST', claims.RECEIPT, reconcile, self.a))
+
     def test_exact_claim_preserves_queue_and_recovers_original_receipt(self):
         self.now = 1795120000
         # Match the receiver composition that binds atomic claim onto the
@@ -155,6 +209,8 @@ class WorkerMaintenanceTests(unittest.TestCase):
         self.post('acquire', operation='hold', control='hold-acquire', ttl=60)
         held = post('POST', claims.CLAIM, {'claim_id': held_identity, 'task_id': oldest}, self.a)
         self.assertIsNone(held['task'])
+        reconciled = post('POST', claims.RECEIPT, {'claim_id': held_identity, 'reconcile': True}, self.a)
+        self.assertEqual((held_identity, 'empty'), (reconciled['claim_id'], reconciled['phase']))
         self.post('release', operation='hold', control='hold-release')
 
         # Ignore the successful POST response, as when a reply is lost.
