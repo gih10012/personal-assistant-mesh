@@ -23,16 +23,30 @@ export function scheduleUpdates(context: common.Context): Promise<void> {
   reconciliation = result.catch((): void => {});
   return result;
 }
-async function registered(job: workScheduler.WorkInfo): Promise<boolean> {
+// These diagnostics only apply to the registered outcome. An absent optional
+// field cannot erase a confirmed identity or justify replacing a running job.
+function parameterCode(work: workScheduler.WorkInfo, job: workScheduler.WorkInfo): number {
+  if ((work.isPersisted !== undefined && work.isPersisted !== job.isPersisted) ||
+      (work.isRepeat !== undefined && work.isRepeat !== job.isRepeat) ||
+      (work.repeatCycleTime !== undefined && work.repeatCycleTime !== job.repeatCycleTime) ||
+      (work.networkType !== undefined && work.networkType !== job.networkType) ||
+      (work.batteryStatus !== undefined && work.batteryStatus !== job.batteryStatus) ||
+      (work.storageRequest !== undefined && work.storageRequest !== job.storageRequest)) { return -3; }
+  if (work.isPersisted === undefined || work.isRepeat === undefined || work.repeatCycleTime === undefined ||
+      work.networkType === undefined || work.batteryStatus === undefined || work.storageRequest === undefined) { return -2; }
+  return 0;
+}
+
+async function registered(job: workScheduler.WorkInfo): Promise<workScheduler.WorkInfo | null> {
   const works: workScheduler.WorkInfo[] = await workScheduler.obtainAllWorks();
   for (const work of works) {
     if (work.workId !== job.workId) { continue; }
     if (work.bundleName !== job.bundleName || work.abilityName !== job.abilityName) {
       throw new Error('update_system_schedule_identity_mismatch');
     }
-    return true;
+    return work;
   }
-  return false;
+  return null;
 }
 
 async function reconcile(context: common.Context): Promise<void> {
@@ -47,12 +61,15 @@ async function reconcile(context: common.Context): Promise<void> {
     const enrolled: boolean = workspaceScheduled(context);
     const enabled: boolean = updates || enrolled || await new SelfMaintenanceClient(context).isEnabled();
     const job = updateWork();
-    if (enabled !== await registered(job)) {
+    let actual = await registered(job);
+    if (enabled !== (actual !== null)) {
       if (enabled) { workScheduler.startWork(job); }
       else { workScheduler.stopWork(job, true); }
-      if (enabled !== await registered(job)) { throw new Error('update_system_schedule_readback_failed'); }
+      actual = await registered(job);
+      if (enabled !== (actual !== null)) { throw new Error('update_system_schedule_readback_failed'); }
     }
     await db.scheduled(enabled);
+    if (actual !== null) { code = parameterCode(actual, job); }
     outcome = enabled ? 'registered' : 'disabled';
   } catch (error) {
     code = maintenanceErrorCode(error as Error);

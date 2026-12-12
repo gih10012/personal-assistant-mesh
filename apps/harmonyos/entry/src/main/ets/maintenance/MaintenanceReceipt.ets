@@ -60,17 +60,29 @@ export class MaintenanceReceipt {
     if (this.stopped || Date.now() >= deadline) { return; }
     const signed = await new TrustedRuntimeConfig(this.context).load(original);
     const config = signed === null ? original : signed.work;
-    await this.send(config, args, deadline);
-    if (journal === null) { return; }
-    await journal.confirmReport(binding, payload);
-    // A previous callback may have stopped or lost its reply. Preserve the
-    // original session, timestamps and package version even after an upgrade.
-    if (phase === 'callback_start') { return; }
-    for (const pending of await journal.pendingReports(binding)) {
+    try {
+      await this.send(config, args, deadline);
+      if (journal !== null) { await journal.confirmReport(binding, payload); }
+    } finally {
+      // A rejected current observation must not prevent recovery of an older callback.
+      if (journal !== null && phase !== 'callback_start' && !this.stopped && Date.now() < deadline) {
+        await this.recover(journal, binding, payload, config, deadline);
+      }
+    }
+  }
+
+  private async recover(journal: MaintenanceJournal, binding: string, current: string,
+    config: WorkConfig, deadline: number): Promise<void> {
+    for (const pending of await journal.pendingReports(binding, current)) {
       if (this.stopped || Date.now() >= deadline) { return; }
-      const event = JSON.parse(pending) as ScheduledReport;
-      await this.send(config, event, deadline);
-      await journal.confirmReport(binding, pending);
+      try {
+        // Advance before HTTP so that even a timeout consuming the entire
+        // remaining window cannot monopolize subsequent windows.
+        await journal.advanceReport(binding, pending);
+        const event = JSON.parse(pending) as ScheduledReport;
+        await this.send(config, event, deadline);
+        await journal.confirmReport(binding, pending);
+      } catch (_) { /* Keep this original payload for another window. */ }
     }
   }
 

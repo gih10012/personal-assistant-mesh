@@ -17,6 +17,9 @@ OUTCOMES = frozenset(('check_finished', 'pending_foreground', 'unconfirmed_old_d
 FIELDS = {'session_id', 'run_id', 'started_at_ms', 'finished_at_ms', 'native_version_code',
           'data_version', 'outcome'}
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+# Only these client builds encode parameter readback in a successful registration.
+PARAMETER_READBACK_BUILDS = frozenset((1000021,))
+PARAMETER_READBACK = {0: 'matched', -2: 'incomplete', -3: 'mismatch'}
 PHASES = {
     'registration': {'registered', 'disabled', 'registration_unconfirmed'},
     'callback_start': {'started'},
@@ -105,5 +108,11 @@ def observe(service, value):
     for phase in ('registration', 'callback_start'):
         matches = [row for row in history if row['report']['phase'] == phase]
         if matches:
-            result[phase] = max(matches, key=lambda row: row['report']['started_at_ms'])
+            latest = max(matches, key=lambda row: row['report']['started_at_ms'])
+            report = latest['report']
+            if (phase == 'registration' and report['outcome'] == 'registered'
+                    and report['native_version_code'] in PARAMETER_READBACK_BUILDS
+                    and report.get('error_code') in PARAMETER_READBACK):
+                latest = dict(latest, parameters_status=PARAMETER_READBACK[report['error_code']])
+            result[phase] = latest
     return result

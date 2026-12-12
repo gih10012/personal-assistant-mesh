@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { requireValue } from '../entry/src/main/ets/core/Protocol.ts';
 
 registerHooks({ resolve(specifier, context, next) {
@@ -161,7 +162,10 @@ test('failed and stopped callbacks recover only their original observations on t
   const journal = {
     async begin() {}, async finish() {}, async close() {},
     async queueReport(binding, payload) { pending.set(payload, binding); },
-    async pendingReports(binding) { return [...pending.keys()].filter(payload => pending.get(payload) === binding); },
+    async pendingReports(binding, current) {
+      return [...pending.keys()].filter(payload => pending.get(payload) === binding && payload !== current);
+    },
+    async advanceReport() {},
     async confirmReport(binding, payload) { assert.equal(pending.get(payload), binding); pending.delete(payload); }
   };
   const MaintenanceJournal = { async open() { return journal; } };
@@ -211,4 +215,49 @@ test('failed and stopped callbacks recover only their original observations on t
   assert.equal(sent.at(-1).report.run_id, sent[2].report.run_id);
   assert.equal(sent.at(-1).report.native_version_code, 100);
   assert.ok(sent.every(x => x.node === 'device' && x.action === 'mesh_phone_maintenance_observe'));
+});
+
+test('two failed reports rotate across windows without changing or blocking the next original', async () => {
+  const disk = new DatabaseSync(':memory:');
+  const db = {
+    async executeSql(sql, values = []) { disk.prepare(sql).run(...values); },
+    async querySql(sql, values) {
+      const rows = disk.prepare(sql).all(...values);
+      let i = -1;
+      return { goToNextRow: () => ++i < rows.length, getString: n => Object.values(rows[i])[n], close() {} };
+    },
+    async close() {}
+  };
+  const Journal = load('maintenance/MaintenanceJournal.ets', 'MaintenanceJournal', {
+    relationalStore: { SecurityLevel: { S2: 2 }, async getRdbStore() { return db; } }
+  });
+  const Receipt = load('maintenance/MaintenanceReceipt.ets', 'MaintenanceReceipt', {
+    PhoneWorkTransport: class {}, NodeCredentialStore: class {}
+  });
+  const originals = ['first', 'second', 'third'].map(run_id =>
+    JSON.stringify({ run_id, phase: 'callback_start', native_version_code: 1000020, session_id: 'original' }));
+  const sent = [];
+  const retry = new Receipt({});
+  retry.send = async (_, event) => {
+    sent.push(JSON.stringify(event));
+    if (event.run_id !== 'third') { throw new Error('unconfirmed'); }
+  };
+  try {
+    // Simulate the previous schema with pending reports already stored.
+    disk.exec('CREATE TABLE maintenance_reports (binding TEXT NOT NULL, payload TEXT PRIMARY KEY, created INTEGER NOT NULL)');
+    for (const payload of originals) {
+      disk.prepare('INSERT INTO maintenance_reports VALUES(?,?,?)').run('device', payload, Date.now());
+    }
+    const journal = await Journal.open({});
+    await journal.queueReport('device', 'current');
+    await journal.queueReport('other', 'foreign');
+    await retry.recover(journal, 'device', 'current', {}, Date.now() + 10000);
+    assert.deepEqual(sent, originals.slice(0, 2));
+    await journal.close();
+    const reopened = await Journal.open({});
+    await retry.recover(reopened, 'device', 'current', {}, Date.now() + 10000);
+    assert.deepEqual(sent, [...originals, originals[0]]);
+    assert.deepEqual(disk.prepare('SELECT payload FROM maintenance_reports ORDER BY rowid').all().map(x => x.payload),
+      [...originals.slice(0, 2), 'current', 'foreign']);
+  } finally { disk.close(); }
 });

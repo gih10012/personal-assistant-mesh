@@ -36,6 +36,8 @@ export class MaintenanceJournal {
     await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_result_checks (receipt TEXT PRIMARY KEY, attempted INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0)');
     await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_screen_probes (operation_id TEXT PRIMARY KEY, binding TEXT NOT NULL, receipt TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 0, close_pending INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL)');
     await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_reports (binding TEXT NOT NULL, payload TEXT PRIMARY KEY, created INTEGER NOT NULL)');
+    // A separate cursor keeps earlier versions' pending payloads and retention order intact.
+    await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_report_cursor (binding TEXT PRIMARY KEY, last_row INTEGER NOT NULL)');
     return new MaintenanceJournal(db);
   }
   async begin(id: string, trigger: string): Promise<void> {
@@ -77,13 +79,19 @@ export class MaintenanceJournal {
     await this.db.executeSql('DELETE FROM maintenance_reports WHERE created<? OR rowid NOT IN (SELECT rowid FROM maintenance_reports ORDER BY rowid DESC LIMIT 128)',
       [now - 7 * 86400000]);
   }
-  async pendingReports(binding: string): Promise<string[]> {
-    const rows = await this.db.querySql('SELECT payload FROM maintenance_reports WHERE binding=? ORDER BY rowid DESC LIMIT 2', [binding]);
+  async pendingReports(binding: string, current: string): Promise<string[]> {
+    const rows = await this.db.querySql('SELECT payload FROM maintenance_reports WHERE binding=? AND payload<>? ' +
+      'ORDER BY rowid <= COALESCE((SELECT last_row FROM maintenance_report_cursor WHERE binding=?),0), rowid LIMIT 2',
+      [binding, current, binding]);
     const reports: string[] = [];
     try {
       while (rows.goToNextRow()) { reports.push(rows.getString(0)); }
       return reports;
     } finally { rows.close(); }
+  }
+  async advanceReport(binding: string, payload: string): Promise<void> {
+    await this.db.executeSql('INSERT OR REPLACE INTO maintenance_report_cursor(binding,last_row) ' +
+      'SELECT binding,rowid FROM maintenance_reports WHERE binding=? AND payload=?', [binding, payload]);
   }
   async confirmReport(binding: string, payload: string): Promise<void> {
     await this.db.executeSql('DELETE FROM maintenance_reports WHERE binding=? AND payload=?', [binding, payload]);

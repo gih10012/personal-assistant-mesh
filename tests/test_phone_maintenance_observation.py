@@ -85,3 +85,22 @@ class ScheduledObservationTests(unittest.TestCase):
         self.assertEqual(before, authority.call('mesh_discover')['session']['network'])
         with self.assertRaises(Conflict):
             send(**dict(delayed, error_code=0))
+
+    def test_parameters_are_derived_only_for_known_successful_registration(self):
+        authority = fixtures.PhoneAuthorityTests()
+        authority.setUp()
+        self.addCleanup(authority.tearDown)
+        node = authority.config['nodes'][0]
+        now = int(authority.original.now * 1000)
+        for i, (version, outcome, code, expected) in enumerate([
+                (1000020, 'registered', 0, None), (1000021, 'registration_unconfirmed', -3, None),
+                (1000021, 'registered', 0, 'matched'), (1000021, 'registered', -2, 'incomplete'),
+                (1000021, 'registered', -3, 'mismatch'), (1000021, 'registered', 9900001, None)]):
+            args = dict(run_id='80e6b82c-84c6-4b99-aa41-48db2c17aa2%d' % i,
+                        started_at_ms=now - 100 + i, finished_at_ms=now, data_version=None,
+                        native_version_code=version, phase='registration', outcome=outcome, error_code=code)
+            original = authority.call(observations.ACTION, **args)
+            lookup = observations.observe(authority.service, {'node_id': node['node_id']})['registration']
+            self.assertEqual(expected, lookup.pop('parameters_status', None))
+            self.assertEqual(original, lookup)
+            self.assertEqual(original, authority.call(observations.ACTION, **args))
