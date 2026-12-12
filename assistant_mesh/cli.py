@@ -450,7 +450,14 @@ def main():
     parser.add_argument('--node-id', help='Local inventory label only, never an authenticated actor override')
     parser.add_argument('--freshness-seconds', type=float, help='Local inventory observation TTL; default 30, maximum 300')
     parser.add_argument('--issuer', help='Read-only foreign capability issuer filter, never an actor override')
+    parser.add_argument('--role', choices=('leader', 'entrance', 'specialist'), help='role for Codex diagnostics')
+    parser.add_argument('--account-index', type=int, help='exact entry from codex_accounts for Codex diagnostics')
+    parser.add_argument('--native-capabilities', action='store_true', help='probe plugin, skill and memory settings')
     args = parser.parse_args()
+    if (args.role or args.account_index is not None) and args.command not in ('doctor', 'probe-codex'):
+        parser.error('profile options require doctor or probe-codex')
+    if args.native_capabilities and args.command != 'probe-codex':
+        parser.error('--native-capabilities requires probe-codex')
     if args.command == 'network-inventory':
         return _network_command(args)
     if args.node_id is not None or args.freshness_seconds is not None:
@@ -594,15 +601,21 @@ def main():
                 query['include_unavailable'] = '1'
             value = client.request(routes[args.command] + ('?' + urlencode(query) if query else ''))
     elif args.command == 'doctor':
+        from .managed_daemon import native_target
+        native = native_target(config, args, parser)
         try:
-            root = discover_codex_auth(config.get('codex', {}).get('auth_home'))
+            root = discover_codex_auth(native.get('auth_home'), strict=native.get('strict_auth_home', False))
             value = {'codex_auth_found': True, 'source': root, 'auth_live_verified': False}
         except ValueError:
             value = {'codex_auth_found': False, 'action': 'Ask owner to authenticate Codex; never request plaintext tokens.'}
     else:
         from .codex import Codex
-        with Codex(config['codex']) as agent:
+        from .managed_daemon import native_capabilities, native_target
+        native = native_target(config, args, parser)
+        with Codex(native) as agent:
             value = {'account': agent.account(), 'models': [m.get('id') for m in agent.models()]}
+            if args.native_capabilities:
+                value['native_capabilities'] = native_capabilities(agent, native)
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
