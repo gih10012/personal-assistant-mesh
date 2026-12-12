@@ -62,6 +62,7 @@ def _pin_claim(db, path, activation, inode, *, historical=False):
     manifest = _pin(db, path, activation, inode, historical=historical)
     if not {TABLE, 'nodes', 'leader', 'outbox'} <= set(manifest['tables']):
         raise ValueError('business_writer_worker_claim_state_not_replicated')
+    return manifest
 
 
 def _prior_claim(db, binding):

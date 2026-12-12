@@ -1,11 +1,11 @@
 # Core Worker claims and reports on an activated ledger
 
-Use this adapter with a rolling core Worker whose only authority calls are
-polls and task reports. The receiver needs the
+Use this adapter with a rolling core Worker for polls, task reports and
+explicitly enabled Codex session storage. The receiver needs the
 [Worker intake policy](../deploy/raft-voter/README.md#enroll-workers-for-new-claims-and-reports)
 and the matching activated database. The standard native Worker also needs
-session history restore and commit, steering and agent coordination. Those
-routes are unavailable here. The native CLI and rolling launcher reject this
+steering and agent coordination. Those routes are unavailable here.
+The native CLI and rolling launcher reject this
 mode before claiming any work. Keep native Workers on their qualified route.
 
 ## Opt in
@@ -71,3 +71,45 @@ and retain the original IDs. If the local commit is known but majority
 settlement is still unavailable, the report file keeps its outcome and
 evidence digest with overall status `unknown`. Reconcile on the same original
 activation when available.
+
+## Codex history storage
+
+Enable storage separately on both sides. On the receiver, add
+`"codex_session_workers": ["worker-a"]` to the Worker intake policy using
+already enrolled node IDs. The activated database must reside outside Git
+in an owner-only mode 0700 directory. Its pinned manifest must include
+`native_sessions` and `session_chunks`. On the Worker, add
+`"codex_sessions": true` inside `activated_worker`. The pinned receiver
+checks the enrollment and private directory before accepting these polls.
+The native launcher remains blocked until the required coordination routes
+are available.
+
+The ordinary `sessions.restore` and `sessions.save` calls use the guarded
+client unchanged. Reads require the original live assignment, Leader fence,
+claim ID and selected Codex artifact under the effective native scope.
+Each upload and commit uses a separate majority reservation and settlement.
+Chunks stay in the private replicated ledger. Receiver intents retain the
+payload digest. The client keeps the original call identity and digests in
+its private report directory.
+
+Before saving, checkpoint the assigned Codex node, harness, thread UUID and
+current turn ID. A commit needs complete contiguous gzip chunks and valid
+native JSONL with the original thread, timestamp and completed turn events.
+The receiver compares the full uncompressed previous history before accepting
+the appended turns. It repeats the assignment and selection checks inside
+the transaction that promotes the artifact and records its receipt. Missing
+original artifacts, unsettled prior sessions, state-only commits and changed
+prefixes leave the prior selection intact. Keep rejected or interrupted calls
+and partial uploads for reconciliation.
+
+For a session request, the caller's optional top-level `call_id` is the
+operation ID. Without it the adapter derives the ID once from the original
+claim, action and part. The report journal retains the corresponding
+`identity.operation_id`. To inspect and settle one original call, run
+
+```sh
+python3 -m assistant_mesh.business_writer_worker_client --config /private/worker.json --call-id "$CALL_ID"
+```
+
+This reads the original status and settlement only. It cannot upload data,
+replace the selected history or authorize another turn.

@@ -592,7 +592,7 @@ class BusinessWriterStartupTests(unittest.TestCase):
             api.dispatch('POST', '/v1/tasks', remote, peer)
 
     @contextmanager
-    def _enrolled_workers(self):
+    def _enrolled_workers(self, *, codex_sessions=False):
         from assistant_mesh.business_writer_worker_admission import WORKER_INTAKE_FORMAT
         from assistant_mesh.business_writer_reservation import FORMATS, SETTLE
 
@@ -617,6 +617,8 @@ class BusinessWriterStartupTests(unittest.TestCase):
                  for name in ('worker', 'other', 'outsider')}
         peers['operator'] = dict(role='operator', token_file=tokens['operator'])
         policy = dict(common, format=WORKER_INTAKE_FORMAT, workers={'worker': ['compute'], 'other': ['read']})
+        if codex_sessions:
+            policy['codex_session_workers'] = ['worker']
         config = dict(port=0, database=str(self.database), peers=list(peers.values()),
                       activated_ledger_guard=[save('roots.json', canonical(dict(common, format=INTAKE_FORMAT))),
                                               save('workers.json', canonical(policy))])
@@ -802,6 +804,105 @@ class BusinessWriterStartupTests(unittest.TestCase):
             with sqlite3.connect(self.database) as db:
                 self.assertEqual(('completed', 'Private answer', 1), db.execute(
                     "SELECT status,result,attempts FROM tasks WHERE id='original-core'").fetchone())
+
+    def test_activated_worker_native_history_prefix_and_call_reconciliation(self):
+        from types import SimpleNamespace
+        from assistant_mesh import sessions
+        from assistant_mesh.business_writer_worker_client import UPDATE, STATUS
+        from assistant_mesh.business_writer_worker_admission import WORKER_ROUTE
+        from assistant_mesh.rolling_worker import ClaimGate
+        from tests.test_rolling_runtime import _Session
+
+        reports = self.root / 'private-session-reports'
+        reports.mkdir(mode=0o700)
+        thread = '01a116fc-8aae-7001-a0e2-07a1073c5bcb'
+        scope = 'test-session-scope'
+        with self._enrolled_workers(codex_sessions=True) as (client, other, _, operator, _, _, calls, _, pin):
+            config = dict(node_id='worker', durable_worker_claims=True,
+                          activated_worker=dict(activation_sha256=pin, report_directory=str(reports), codex_sessions=True))
+            writes, readbacks = [], []
+
+            def request(route, envelope):
+                body = envelope['request']
+                if envelope['route'] == '/v1/session' and body['action'] != 'download':
+                    writes.append(body)
+                if envelope['route'] == STATUS:
+                    readbacks.append(body['operation_id'])
+                reply = client.request(route, envelope)
+                if envelope['route'] == '/v1/session' and body['action'] == 'commit':
+                    raise TimeoutError('committed session response lost')
+                return reply
+
+            def claim(name):
+                operator.request('/v1/tasks', dict(id=name, operation_id='create-' + name,
+                    request_id='request-' + name, input='Private task', required=['compute'], context={'session_scope': scope}))
+                core = SimpleNamespace(config=config, client=SimpleNamespace(request=request))
+                gate = ClaimGate.for_worker(core, _Session())
+                task = gate.request('/v1/claim', {})['task']
+                self.assertEqual(name, task['id'])
+                return gate, task
+
+            def checkpoint(gate, task, turn):
+                state = dict(harness='codex', thread_id=thread, turn_id=turn, codex_node='worker')
+                gate.request(UPDATE, dict(id=task['id'], epoch=task['epoch'], checkpoint=state))
+                return state
+
+            def events(turn):
+                return ''.join(canonical(dict(type='event_msg', payload=dict(type=kind, turn_id=turn))) + '\n'
+                               for kind in ('task_started', 'task_complete')).encode()
+
+            meta = (canonical(dict(type='session_meta', payload=dict(id=thread, timestamp='2026-12-10T01:02:03Z'))) + '\n').encode()
+            history = meta + events('first-turn') + (canonical(dict(type='compacted', data=os.urandom(78000).hex())) + '\n').encode()
+            source = self.root / 'private-original.jsonl'
+            source.write_bytes(history)
+            source.chmod(0o600)
+            gate, task = claim('first-native')
+            state = checkpoint(gate, task, 'first-turn')
+            ack = sessions.save(gate, task, 'worker', 'codex', state, source)
+            self.assertTrue(ack['saved'] and ack['artifact_saved'])
+            self.assertEqual(scope, ack['scope'])
+            self.assertEqual([writes[-1]['operation_id']], readbacks)
+            self.assertGreaterEqual(len(writes), 3)
+            for call in writes:
+                path = self.root / 'intents' / (digest(call['operation_id']) + '.json')
+                mutation = json.loads(path.read_text())['session']
+                self.assertEqual(digest(call['payload']), mutation['payload_sha256'])
+                self.assertNotIn('payload', mutation)
+            gate.request(UPDATE, dict(id=task['id'], epoch=task['epoch'], status='completed',
+                                      checkpoint={'side_effect_started': False}))
+            gate, task = claim('second-native')
+            restored = Path(sessions.restore(gate, task, self.root / 'sessions'))
+            self.assertEqual(history, restored.read_bytes())
+            self.assertEqual(0o600, restored.stat().st_mode & 0o777)
+            before = len(calls)
+            bad = dict(writes[0], action='download', payload=dict(part=0, harness='codex'))
+            with self.assertRaises(HTTPError) as denied:
+                other.request(WORKER_ROUTE, dict(gate.binding, worker_node='other', route='/v1/session', request=bad))
+            self.assertEqual(403, denied.exception.code)
+            with self.assertRaises(HTTPError):
+                gate.original._send('/v1/session', dict(gate.assignment, task_scope='another-scope', action='download',
+                    operation_id='foreign-read', update_id='codex-session-' + digest([gate.assignment['claim_id'], 'download', 0]),
+                    payload=dict(part=0, harness='codex')))
+            self.assertEqual(before, len(calls))
+
+            state = checkpoint(gate, task, 'second-turn')
+            history += events('second-turn')
+            restored.write_bytes(history)
+            sessions.save(gate, task, 'worker', 'codex', state, restored)
+            self.assertEqual([c['operation_id'] for c in writes if c['action'] == 'commit'], readbacks)
+            gate.request(UPDATE, dict(id=task['id'], epoch=task['epoch'], status='completed',
+                                      checkpoint={'side_effect_started': False}))
+            gate, task = claim('third-native')
+            self.assertEqual(history, Path(sessions.restore(gate, task, self.root / 'sessions')).read_bytes())
+            state = checkpoint(gate, task, 'third-turn')
+            original = task['sessions']['codex']['artifact']
+            restored.write_bytes(meta + events('third-turn'))  # Same thread, missing the original prefix.
+            with self.assertRaisesRegex(ValueError, 'report_unconfirmed'):
+                sessions.save(gate, task, 'worker', 'codex', state, restored)
+            self.assertTrue(gate.unknown)
+            self.assertFalse(any(c['operation_id'] == writes[-1]['operation_id'] for c in calls))
+            with sqlite3.connect(self.database) as db:
+                self.assertEqual(original, db.execute('SELECT artifact FROM native_sessions WHERE scope=?', (scope,)).fetchone()[0])
 
     def test_guarded_operator_creates_the_original_root_task(self):
         def save(name, value):

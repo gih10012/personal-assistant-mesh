@@ -18,6 +18,7 @@ from .store import Store
 PAUSE = 'amita-business-task-pause/1'
 CREATE = 'amita-business-task-create/1'
 REPORT = 'amita-business-worker-report/1'
+SESSION = 'amita-business-worker-session/1'
 STARTED = 'amita-business-writer-started/1'
 COMMITTED = 'amita-business-writer-commit/1'
 NOT_EXECUTED = 'amita-business-writer-nonexecution/1'
@@ -85,8 +86,10 @@ def _binding(activation, transfer, reservation, mutation, local_holder):
     binding['task_id'] = mutation['task_id']
     if mutation['format'] == CREATE:
         binding['request_id'] = mutation['request_id']
-    if mutation['format'] == REPORT:
+    if mutation['format'] in (REPORT, SESSION):
         binding.update({key: mutation[key] for key in ('update_id', 'node', 'epoch')})
+    if mutation['format'] == SESSION:
+        binding.update(session_action=mutation['action'], task_scope=mutation['task_scope'])
     return path, binding
 
 
@@ -137,7 +140,7 @@ def _capture_source(activation, transfer, reservation, mutation, local_holder):
     inode = _identity(path)
     with _read_snapshot(path) as db:
         _pin(db, path, activation, inode)
-        if mutation['format'] in (CREATE, REPORT):
+        if mutation['format'] in (CREATE, REPORT, SESSION):
             _existing(db, binding)
     return _source(binding, inode)
 
@@ -179,8 +182,11 @@ def _result(binding):
     if 'request_id' in binding:
         return dict(id=binding['task_id'], request_id=binding['request_id'], status='pending')
     if 'update_id' in binding:
-        return dict(id=binding['task_id'], update_id=binding['update_id'],
-                    node=binding['node'], epoch=binding['epoch'], ok=True)
+        result = dict(id=binding['task_id'], update_id=binding['update_id'],
+                      node=binding['node'], epoch=binding['epoch'], ok=True)
+        if binding.get('session_action') == 'commit':
+            result.update(saved=True, artifact_saved=True, scope=binding['task_scope'])
+        return result
     return dict(id=binding['task_id'], status='paused')
 
 
@@ -309,9 +315,13 @@ def _report_store(db, mutation):
     return store
 
 
-def _apply(db, mutation, binding, manifest):
+def _apply(db, mutation, binding, manifest, session_payload=None):
     if mutation['format'] == PAUSE:
         return Store._control_task_in_db(db, binding['task_id'], 'pause', time.time)
+    if mutation['format'] == SESSION:
+        from .business_writer_worker_session import apply_session
+        apply_session(db, mutation, session_payload, manifest)
+        return _result(binding)
     if mutation['format'] == REPORT:
         store = _report_store(db, mutation)
         task = db.execute('SELECT * FROM tasks WHERE id=?', (binding['task_id'],)).fetchone()
@@ -340,7 +350,7 @@ def _apply(db, mutation, binding, manifest):
 
 
 def _decide(activation, transfer, reservation, mutation, *, local_holder, execute, original_source,
-            voters, command_member, owner_token_file, timeout):
+            voters, command_member, owner_token_file, timeout, session_payload=None):
     activation, transfer, reservation, mutation = json.loads(canonical([activation, transfer, reservation, mutation]))
     path, binding = _binding(activation, transfer, reservation, mutation, local_holder)
     inode = _identity(path)
@@ -353,6 +363,11 @@ def _decide(activation, transfer, reservation, mutation, *, local_holder, execut
         if previous is not None:
             return previous
         _inspect_activation(db, path)
+        if mutation['format'] == SESSION:
+            from .business_writer_worker_session import check_session
+            # Stream and verify immutable chunks before reserving or taking
+            # the write lock. Recheck assignment, scope and count at promotion.
+            check_session(db, mutation, session_payload)
     admission = confirm_replica_mutation(transfer, reservation, voters, command_member=command_member,
                                          owner_token_file=owner_token_file, timeout=timeout)
     if (admission['status'] != 'reservation_confirmed' or admission['receipt'] != activation['receipt']
@@ -372,14 +387,14 @@ def _decide(activation, transfer, reservation, mutation, *, local_holder, execut
             claim = _create_claim(binding)
             for key in _create_keys(binding):
                 _record(db, key, claim)
-        if mutation['format'] == REPORT:
+        if mutation['format'] in (REPORT, SESSION):
             claim = dict(format='amita-business-worker-report-identity/1', binding=binding)
             _record(db, _report_key(binding), claim)
             # The core report is entirely transactional. Keep its start with
             # the state and result, so a rejected lease or report rolls back all.
             db.execute('SAVEPOINT worker_report')
             try:
-                result = _apply(db, mutation, binding, manifest)
+                result = _apply(db, mutation, binding, manifest, session_payload)
             except ValueError:
                 db.execute('ROLLBACK TO worker_report')
                 db.execute('RELEASE worker_report')

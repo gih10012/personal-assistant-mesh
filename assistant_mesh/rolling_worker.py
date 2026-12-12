@@ -147,8 +147,8 @@ class ClaimGate:
         config = getattr(worker, 'config', {})
         client = worker.client
         if 'activated_worker' in config:
-            # The activated core receiver has no native session commit,
-            # restoration or agent coordination routes. Fail before polling.
+            # Session storage alone cannot provide agent coordination.
+            # Native execution remains disabled before any poll.
             if callable(getattr(worker, 'open_backend', None)):
                 raise ValueError('activated_worker_native_history_and_coordination_unavailable')
             from .business_writer_worker_client import ActivatedWorkerClient
@@ -246,6 +246,13 @@ class ClaimGate:
                 raise
             self.task, self.final_update = copy.deepcopy(task), None
             return result
+        if route == '/v1/session' and getattr(self.original, 'guarded_sessions', False) is True:
+            try:
+                return self.original.request(route, body)
+            except (OSError, ValueError):
+                if self.original.pending is not None:
+                    self._unknown()
+                raise
         if route != '/v1/task/update' or not self.task or body.get('id') != self.task['id']:
             return self.original.request(route, body)
         try:

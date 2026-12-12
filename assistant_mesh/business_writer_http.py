@@ -207,6 +207,11 @@ class ActivatedLedgerGuards:
             raise PermissionError('business_writer_http_route_not_authorized')
         if path == self.worker_route and self.workers is not None:
             path, payload = self.workers.unwrap(payload, peer)
+            if path == '/v1/session':
+                key = payload.get('operation_id')
+                if not isinstance(key, str) or key in self.tasks or key in self.claims:
+                    raise PermissionError('business_writer_http_original_operation_required')
+                return self.workers.dispatch(method, path, payload, peer)
         if path in self.claim_routes:
             mounts, key = self.claims, payload.get('claim_id')
         elif path in ('/v1/tasks', '/v1/task/update', '/v1/task/control', '/v1/task/status', '/v1/task/settle'):

@@ -1,6 +1,7 @@
 """On-demand claims and reports for explicitly enrolled activated-ledger Workers."""
 import sqlite3
 import time
+from functools import partial
 
 from .business_checkpoint import _read_snapshot
 from .business_journal import digest
@@ -12,6 +13,10 @@ from .business_writer_worker_claim import (
     ActivatedWorkerClaim, HTTP_FORMAT, PENDING, SETTLE_ROUTE, _pin_claim, capture_worker_claim_source,
     validate_worker,
 )
+from .business_writer_worker_session import (
+    COVERAGE, ROUTE as SESSION_ROUTE, SessionMutation, capture_session, download, session_mutation,
+)
+from .enrollment import _private_directory
 from .store import Store
 from .worker_claim_receipts import (
     CLAIM, FORMAT, NEW_ID_WINDOW, RECEIPT, _reconciliation_phase, parse_claim, read_receipt,
@@ -26,7 +31,8 @@ REPORT_CONTENT = {'checkpoint', 'status', 'result'}
 
 class ActivatedWorkerAdmission(ActivatedAdmission):
     def __init__(self, config, guard):
-        super().__init__(config, guard, policy_format=WORKER_INTAKE_FORMAT, extra_fields={'workers'})
+        optional = {'codex_session_workers'} & set(guard)
+        super().__init__(config, guard, policy_format=WORKER_INTAKE_FORMAT, extra_fields={'workers'} | optional)
         workers = guard['workers']
         if not isinstance(workers, dict) or not workers:
             raise ValueError('business_writer_worker_intake_policy_invalid')
@@ -36,20 +42,39 @@ class ActivatedWorkerAdmission(ActivatedAdmission):
             if sum(p.get('role') == 'worker' and p.get('node') == node for p in config['peers']) != 1:
                 raise ValueError('business_writer_worker_intake_peer_required')
             self.workers[node] = list(capabilities)
+        self.session_workers = guard.get('codex_session_workers', [])
+        if (not isinstance(self.session_workers, list)
+                or any(not _identifier(node) or node not in self.workers for node in self.session_workers)
+                or len(set(self.session_workers)) != len(self.session_workers)):
+            raise ValueError('activated_worker_session_enrollment_required')
         with _read_snapshot(self.database) as db:
-            _pin_claim(db, self.database, self.authority[0], self.inode, historical=True)
+            manifest = _pin_claim(db, self.database, self.authority[0], self.inode, historical=True)
+            if self.session_workers:
+                self._private_storage()
+                if not COVERAGE <= set(manifest['tables']):
+                    raise ValueError('activated_worker_session_storage_unavailable')
+
+    def _private_storage(self):
+        _private_directory(self.database.parent, create=False)
+        if any((p / '.git').exists() for p in self.database.parents):
+            raise ValueError('activated_worker_session_private_database_required')
 
     def unwrap(self, envelope, peer):
         # A misdirected poll must never look like a valid legacy claim. Check
         # the intended activation and authenticated identity before admission.
-        if (set(envelope) != {'worker_node', 'activation_sha256', 'route', 'request'}
+        if (set(envelope) - {'codex_sessions'} != {'worker_node', 'activation_sha256', 'route', 'request'}
                 or peer.get('role') != 'worker' or peer.get('node') not in self.workers
                 or peer['node'] != envelope['worker_node']
+                or ('codex_sessions' in envelope and (envelope['codex_sessions'] is not True
+                                                       or peer['node'] not in self.session_workers))
+                or (envelope['route'] == SESSION_ROUTE and envelope.get('codex_sessions') is not True)
                 or envelope['activation_sha256'] != digest(self.authority[0])
-                or envelope['route'] not in (CLAIM, RECEIPT, SETTLE_ROUTE, '/v1/task/update',
+                or envelope['route'] not in (CLAIM, RECEIPT, SETTLE_ROUTE, SESSION_ROUTE, '/v1/task/update',
                                              '/v1/task/status', '/v1/task/settle')
                 or not isinstance(envelope['request'], dict)):
             raise PermissionError('business_writer_worker_activation_required')
+        if envelope.get('codex_sessions') and envelope['route'] == CLAIM:
+            self._private_storage()
         return envelope['route'], envelope['request']
 
     def dispatch(self, method, path, payload, peer):
@@ -61,6 +86,20 @@ class ActivatedWorkerAdmission(ActivatedAdmission):
             raise PermissionError('business_writer_worker_intake_peer_required')
         if claim:
             return self._claim(path, payload, peer)
+        if path == SESSION_ROUTE:
+            if node not in self.session_workers:
+                raise PermissionError('activated_worker_session_enrollment_required')
+            self._private_storage()
+            mutation = session_mutation(payload, node)
+            if mutation['action'] == 'download':
+                return download(self, mutation, payload['payload'])
+            identity = {key: payload[key] for key in REPORT_IDENTITY}
+            capture = partial(capture_session, payload=payload['payload'])
+            intent = self._intent(identity['operation_id'], identity, 'session', mutation, capture)
+            if intent['identity'] != identity or digest(intent.get('session')) != digest(mutation):
+                raise ValueError('activated_worker_session_original_call_required')
+            return self._dispatch(SessionMutation, (intent, payload), path, payload, peer,
+                                  dict(identity, format=REPORT_FORMAT, status='unknown'))
         if path not in ('/v1/task/update', '/v1/task/status', '/v1/task/settle'):
             raise PermissionError('business_writer_worker_intake_route_not_authorized')
         return self._report(path, payload, peer)
@@ -126,6 +165,11 @@ class ActivatedWorkerAdmission(ActivatedAdmission):
         unknown = dict(identity, format=REPORT_FORMAT, status='unknown')
         if intent is None:
             return unknown
+        if not submit and 'session' in intent:
+            if (intent['identity'] != identity or peer['role'] != 'worker'
+                    or peer['node'] != intent['session']['node'] or peer['node'] not in self.session_workers):
+                raise PermissionError('activated_worker_session_original_call_required')
+            return self._dispatch(SessionMutation, (intent, payload), path, payload, peer, unknown)
         if ('report' not in intent or intent['report']['node'] not in self.workers
                 or (peer['role'] == 'worker' and intent['report']['node'] != peer['node'])):
             raise PermissionError('business_writer_worker_report_peer_required')
@@ -151,7 +195,7 @@ class ActivatedWorkerAdmission(ActivatedAdmission):
         except (OSError, sqlite3.Error, ValueError):
             return dict(unknown, reason='activated_ledger_operation_unavailable')
         result = operation.dispatch('POST', path, payload, peer)
-        if (path in (CLAIM, '/v1/task/update') and operation.previous['status'] == 'unknown'
+        if (path in (CLAIM, SESSION_ROUTE, '/v1/task/update') and operation.previous['status'] == 'unknown'
                 and result['status'] in ('committed', 'not_executed')):
             settlement = operation.settle()
             result.update(settlement=settlement['status'], settlement_operation_id=settlement['settlement_operation_id'])

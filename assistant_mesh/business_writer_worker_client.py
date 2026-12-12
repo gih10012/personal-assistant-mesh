@@ -16,6 +16,7 @@ from .business_writer_reservation import RESERVE_FIELDS, SETTLE, SETTLE_FIELDS, 
 from .business_writer_seal import _identifier, _integer
 from .business_writer_worker_admission import REPORT_CONTENT, REPORT_IDENTITY, WORKER_ROUTE
 from .business_writer_worker_claim import SETTLEMENT_FORMAT as CLAIM_SETTLEMENT, SETTLE_ROUTE
+from .business_writer_worker_session import ROUTE as SESSION_ROUTE, selection, session_mutation, update_id
 from .config import private_json
 from .enrollment import _private_directory
 from .enrollment_bootstrap import _write_new_private
@@ -34,13 +35,17 @@ class ActivatedWorkerClient:
         policy = config['activated_worker']
         self.node = config.get('node_id')
         if (config.get('durable_worker_claims') is not True or not _identifier(self.node)
-                or not isinstance(policy, dict) or set(policy) != {'activation_sha256', 'report_directory'}
-                or not _hash(policy['activation_sha256']) or not isinstance(policy['report_directory'], str)):
+                or not isinstance(policy, dict) or set(policy) - {'activation_sha256', 'report_directory', 'codex_sessions'}
+                or type(policy.get('codex_sessions', False)) is not bool
+                or not _hash(policy.get('activation_sha256')) or not isinstance(policy.get('report_directory'), str)):
             raise ValueError('activated_worker_explicit_binding_required')
         self.directory = _private_directory(Path(policy['report_directory']), create=False)
         if any((p / '.git').exists() for p in (self.directory, *self.directory.parents)):
             raise ValueError('activated_worker_private_directory_required')
         self.binding = dict(worker_node=self.node, activation_sha256=policy['activation_sha256'])
+        if policy.get('codex_sessions'):
+            self.binding['codex_sessions'] = True
+        self.guarded_sessions = policy.get('codex_sessions', False)
         self.client = client
         self.assignment = self.pending = None
         self.settled_claim = None
@@ -60,6 +65,8 @@ class ActivatedWorkerClient:
             return self._claim(route, body)
         if route == UPDATE:
             return self._update(body)
+        if route == SESSION_ROUTE and self.guarded_sessions:
+            return self._session(body)
         raise ValueError('activated_worker_route_unavailable')
 
     def _settle(self, result, identity):
@@ -120,7 +127,31 @@ class ActivatedWorkerClient:
                     or type(task.get('deadline')) not in (float, int) or not task['deadline'] > time.time()):
                 raise ValueError('activated_worker_assignment_invalid')
             self.assignment = dict(id=task['id'], epoch=task['epoch'], claim_id=claim_id)
+            if self.guarded_sessions:
+                scope = (task.get('execution_resource') or {}).get('native_scope', task['scope'])
+                selected = selection(scope, task['sessions'].get('codex'))
+                self.assignment.update(task_scope=task['scope'], selection_sha256=selected)
         return reply
+
+    def _session(self, body):
+        if (self.pending or not self.assignment or not isinstance(body, dict)
+                or set(body) - {'task_id', 'epoch', 'action', 'payload', 'call_id'}
+                or body.get('task_id') != self.assignment['id'] or body.get('epoch') != self.assignment['epoch']
+                or body.get('action') not in ('upload', 'download', 'commit')
+                or not isinstance(body.get('payload'), dict)):
+            raise ValueError('activated_worker_original_assignment_required')
+        key = update_id(self.assignment['claim_id'], body['action'], body['payload'])
+        request = dict(self.assignment, operation_id=body.get('call_id', key), update_id=key,
+                       action=body['action'], payload=body['payload'])
+        mutation = session_mutation(request, self.node)
+        if body['action'] == 'download':
+            reply = self._send(SESSION_ROUTE, request)
+            if (reply.get('update_id') != key or reply.get('selection_sha256') != request['selection_sha256']
+                    or 'data' not in reply):
+                raise ValueError('activated_worker_session_download_unconfirmed')
+            return {'data': reply['data']}
+        identity = {k: request[k] for k in REPORT_IDENTITY}
+        return self._submit(SESSION_ROUTE, identity, request, mutation)
 
     def _path(self, operation_id):
         if not _identifier(operation_id):
@@ -141,19 +172,24 @@ class ActivatedWorkerClient:
         report = _worker_report(dict(format=REPORT, task_id=identity['id'], epoch=identity['epoch'],
                                      node=self.node, update_id=identity['update_id'], notification_mode='private',
                                      **{key: payload[key] for key in REPORT_CONTENT}))
+        return self._submit(UPDATE, identity, payload, report)
+
+    def _submit(self, route, identity, payload, report):
         path = self._path(identity['operation_id'])
         intent = dict(self.binding, identity=identity, claim_id=self.assignment['claim_id'],
                       mutation_sha256=digest(report), status='unknown')
+        if route == SESSION_ROUTE:
+            intent.update(session_action=payload['action'], task_scope=payload['task_scope'])
         # Exclusive, fsynced before the only submission. Even the original
         # Worker's exception-path failure report must not replace a lost ACK.
         self.pending = identity
         _write_new_private(path, intent)
         try:
-            response = self._send(UPDATE, payload)
+            response = self._send(route, payload)
         except OSError:
             response = self._send(STATUS, identity)
             self._record(path, intent, response)
-            if payload['status'] is None:
+            if route == UPDATE and payload['status'] is None:
                 # Historical evidence is never a fresh lease to continue work.
                 raise ValueError('activated_worker_checkpoint_ack_lost') from None
         else:
@@ -161,7 +197,7 @@ class ActivatedWorkerClient:
         if response['status'] != 'committed':
             raise ValueError('activated_worker_report_not_committed')
         self.pending = None
-        if payload['status'] is not None:
+        if route == UPDATE and payload['status'] is not None:
             self.assignment = None
         return response['receipt']['result']
 
@@ -179,6 +215,10 @@ class ActivatedWorkerClient:
                         activation_sha256=self.binding['activation_sha256'])
         result = dict(id=identity['id'], epoch=identity['epoch'], update_id=identity['update_id'],
                       node=self.node, ok=True)
+        if 'session_action' in intent:
+            expected.update(session_action=intent['session_action'], task_scope=intent['task_scope'])
+            if intent['session_action'] == 'commit':
+                result.update(saved=True, artifact_saved=True, scope=intent['task_scope'])
         binding = receipt.get('binding')
         if (not isinstance(binding, dict) or digest({k: binding.get(k) for k in expected}) != digest(expected)
                 or (status == 'committed' and digest(receipt.get('result')) != digest(result))
@@ -226,7 +266,7 @@ def main():
     parser = argparse.ArgumentParser(description='Reconcile one original activated Worker claim or report.')
     parser.add_argument('--config', required=True)
     original = parser.add_mutually_exclusive_group(required=True)
-    original.add_argument('--operation-id')
+    original.add_argument('--operation-id', '--call-id')
     original.add_argument('--claim-id')
     args = parser.parse_args()
     config = private_json(args.config)
