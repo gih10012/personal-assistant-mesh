@@ -7,12 +7,16 @@ test('concurrent restores reuse the same work and preserve it for an enrolled me
   const source = readFileSync(new URL('../entry/src/main/ets/background/Schedule.ets', import.meta.url), 'utf8')
     .replace(/^import.*\n/gm, '').replace(/^export /gm, '');
   let registered = null, enrolled = true, updates = false, starts = 0, stops = 0;
-  const states = [];
+  const states = [], events = [];
+  let dropped = false, failed = false;
   const schedule = {
     NetworkType: { NETWORK_TYPE_ANY: 1 },
     BatteryStatus: { BATTERY_STATUS_OKAY: 1 },
     StorageRequest: { STORAGE_LEVEL_OKAY: 1 },
-    async obtainAllWorks() { return registered ? [registered] : []; },
+    async obtainAllWorks() {
+      if (failed) { throw Object.assign(new Error('private sdk text'), { code: 9900001 }); }
+      return registered && !dropped ? [registered] : [];
+    },
     startWork(work) { assert.equal(registered, null); starts++; registered = work; },
     stopWork(work, remove) { assert.equal(work.workId, registered.workId); assert.equal(remove, true); stops++; registered = null; }
   };
@@ -20,9 +24,10 @@ test('concurrent restores reuse the same work and preserve it for an enrolled me
     return { async state() { return { trust: JSON.stringify({ enabled: updates }) }; },
       async scheduled(value) { states.push(value); }, async close() {} };
   } };
-  const load = new Function('workScheduler', 'UpdateDB', 'workspaceScheduled', 'SelfMaintenanceClient',
+  const load = new Function('workScheduler', 'UpdateDB', 'workspaceScheduled', 'SelfMaintenanceClient', 'MaintenanceReceipt', 'maintenanceErrorCode',
     stripTypeScriptTypes(source) + '\nreturn scheduleUpdates;');
-  const reconcile = load(schedule, db, () => enrolled, class { async isEnabled() { return false; } });
+  const reconcile = load(schedule, db, () => enrolled, class { async isEnabled() { return false; } },
+    { async registration(_, started, outcome, code) { events.push([outcome, code]); } }, error => error.code ?? -1);
   await Promise.all([reconcile({}), reconcile({}), reconcile({})]);
   assert.equal(starts, 1);
   assert.equal(registered.workId, 3101);
@@ -36,4 +41,14 @@ test('concurrent restores reuse the same work and preserve it for an enrolled me
   await Promise.all([reconcile({}), reconcile({})]);
   assert.equal(stops, 1);
   assert.equal(registered, null);
+  assert.equal(events[0][0], 'registered');
+  assert.equal(events.at(-1)[0], 'disabled');
+  enrolled = true;
+  dropped = true;
+  await assert.rejects(reconcile({}), /update_system_schedule_unavailable/);
+  assert.equal(states.at(-1), false);
+  assert.deepEqual(events.at(-1), ['registration_unconfirmed', -1]);
+  failed = true;
+  await assert.rejects(reconcile({}), /update_system_schedule_unavailable/);
+  assert.deepEqual(events.at(-1), ['registration_unconfirmed', 9900001]);
 });

@@ -35,6 +35,7 @@ export class MaintenanceJournal {
     await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_runs (id TEXT PRIMARY KEY, trigger TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, outcome TEXT NOT NULL, stop_requested INTEGER NOT NULL DEFAULT 0, active_version INTEGER NOT NULL DEFAULT 0, pending INTEGER NOT NULL DEFAULT 0, error_code INTEGER NOT NULL DEFAULT 0)');
     await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_result_checks (receipt TEXT PRIMARY KEY, attempted INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0)');
     await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_screen_probes (operation_id TEXT PRIMARY KEY, binding TEXT NOT NULL, receipt TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 0, close_pending INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL)');
+    await db.executeSql('CREATE TABLE IF NOT EXISTS maintenance_reports (binding TEXT NOT NULL, payload TEXT PRIMARY KEY, created INTEGER NOT NULL)');
     return new MaintenanceJournal(db);
   }
   async begin(id: string, trigger: string): Promise<void> {
@@ -66,6 +67,26 @@ export class MaintenanceJournal {
       }
       return runs;
     } finally { result.close(); }
+  }
+  // Only device diagnostics use this bounded outbox. Never enqueue a business
+  // action or the credential, and acknowledge only an exact persisted payload.
+  async queueReport(binding: string, payload: string): Promise<void> {
+    const now = Date.now();
+    await this.db.executeSql('INSERT OR IGNORE INTO maintenance_reports(binding,payload,created) VALUES(?,?,?)',
+      [binding, payload, now]);
+    await this.db.executeSql('DELETE FROM maintenance_reports WHERE created<? OR rowid NOT IN (SELECT rowid FROM maintenance_reports ORDER BY rowid DESC LIMIT 128)',
+      [now - 7 * 86400000]);
+  }
+  async pendingReports(binding: string): Promise<string[]> {
+    const rows = await this.db.querySql('SELECT payload FROM maintenance_reports WHERE binding=? ORDER BY rowid DESC LIMIT 2', [binding]);
+    const reports: string[] = [];
+    try {
+      while (rows.goToNextRow()) { reports.push(rows.getString(0)); }
+      return reports;
+    } finally { rows.close(); }
+  }
+  async confirmReport(binding: string, payload: string): Promise<void> {
+    await this.db.executeSql('DELETE FROM maintenance_reports WHERE binding=? AND payload=?', [binding, payload]);
   }
   async resultCheck(receipt: string): Promise<ResultCheck> {
     const row = await this.db.querySql('SELECT attempted,confirmed FROM maintenance_result_checks WHERE receipt=?', [receipt]);

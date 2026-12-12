@@ -41,7 +41,7 @@ test('system callback settles the new workspace write and leaves a foreground un
   let now = 1000000;
   let sequence = 0;
   let executions = 0;
-  let localRun;
+  let localRun, early;
   let finish;
   const done = new Promise(resolve => { finish = resolve; });
   const base = fields => ({ format: 'mesh-interactive-node/1', mesh_id: 'mesh', ...fields });
@@ -121,7 +121,11 @@ test('system callback settles the new workspace write and leaves a foreground un
     UpdateDB: { open: async () => ({ state: async () => ({ trust: '', active: 0, pending: '' }), close: async () => {} }) },
     SelfMaintenanceClient: class { async isEnabled() { return false; } },
     MaintenanceReceipt: class {
-      async report(id, started, finished, version, outcome) {
+      async report(_, id, phase, started, finished, version, outcome) {
+        if (phase === 'callback_start') {
+          early = { id, started, finished, version, outcome, executions };
+          return;
+        }
         finish({ id, started, finished, version, outcome });
       }
     }
@@ -132,6 +136,8 @@ test('system callback settles the new workspace write and leaves a foreground un
   const extension = new Callback();
   extension.onWorkStart({ workId: 3101 });
   const reported = await done;
+  assert.deepEqual(early, { id: reported.id, started: reported.started, finished: null, version: null,
+    outcome: 'started', executions: 0 });
   assert.equal(reported.outcome, 'workspace_original_receipt_confirmed');
   assert.deepEqual(localRun, { id: reported.id, outcome: reported.outcome });
   assert.equal(reported.started, 1000000);
@@ -143,4 +149,66 @@ test('system callback settles the new workspace write and leaves a foreground un
   assert.equal(scheduled.records[0].receipt_id, remote.receipt_id);
   assert.deepEqual(foreground, expectedForeground);
   assert.deepEqual(presence.map(item => item.online), [true, false]);
+});
+
+test('failed and stopped callbacks recover only their original observations on the next registration', async () => {
+  const config = { format: 'mesh-phone-client/1', resource_url: 'https://mesh.example.test/phone/node',
+    node_id: 'device', session_id: 'original', mesh_id: 'mesh', authority_id: 'authority' };
+  const pkg = { name: 'org.personalassistant.mesh', versionCode: 100 };
+  const pending = new Map(), sent = [];
+  let sequence = 0;
+  const util = { generateRandomUUID: () => 'run-' + ++sequence };
+  const journal = {
+    async begin() {}, async finish() {}, async close() {},
+    async queueReport(binding, payload) { pending.set(payload, binding); },
+    async pendingReports(binding) { return [...pending.keys()].filter(payload => pending.get(payload) === binding); },
+    async confirmReport(binding, payload) { assert.equal(pending.get(payload), binding); pending.delete(payload); }
+  };
+  const MaintenanceJournal = { async open() { return journal; } };
+  const MaintenanceReceipt = load('maintenance/MaintenanceReceipt.ets', 'MaintenanceReceipt', {
+    ...work, util, MaintenanceJournal, readWorkJournal: () => ({ node_id: config.node_id, config }),
+    bundleManager: { BundleFlag: {}, getBundleInfoForSelfSync: () => pkg },
+    NodeCredentialStore: class {}, TrustedRuntimeConfig: class { async load() { return null; } },
+    PhoneWorkTransport: class {
+      stop() {}
+      async requestText(_, node, action, report) {
+        sent.push({ node, action, report });
+        const result = { format: 'amita-phone-maintenance-observation/1', node_id: node, report,
+          observed_at_ms: Date.now(), live: false };
+        if (report.outcome === 'callback_failed' && pkg.versionCode === 100) {
+          result.report = { ...report, outcome: 'check_finished' };
+        }
+        return JSON.stringify(result);
+      }
+    }
+  });
+  let interrupt;
+  const Supervisor = load('maintenance/MaintenanceSupervisor.ets', 'MaintenanceSupervisor', {
+    util, MaintenanceJournal, MaintenanceReceipt, maintenanceErrorCode: error => error.code ?? -1,
+    MaintenanceApiError: class extends Error {},
+    ScheduledScreenProbe: class { async run() { interrupt?.(); } stop() {} async finish() {} },
+    ScheduledWorkspace: class { async run() { return 'workspace_window_checked'; } },
+    UpdateDB: { async open() { throw Object.assign(new Error('private'), { code: 235 }); } }
+  });
+  await assert.rejects(new Supervisor({}).runScheduled());
+  assert.deepEqual(sent.map(x => x.report.outcome), ['started', 'callback_failed']);
+  assert.equal(sent[1].report.error_code, 235);
+  assert.equal(pending.size, 1);
+  const supervisor = new Supervisor({});
+  interrupt = () => supervisor.stop();
+  await assert.rejects(supervisor.runScheduled(), /maintenance_callback_stopped/);
+  assert.deepEqual(sent.map(x => x.report.outcome), ['started', 'callback_failed', 'started']);
+  assert.equal(pending.size, 2);
+  pkg.versionCode = 101;
+  config.session_id = 'other';
+  await MaintenanceReceipt.registration({}, Date.now(), 'registered', 0);
+  assert.equal(pending.size, 2);
+  config.session_id = 'original';
+  await MaintenanceReceipt.registration({}, Date.now(), 'registered', 0);
+  assert.equal(pending.size, 0);
+  assert.deepEqual(sent.at(-2), sent[1]);
+  assert.equal(sent.at(-1).report.outcome, 'stopped');
+  assert.equal(sent.at(-1).report.run_id, sent[2].report.run_id);
+  assert.equal(sent.at(-1).report.native_version_code, 100);
+  assert.ok(sent.every(x => x.node === 'device' && x.action === 'mesh_phone_maintenance_observe'));
 });

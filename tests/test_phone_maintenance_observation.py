@@ -38,3 +38,50 @@ class ScheduledObservationTests(unittest.TestCase):
         self.assertEqual(receipt, observations.observe(authority.service, {'node_id': node['node_id']}))
         self.assertEqual(before, authority.call('mesh_discover')['session']['network'])
         self.assertEqual(count, fixture.row_count('tasks'))
+
+    def test_original_phase_recovery_cannot_replace_newer_callback_or_renew_presence(self):
+        authority = fixtures.PhoneAuthorityTests()
+        authority.setUp()
+        self.addCleanup(authority.tearDown)
+        fixture = authority.original
+        node = authority.config['nodes'][0]
+        now = int(fixture.now * 1000)
+        authority.call('mesh_node_update', control_id='foreground-left', capabilities=[], online=False)
+        before = authority.call('mesh_discover')['session']['network']
+
+        def observe():
+            return observations.observe(authority.service, {'node_id': node['node_id']})
+
+        def send(**args):
+            return authority.call(observations.ACTION, **args)
+
+        args = dict(run_id='80e6b82c-84c6-4b99-aa41-48db2c17aa23', started_at_ms=now - 500,
+                    finished_at_ms=now - 400, native_version_code=1000016, data_version=None,
+                    phase='registration', outcome='registered', error_code=0)
+        registered = send(**args)
+        self.assertEqual(registered, observe()['registration'])
+        self.assertIsNone(observe()['report'])
+        self.assertNotIn('callback_start', observe())
+        start = dict(args, run_id='ca87c2e0-493f-43d3-9b60-e6ba5d3d0d10', started_at_ms=now - 350,
+                     finished_at_ms=None, phase='callback_start', outcome='started')
+        started = send(**start)
+        self.assertEqual(started, observe()['callback_start'])
+        self.assertIsNone(observe()['report'])
+        end = dict(start, finished_at_ms=now, phase='callback_end', outcome='callback_failed', error_code=401)
+        for invalid in (dict(start, finished_at_ms=now), dict(args, outcome='check_finished'),
+                        dict(end, data_version=0), dict(end, error_code=True), dict(end, message='private')):
+            with self.assertRaises(ValueError):
+                send(**invalid)
+        with self.assertRaises(Conflict):
+            send(**dict(end, native_version_code=1000017))
+        failed = send(**end)
+        self.assertEqual(failed['report'], observe()['report'])
+        delayed = dict(end, run_id='27673ee2-496f-4906-a3ae-120f67cc3892', started_at_ms=now - 14400000,
+                       finished_at_ms=now - 14399900, outcome='stopped', error_code=-1)
+        receipt = send(**delayed)
+        self.assertEqual(receipt, send(**delayed))
+        self.assertEqual(failed['report'], observe()['report'])
+        self.assertFalse(observe()['live'])
+        self.assertEqual(before, authority.call('mesh_discover')['session']['network'])
+        with self.assertRaises(Conflict):
+            send(**dict(delayed, error_code=0))

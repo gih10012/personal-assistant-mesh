@@ -59,9 +59,14 @@ export class MaintenanceSupervisor {
     const id: string = util.generateRandomUUID();
     let journal: MaintenanceJournal | null = null;
     let began: boolean = false;
+    const receipt = new MaintenanceReceipt(this.context);
+    this.receipt = receipt;
     try {
       journal = await MaintenanceJournal.open(this.context);
       await journal.begin(id, 'system_work_scheduler'); began = true;
+      try {
+        await receipt.report(journal, id, 'callback_start', started, null, null, 'started', 0, started + 2500);
+      } catch (_) { /* A missing transport must not block scheduled work. */ }
       if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
       try {
         this.screenProbe = new ScheduledScreenProbe(this.context, journal);
@@ -131,16 +136,19 @@ export class MaintenanceSupervisor {
           state.pending.length > 0 ? 'pending_foreground' : 'check_finished';
       await journal.finish(id, outcome, this.stopped, state.active, state.pending.length > 0, syncError);
       const finished = Date.now();
-      if (!this.stopped && finished < deadline) {
-        this.receipt = new MaintenanceReceipt(this.context);
-        try { await this.receipt.report(id, started, finished, state.active, outcome, deadline); }
-        catch (_) { /* Preserve the local run if authority observation did not complete. */ }
-      }
+      try {
+        await receipt.report(journal, id, 'callback_end', started, finished, outcome === 'stopped' ? null : state.active,
+          outcome, syncError, deadline);
+      } catch (_) { /* The next window can recover the original observation. */ }
     } catch (error) {
-      if (journal !== null && began) {
-        await journal.finish(id, this.stopped ? 'stopped' : 'unconfirmed_old_data_retained', this.stopped,
-          0, false, maintenanceErrorCode(error as Error));
-      }
+      const code = maintenanceErrorCode(error as Error);
+      const outcome = this.stopped ? 'stopped' : 'callback_failed';
+      try {
+        if (journal !== null && began) { await journal.finish(id, outcome, this.stopped, 0, false, code); }
+      } catch (_) { /* Try to report the original failure independently. */ }
+      try {
+        await receipt.report(journal, id, 'callback_end', started, Date.now(), null, outcome, code, deadline);
+      } catch (_) { /* Preserve the original exception. */ }
       if (this.stopped) { throw new Error('maintenance_callback_stopped'); }
       throw new MaintenanceApiError(error as Error);
     } finally {

@@ -1,5 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { workScheduler } from '@kit.BackgroundTasksKit';
+import { MaintenanceReceipt } from '../maintenance/MaintenanceReceipt';
+import { maintenanceErrorCode } from '../maintenance/MaintenanceError';
 import { workspaceScheduled } from '../platform/WorkspaceWorkJournal';
 import { SelfMaintenanceClient } from '../selfmaintenance/SelfMaintenanceClient';
 import { UpdateTrust } from '../update/Manifest';
@@ -21,19 +23,44 @@ export function scheduleUpdates(context: common.Context): Promise<void> {
   reconciliation = result.catch((): void => {});
   return result;
 }
+async function registered(job: workScheduler.WorkInfo): Promise<boolean> {
+  const works: workScheduler.WorkInfo[] = await workScheduler.obtainAllWorks();
+  for (const work of works) {
+    if (work.workId !== job.workId) { continue; }
+    if (work.bundleName !== job.bundleName || work.abilityName !== job.abilityName) {
+      throw new Error('update_system_schedule_identity_mismatch');
+    }
+    return true;
+  }
+  return false;
+}
+
 async function reconcile(context: common.Context): Promise<void> {
-  const db: UpdateDB = await UpdateDB.open(context);
+  const started = Date.now();
+  let db: UpdateDB | null = null;
+  let outcome = 'registration_unconfirmed';
+  let code = 0;
   try {
+    db = await UpdateDB.open(context);
     const state = await db.state();
     const updates: boolean = state.trust.length > 0 && (JSON.parse(state.trust) as UpdateTrust).enabled;
     const enrolled: boolean = workspaceScheduled(context);
     const enabled: boolean = updates || enrolled || await new SelfMaintenanceClient(context).isEnabled();
-    const works: workScheduler.WorkInfo[] = await workScheduler.obtainAllWorks();
-    let present: boolean = false;
-    for (let index: number = 0; index < works.length; index++) { if (works[index].workId === UPDATE_WORK_ID) { present = true; } }
-    if (enabled && !present) { workScheduler.startWork(updateWork()); }
-    if (!enabled && present) { workScheduler.stopWork(updateWork(), true); }
+    const job = updateWork();
+    if (enabled !== await registered(job)) {
+      if (enabled) { workScheduler.startWork(job); }
+      else { workScheduler.stopWork(job, true); }
+      if (enabled !== await registered(job)) { throw new Error('update_system_schedule_readback_failed'); }
+    }
     await db.scheduled(enabled);
-  } catch (_) { await db.scheduled(false); throw new Error('update_system_schedule_unavailable'); }
-  finally { await db.close(); }
+    outcome = enabled ? 'registered' : 'disabled';
+  } catch (error) {
+    code = maintenanceErrorCode(error as Error);
+    if (db !== null) { await db.scheduled(false); }
+    throw new Error('update_system_schedule_unavailable');
+  } finally {
+    // Never hold the registration queue or a DB transaction over HTTP.
+    MaintenanceReceipt.registration(context, started, outcome, code).catch((): void => {});
+    if (db !== null) { await db.close(); }
+  }
 }
