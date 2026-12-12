@@ -33,6 +33,9 @@ class API:
             if len({secret for secret, _ in self.peers}) != len(self.peers):
                 raise ValueError('ambiguous_activated_ledger_credential')
             self.activated_ledger_guard = ActivatedLedgerGuards(config)
+            if 'activated_ledger_replica' in config:
+                from .business_writer_replica import ActivatedReplica
+                self.activated_ledger_replica = ActivatedReplica(config)
             return
         from .channel_authority import validate_config as validate_carrier_config, validate_peer as validate_carrier_peer
         carrier_config = validate_carrier_config(config['channel_carrier']) if 'channel_carrier' in config else None
@@ -139,6 +142,9 @@ class API:
     def dispatch(self, method, path, payload, peer):
         guard = getattr(self, 'activated_ledger_guard', None)
         if guard is not None:
+            replica = getattr(self, 'activated_ledger_replica', None)
+            if replica is not None and replica.handles(path, peer):
+                return replica.dispatch(method, path, payload, peer)
             return guard.dispatch(method, path, payload, peer)
         role, node = peer.get('role'), peer.get('node')
         from .native_partial_continuation import dispatch as partial_dispatch
@@ -586,6 +592,9 @@ def serve(config, ready=None):
             ready(server, api, channel)
         server.serve_forever(poll_interval=0.5)
     finally:
+        replica = getattr(api, 'activated_ledger_replica', None)
+        if replica is not None:
+            replica.close()
         if supervisor is not None:
             # Bounded local cleanup is not remote iLink quiescence proof.
             supervisor.stop()

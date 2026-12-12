@@ -649,7 +649,7 @@ class Journal:
             self._cleanup()
             if len(self.snapshots) >= 2:
                 raise ValueError('business_replication_snapshot_capacity')
-            db = sqlite3.connect('file:' + self.store.path + '?mode=ro', uri=True, timeout=10, check_same_thread=False)
+            db = sqlite3.connect(Path(self.store.path).absolute().as_uri() + '?mode=ro', uri=True, timeout=10, check_same_thread=False)
             identity = None
             try:
                 db.execute('PRAGMA query_only=ON')
