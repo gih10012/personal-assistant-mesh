@@ -85,7 +85,8 @@ def advice_summary(advice):
     records = advice.get('records', [])
     shortlist = advice.get('owner_scenario_frontier_candidate_ids', [])
     ordered = sorted(records, key=lambda row: (row['candidate_id'] not in shortlist,
-                     row['candidate_id'] != advice.get('recommendation'), row['candidate_id']))
+                     row['candidate_id'] != advice.get('recommendation'),
+                     row.get('benchmark_point_id') is None, row['candidate_id']))
     summary.update(records=ordered[:8], records_total=len(records), records_truncated=len(records) > 8,
                    decision_sha256_scope=advice.get('decision_sha256_scope',
                        'complete unprojected advice; summary is not the hashed decision'))
@@ -93,7 +94,7 @@ def advice_summary(advice):
     if isinstance(refresh, dict):
         summary['frontier_refresh'] = {key: refresh[key] for key in
             ('request_id', 'status', 'observed_at', 'next_due_at', 'retry_at', 'due',
-             'receipt_sha256', 'model_evidence_sha256', 'numeric_benchmark_imported') if key in refresh}
+             'receipt_sha256', 'model_evidence_sha256', 'numeric_benchmark_imported', 'latest_attempt') if key in refresh}
         summary['frontier_refresh']['source_counts'] = {
             'total': len(refresh.get('sources', [])),
             'fresh': sum(source.get('fresh') is True for source in refresh.get('sources', []))}
