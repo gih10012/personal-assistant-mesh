@@ -49,11 +49,15 @@ and binds it through the original phone session. The notification permission
 dialog opens only when Huawei has assigned a token and notification permission
 is missing. There is no per-message confirmation.
 
-On December 10, the Tokyo receiver enabled this route for the original phone
-with the existing Huawei project service account. The handset's authenticated
-status route confirms the configuration. A token and a real notification
-receipt are both pending. The queued background diagnostic continues to use
-WorkScheduler.
+On December 12 the enrolled phone had bound its token to the original Tokyo
+receiver. Push Kit v3 needs `payload.notification.category`. Use the default
+`MARKETING` category for this project without a self-classification grant.
+Huawei returned HTTP 200 with business code `80100003` on the old request.
+Preserve that original unknown receipt without replay. A subsequent model
+status notice received `80000000` and a provider request ID. This confirms
+provider acceptance only. WorkScheduler callback evidence is separate.
+See [Huawei's notification example](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/push-send-alert/)
+and [response codes](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-references/push-scenariozed-api-response/).
 
 An existing operator or authenticated `owner.notify` worker submits
 `POST /v1/phone/push` with `request_id` and `text` (up to 512 UTF-8 bytes).
