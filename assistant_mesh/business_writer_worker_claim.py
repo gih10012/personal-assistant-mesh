@@ -1,7 +1,6 @@
-"""One exact Worker claim on a pinned activated ledger."""
+"""Worker claims on a pinned activated ledger."""
 from contextlib import closing
 import json
-from pathlib import Path
 import sqlite3
 import time
 
@@ -9,14 +8,13 @@ from .business_checkpoint import _read_snapshot
 from .business_journal import canonical, digest
 from .business_writer_activation import _inspect_activation
 from .business_writer_commit import (
-    COMMITTED, STARTED, _binding, _existing, _identity, _keys, _pin, _record, _require_source, _source,
+    COMMITTED, STARTED, _binding, _existing, _identity, _keys, _pin, _record, _require_core_task,
+    _require_source, _reservation_binding, _source,
 )
-from .business_writer_grant import _client_set
+from .business_writer_http import task_authority
 from .business_writer_handoff import _hash
 from .business_writer_reservation import SETTLE, confirm_replica_mutation
 from .business_writer_seal import _connect, _identifier, _integer
-from .business_writer_startup import _configuration, _evidence, _path, _proof
-from .config import private_json
 from .store import Store
 from .worker_claim_receipts import (
     CLAIM, FORMAT, NEW_ID_WINDOW, RECEIPT, TABLE, _task_digest, confirm, parse_claim, read_receipt, record_receipt,
@@ -24,27 +22,40 @@ from .worker_claim_receipts import (
 
 
 MUTATION = 'amita-business-worker-claim/1'
+PENDING = 'amita-business-worker-claim-pending/1'
 HTTP_FORMAT = 'amita-business-writer-http-worker-claim/1'
 SETTLEMENT_FORMAT = 'amita-business-writer-http-worker-claim-settlement/1'
 SETTLE_ROUTE = '/v1/worker-claim/settle'
 
 
-def _claim_binding(activation, transfer, reservation, mutation, local_holder):
-    if (not isinstance(mutation, dict)
-            or set(mutation) != {'format', 'claim_id', 'worker_node', 'task_id', 'source_epoch', 'capabilities'}
-            or mutation['format'] != MUTATION or not _identifier(mutation['worker_node'])
-            or len(mutation['worker_node']) > 100 or not _integer(mutation['source_epoch'])
-            or not _integer(mutation['source_epoch'] + 1, 1)):
-        raise ValueError('business_writer_worker_claim_invalid')
-    capabilities = mutation['capabilities']
-    if (not isinstance(capabilities, list) or len(capabilities) > 64
+def validate_worker(node, capabilities):
+    if (not _identifier(node) or len(node) > 100 or not isinstance(capabilities, list) or len(capabilities) > 64
             or not all(_identifier(item) for item in capabilities) or len(set(capabilities)) != len(capabilities)):
         raise ValueError('business_writer_worker_claim_capabilities_invalid')
-    _, task_digest = parse_claim(mutation['claim_id'])
-    if task_digest != _task_digest(mutation['task_id']) or reservation.get('operation_id') != mutation['claim_id']:
+
+
+def _claim_binding(activation, transfer, reservation, mutation, local_holder):
+    if not isinstance(mutation, dict) or mutation.get('format') not in (MUTATION, PENDING):
+        raise ValueError('business_writer_worker_claim_invalid')
+    _, task_digest = parse_claim(mutation.get('claim_id'))
+    exact = task_digest is not None
+    fields = {'format', 'claim_id', 'worker_node', 'capabilities'}
+    if exact:
+        fields.update(('task_id', 'source_epoch'))
+    if (set(mutation) != fields or (not exact and mutation['format'] != PENDING)
+            or (exact and (not _integer(mutation['source_epoch']) or not _integer(mutation['source_epoch'] + 1, 1)))):
+        raise ValueError('business_writer_worker_claim_invalid')
+    validate_worker(mutation['worker_node'], mutation['capabilities'])
+    if ((exact and task_digest != _task_digest(mutation['task_id']))
+            or reservation.get('operation_id') != mutation['claim_id']):
         raise ValueError('business_writer_worker_claim_original_identity_required')
-    path, binding = _binding(activation, transfer, reservation, mutation, local_holder)
-    return path, dict(binding, **{key: mutation[key] for key in ('claim_id', 'worker_node', 'source_epoch')})
+    bind = _binding if exact else _reservation_binding
+    path, binding = bind(activation, transfer, reservation, mutation, local_holder)
+    if exact:
+        binding['source_epoch'] = mutation['source_epoch']
+    if mutation['format'] == PENDING:
+        binding['pending_only'] = True
+    return path, dict(binding, claim_id=mutation['claim_id'], worker_node=mutation['worker_node'])
 
 
 def _pin_claim(db, path, activation, inode, *, historical=False):
@@ -59,9 +70,11 @@ def _prior_claim(db, binding):
         if _existing(db, binding) is not None:
             raise ValueError('business_writer_worker_claim_receipt_conflict')
         return dict(status='admission_closed', receipt=receipt)
-    if receipt is not None and (receipt['task_id'], receipt['task_epoch']) not in (
-            (None, None), (binding['task_id'], binding['source_epoch'] + 1)):
-        raise ValueError('business_writer_worker_claim_receipt_binding_conflict')
+    if receipt is not None and (receipt['task_id'], receipt['task_epoch']) != (None, None):
+        if (not _identifier(receipt['task_id']) or not _integer(receipt['task_epoch'], 1)
+                or ('task_id' in binding and (receipt['task_id'], receipt['task_epoch']) != (
+                    binding['task_id'], binding['source_epoch'] + 1))):
+            raise ValueError('business_writer_worker_claim_receipt_binding_conflict')
     prior = _existing(db, binding, expected_result=lambda: receipt)
     if prior is not None:
         if (prior['status'] == 'committed') != (receipt is not None):
@@ -107,23 +120,45 @@ def confirm_worker_claim(response, *, claim_id, worker_node, task_id, source_epo
     return task
 
 
+def _pending_tasks(db, binding):
+    # A poll never resumes an expired execution or leases work whose report
+    # would require a different receiver. Store applies the normal capability,
+    # Leader, native-session and resource checks in this same transaction.
+    query = "SELECT id,context FROM tasks WHERE status='pending'"
+    args = ()
+    if 'task_id' in binding:
+        query += ' AND id=? AND epoch=?'
+        args = binding['task_id'], binding['source_epoch']
+    for row in db.execute(query, args):
+        if not _identifier(row['id']) or json.loads(row['context']).get('remote_proxy'):
+            continue
+        try:
+            _require_core_task(db, row['id'])
+        except ValueError:
+            continue
+        yield row['id']
+
+
 def _claim_in_db(db, binding, capabilities, issued_at):
     task = None
     now = time.time()
-    row = db.execute('SELECT epoch FROM tasks WHERE id=?', (binding['task_id'],)).fetchone()
-    if row is not None and row['epoch'] == binding['source_epoch'] and abs(now - issued_at) <= NEW_ID_WINDOW:
-        # Use Store's regular lease and native/resource guards on the caller's
-        # pinned transaction. The authenticated submission counts as fresh
-        # presence only for the capabilities explicitly fixed by the owner.
+    if binding.get('pending_only'):
+        task_ids = tuple(_pending_tasks(db, binding))
+    else:
+        row = db.execute('SELECT epoch FROM tasks WHERE id=?', (binding['task_id'],)).fetchone()
+        task_ids = (binding['task_id'],) if row is not None and row['epoch'] == binding['source_epoch'] else ()
+    if (task_ids or 'task_id' not in binding) and abs(now - issued_at) <= NEW_ID_WINDOW:
+        # The authenticated submission counts as fresh presence only for
+        # the capabilities explicitly fixed by the owner.
         store = Store.__new__(Store)
         store.clock = time.time
         store.notification_policy = {'mode': 'private'}
         node = binding['worker_node']
         store._heartbeat_in_db(db, node, capabilities)
         store._elect_in_db(db)
-        task = store._claim_in_db(db, node, task_ids=(binding['task_id'],))
-        if task is not None and (task['id'], task['epoch'], task['node']) != (
-                binding['task_id'], binding['source_epoch'] + 1, node):
+        task = store._claim_in_db(db, node, task_ids=task_ids)
+        if task is not None and (task['node'] != node or task['id'] not in task_ids
+                or ('source_epoch' in binding and task['epoch'] != binding['source_epoch'] + 1)):
             raise ValueError('business_writer_worker_claim_selection_unconfirmed')
     return task, record_receipt(db, binding['worker_node'], binding['claim_id'], task, now)
 
@@ -178,35 +213,24 @@ def commit_worker_claim(activation, transfer, reservation, mutation, *, local_ho
 
 
 class ActivatedWorkerClaim:
-    def __init__(self, config, guard):
+    def __init__(self, config, guard, *, authority=None):
         if (set(guard) != {'format', 'startup_policy', 'reservation', 'original_source',
                            'command_member', 'owner_token_file', 'claim'} or guard['format'] != HTTP_FORMAT):
             raise ValueError('business_writer_worker_claim_guard_invalid')
-        startup = private_json(_path(guard['startup_policy']))
-        paths = _configuration(startup)
-        transfer, activation, _ = _evidence(paths)
-        _proof(startup, transfer, activation, activation)
-        holder = startup['holder']
-        if (Path(activation['database']) != paths['database']
-                or ('database' in config and Path(config['database']) != paths['database'])
-                or config.get('node_id', holder) != holder):
-            raise ValueError('business_writer_http_ledger_binding_conflict')
-        voters = private_json(paths['voter_config'])
-        member = guard['command_member']
-        if type(member) is not int or member not in _client_set(voters):
-            raise ValueError('business_writer_command_member_invalid')
+        activation, transfer, holder, self.admission = authority or task_authority(config, guard)
         claim = guard['claim']
+        if authority is None and isinstance(claim, dict) and claim.get('format') == PENDING:
+            raise ValueError('business_writer_worker_claim_guard_invalid')
         reservation = guard['reservation']
         _, binding = _claim_binding(activation, transfer, reservation, claim, holder)
-        self.identity = {key: binding[key] for key in ('claim_id', 'worker_node', 'task_id', 'source_epoch')}
-        self.payload = {key: self.identity[key] for key in ('claim_id', 'task_id', 'source_epoch')}
+        self.payload = {key: binding[key] for key in ('claim_id', 'task_id', 'source_epoch') if key in binding}
+        self.identity = dict(self.payload, worker_node=binding['worker_node'])
         if sum(peer.get('role') == 'worker' and peer.get('node') == binding['worker_node']
                for peer in config['peers']) != 1:
             raise ValueError('business_writer_worker_claim_peer_required')
         self.operation = activation, transfer, reservation, claim
         self.source = dict(local_holder=holder, original_source=guard['original_source'])
-        self.admission = dict(voters=voters, command_member=member, owner_token_file=_path(guard['owner_token_file']))
-        inspect_worker_claim(*self.operation, **self.source)
+        self.previous = inspect_worker_claim(*self.operation, **self.source)
 
     def dispatch(self, method, route, payload, peer):
         if (method != 'POST' or route not in (CLAIM, RECEIPT, SETTLE_ROUTE)

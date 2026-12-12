@@ -591,6 +591,125 @@ class BusinessWriterStartupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'original_ledger_required'):
             api.dispatch('POST', '/v1/tasks', remote, peer)
 
+    def test_enrolled_workers_claim_new_work_and_report_on_the_original_receiver(self):
+        from assistant_mesh.business_writer_worker_admission import WORKER_INTAKE_FORMAT
+        from assistant_mesh.business_writer_reservation import SETTLE
+
+        def save(name, value):
+            path = self.root / name
+            path.write_text(value)
+            path.chmod(0o600)
+            return str(path)
+
+        tokens = {name: save(name, name + '0' * 32) for name in ('operator', 'worker', 'other', 'outsider', 'owner')}
+        voters = dict(voters=[dict(member=m, control_url='http://127.0.0.1:' + str(8000 + m),
+                                   token_file=tokens['operator']) for m in (1, 2)])
+        Path(self.config['voter_config']).write_text(canonical(voters))
+        activation = json.loads(Path(self.config['activation']).read_text())
+        directory = self.root / 'intents'
+        directory.mkdir(mode=0o700)
+        stat = self.database.stat()
+        common = dict(startup_policy=save('startup.json', canonical(self.config)), command_member=1,
+                      intent_directory=str(directory), owner_token_file=tokens['owner'],
+                      ledger_file=dict(device=stat.st_dev, inode=stat.st_ino, activation_sha256=digest(activation)))
+        peers = {name: dict(role='worker', node=name, token_file=tokens[name])
+                 for name in ('worker', 'other', 'outsider')}
+        peers['operator'] = dict(role='operator', token_file=tokens['operator'])
+        policy = dict(common, format=WORKER_INTAKE_FORMAT, workers={'worker': ['compute'], 'other': ['read']})
+        config = dict(port=0, database=str(self.database), peers=list(peers.values()),
+                      activated_ledger_guard=[save('roots.json', canonical(dict(common, format=INTAKE_FORMAT))),
+                                              save('workers.json', canonical(policy))])
+        with self.assertRaisesRegex(ValueError, 'worker_intake_peer_required'):
+            API(dict(config, peers=list(peers.values()) + [dict(peers['worker'], token_file=tokens['owner'])]))
+        calls = []
+        lost = {'report'}
+        def majority(transfer, command, *args, **kwargs):
+            self.assertEqual(transfer, self.proposal)
+            original = command.get('reservation_operation_id', command['operation_id'])
+            intent = json.loads((directory / (digest(original) + '.json')).read_text())
+            calls.append(command)
+            if command['format'] == SETTLE:
+                if original in lost:
+                    lost.remove(original)
+                    raise TimeoutError()
+                return dict(receipt=activation['receipt'], status='settlement_confirmed', command_receipt=command)
+            self.assertEqual(command, intent['reservation'])
+            return dict(receipt=activation['receipt'], status='reservation_confirmed', members=[1, 2],
+                        command_receipt=command, barrier=self.current['barrier'], replica_writer_reservation=original)
+
+        ready = Queue()
+        with patch.object(commit, 'confirm_replica_mutation', side_effect=majority), \
+                patch.object(worker_claim, 'confirm_replica_mutation', side_effect=majority), \
+                patch('assistant_mesh.business_writer_http.confirm_replica_mutation', side_effect=majority):
+            thread = Thread(target=serve, args=(config, lambda server, *_: ready.put(server)), daemon=True)
+            thread.start()
+            server = ready.get(timeout=5)
+            try:
+                url = 'http://127.0.0.1:' + str(server.server_port)
+                worker, other, outsider, operator = (Client(dict(control_url=url, token_file=tokens[name]))
+                    for name in ('worker', 'other', 'outsider', 'operator'))
+                create = dict(id='fresh', request_id='fresh-request', operation_id='fresh-create',
+                              input='New work', required=['compute'], context={'session_scope': 'fresh'})
+                self.assertEqual('settled', operator.request('/v1/tasks', create)['settlement'])
+                poll = dict(claim_id='c1-{}-{}'.format(int(time.time()), 'a' * 32))
+                report = dict(id='fresh', operation_id='report', epoch=1, update_id='finish')
+                body = dict(report, status='completed', checkpoint={'done': True}, result='Done')
+                update, status, settle = '/v1/task/update', '/v1/task/status', '/v1/task/settle'
+                for client, route, payload, code in (
+                        (worker, CLAIM, dict(poll, capabilities=['leader']), 400),
+                        (worker, CLAIM, dict(poll, worker_node='other'), 400),
+                        (operator, CLAIM, poll, 403), (outsider, CLAIM, poll, 403),
+                        (worker, '/v1/claim', {}, 403), (worker, update, body, 403)):
+                    with self.assertRaises(HTTPError) as denied:
+                        client.request(route, payload)
+                    self.assertEqual(code, denied.exception.code)
+                self.assertEqual(2, len(calls))
+                self.assertEqual('unknown', worker.request(RECEIPT, poll)['status'])
+                empty = dict(claim_id=exact_claim_id('fresh'), source_epoch=0, task_id='fresh')
+                response = other.request(CLAIM, empty)
+                self.assertEqual(('committed', 'settled', None),
+                                 (response['status'], response['settlement'], response['task']))
+                self.assertEqual('empty', other.request(RECEIPT, dict(claim_id=empty['claim_id'], reconcile=True))['phase'])
+                fresh = worker.request(CLAIM, poll)
+                self.assertEqual(('committed', 'settled'), (fresh['status'], fresh['settlement']))
+                task = worker_claim.confirm(fresh, poll['claim_id'])
+                self.assertEqual(('fresh', 1, 'worker'), (task['id'], task['epoch'], task['node']))
+                for route, payload in ((RECEIPT, poll), (CLAIM, poll), (update, body)):
+                    with self.assertRaises(HTTPError) as denied:
+                        other.request(route, payload)
+                    self.assertEqual(403, denied.exception.code)
+                saved = len(calls)
+                restarted = API(config)
+                replay = restarted.dispatch('POST', CLAIM, poll, peers['worker'])
+                self.assertTrue(replay['replayed'])
+                self.assertIsNone(replay['task'])
+                self.assertEqual(fresh['receipt'], replay['receipt'])
+                self.assertEqual(replay, worker.request(RECEIPT, poll))
+                self.assertEqual(saved, len(calls))
+
+                result = worker.request(update, body)
+                self.assertEqual(('committed', 'unknown'), (result['status'], result['settlement']))
+                self.assertEqual(result['receipt'], operator.request(status, report)['receipt'])
+                saved = len(calls)
+                self.assertEqual(result['receipt'], restarted.dispatch('POST', update, body, peers['worker'])['receipt'])
+                with self.assertRaises(HTTPError) as denied:
+                    worker.request(update, dict(body, result='changed'))
+                self.assertEqual(400, denied.exception.code)
+                self.assertEqual(saved, len(calls))
+                self.assertEqual('settled', worker.request(settle, report)['status'])
+                self.assertEqual(calls[-1], calls[-2])
+                self.assertEqual('assignment_fenced', worker.request(RECEIPT, dict(poll, reconcile=True))['phase'])
+                stale = worker.request(update, dict(body, update_id='stale', operation_id='stale', result='changed'))
+                self.assertEqual(('not_executed', 'settled'), (stale['status'], stale['settlement']))
+                with sqlite3.connect(self.database) as db:
+                    self.assertEqual(('completed', 'Done', 1), db.execute(
+                        "SELECT status,result,attempts FROM tasks WHERE id='fresh'").fetchone())
+                    self.assertEqual(('pending', 0), db.execute(
+                        "SELECT status,epoch FROM tasks WHERE id='other-eligible'").fetchone())
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
     def test_guarded_operator_creates_the_original_root_task(self):
         def save(name, value):
             path = self.root / name

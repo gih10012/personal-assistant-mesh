@@ -454,6 +454,40 @@ the same IDs through `/v1/task/status` and, if settlement remains unknown,
 `/v1/task/settle`. This policy creates pending roots in the activated
 ledger. Workers and public entry processes need their own qualified routes.
 
+### Enroll Workers for new claims and reports
+
+Add a private `amita-business-writer-http-worker-intake/1` policy alongside
+the operator intake. Use the same `startup_policy`, `command_member`,
+`owner_token_file`, `intent_directory`, and `ledger_file` fields. Add a
+`workers` object mapping each authorized node ID to its capabilities, e.g.
+`{"worker-a":["compute"],"worker-b":["leader"]}`. Each node needs exactly
+one `worker` bearer in the receiver's `peers`. Only configure eligible
+Workers. The server takes the node from authentication and the capabilities
+from this policy. The manifest must cover `worker_claim_receipts`, `nodes`,
+`leader` and `outbox`. Existing operation-specific guards take precedence.
+
+Persist the original Worker poll ID (`c1-<unix-seconds>-<32-lowercase-hex>`)
+before sending `POST /v1/worker-claim` with just `claim_id`. An exact
+`c2` claim also supplies `task_id` and `source_epoch` as described above.
+The receiver saves the intent before reserving it. The committing transaction
+selects an eligible pending core task under the usual lease and resource
+checks and records the assignment or empty result. Tasks requiring the
+entrance, remote delegation or phone runtime stay with their original
+receiver. Only a fresh confirmed assignment can start work. Use
+`worker_claim_receipts.confirm` for polls and `confirm_worker_claim` for
+exact assignments. Duplicates and receipt queries return evidence only.
+
+Use the guarded `/v1/task/update` payload above with the assigned ID and
+epoch and a durable update ID and operation ID per report. The receiver
+requires a matching assignment receipt and uses private notification mode.
+After committing a claim or committing or rejecting a reserved report,
+the receiver attempts settlement. Use the original receipt and settlement
+routes to reconcile a lost reply. A claim receipt lookup accepts
+`reconcile: true` to inspect whether the original lease has been fenced.
+Retain missing outcomes under their original IDs. This listener still
+requires a client implementing the guarded report protocol and exposes
+no general Worker or external delivery routes.
+
 ### Prepare the target SQLite candidate
 
 On the target, use an authenticated Source witness for the sealed journal head.

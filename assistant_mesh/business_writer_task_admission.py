@@ -1,4 +1,4 @@
-"""Persist new operator task intents before reserving a mutation on an activated ledger."""
+"""Persist exact intents before reserving a mutation on an activated ledger."""
 
 import fcntl
 import os
@@ -22,11 +22,10 @@ IDENTIFIERS = {'id', 'request_id', 'operation_id'}
 CONTENT = {'input', 'required', 'context'}
 
 
-class ActivatedTaskAdmission:
-    def __init__(self, config, guard):
-        if (set(guard) != {'format', 'startup_policy', 'command_member', 'owner_token_file', 'intent_directory',
-                           'ledger_file'}
-                or guard['format'] != INTAKE_FORMAT):
+class ActivatedAdmission:
+    def __init__(self, config, guard, *, policy_format, extra_fields=()):
+        fields = {'format', 'startup_policy', 'command_member', 'owner_token_file', 'intent_directory', 'ledger_file'}
+        if set(guard) != fields.union(extra_fields) or guard['format'] != policy_format:
             raise ValueError('business_writer_task_intake_policy_invalid')
         self.config = config
         self.guard = {k: guard[k] for k in ('startup_policy', 'command_member', 'owner_token_file')}
@@ -46,9 +45,9 @@ class ActivatedTaskAdmission:
         if any((parent / '.git').exists() for parent in (self.directory, *self.directory.parents)):
             raise ValueError('business_writer_task_intake_private_intents_required')
 
-    def _intent(self, identity, task):
-        path = self.directory / (digest(identity['operation_id']) + '.json')
-        if task is None:
+    def _intent(self, operation_id, identity, field, mutation, capture):
+        path = self.directory / (digest(operation_id) + '.json')
+        if mutation is None:
             return private_json(path) if path.exists() or path.is_symlink() else None
         fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -57,16 +56,21 @@ class ActivatedTaskAdmission:
                 return private_json(path)
             activation, transfer, holder, _ = self.authority
             reservation = dict(format=RESERVE, **{k: transfer[k] for k in ('role', 'group', 'scope')},
-                               operation_id=identity['operation_id'], grant=activation['receipt']['grant'],
-                               mutation_sha256=digest(task))
-            source = capture_task_create_source(activation, transfer, reservation, task, local_holder=holder)
+                               operation_id=operation_id, grant=activation['receipt']['grant'],
+                               mutation_sha256=digest(mutation))
+            source = capture(activation, transfer, reservation, mutation, local_holder=holder)
             if (source['device'], source['inode']) != self.inode:
                 raise ValueError('business_writer_task_intake_original_ledger_required')
-            intent = dict(identity=identity, task=task, reservation=reservation, original_source=source)
+            intent = dict(identity=identity, reservation=reservation, original_source=source, **{field: mutation})
             atomic_private(path, intent)
             return intent
         finally:
             os.close(fd)
+
+
+class ActivatedTaskAdmission(ActivatedAdmission):
+    def __init__(self, config, guard):
+        super().__init__(config, guard, policy_format=INTAKE_FORMAT)
 
     def dispatch(self, method, path, payload, peer):
         if method != 'POST' or path not in INTAKE_ROUTES or peer.get('role') != 'operator':
@@ -78,7 +82,7 @@ class ActivatedTaskAdmission:
         identity = {key: payload[key] for key in IDENTIFIERS}
         task = _task_create(dict(format=CREATE, task_id=identity['id'], request_id=identity['request_id'],
                                  **{key: payload[key] for key in CONTENT})) if create else None
-        intent = self._intent(identity, task)
+        intent = self._intent(identity['operation_id'], identity, 'task', task, capture_task_create_source)
         if intent is None:
             return dict(identity, format=CREATE_FORMAT, status='unknown')
         if intent['identity'] != identity or (create and digest(task) != digest(intent['task'])):

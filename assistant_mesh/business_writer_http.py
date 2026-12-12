@@ -93,7 +93,7 @@ class ActivatedTaskMutation:
         self.inspect = inspect
         self.commit = commit
         self.route = route
-        self.inspect(*self.operation, **self.source)
+        self.previous = self.inspect(*self.operation, **self.source)
 
     def dispatch(self, method, path, payload, peer):
         control = path == self.route
@@ -149,12 +149,14 @@ ActivatedTaskPause = ActivatedTaskMutation
 
 
 class ActivatedLedgerGuards:
-    """Route predeclared writes on one activated ledger by original identity."""
+    """Route fixed operations and enrolled admissions on one activated ledger."""
 
     def __init__(self, config):
         from .business_writer_task_admission import ActivatedTaskAdmission, INTAKE_FORMAT, INTAKE_ROUTES
         from .business_writer_worker_claim import ActivatedWorkerClaim, CLAIM, HTTP_FORMAT, RECEIPT, SETTLE_ROUTE
+        from .business_writer_worker_admission import ActivatedWorkerAdmission, WORKER_INTAKE_FORMAT
         self.claim_routes = (CLAIM, RECEIPT, SETTLE_ROUTE)
+        self.workers = None
         self.intake_routes = INTAKE_ROUTES
         self.intake = None
         self.claims = {}
@@ -169,12 +171,14 @@ class ActivatedLedgerGuards:
             guard = private_json(_path(path))
             if not isinstance(guard, dict):
                 raise ValueError('business_writer_http_guard_invalid')
-            if guard.get('format') == INTAKE_FORMAT:
-                if self.intake is not None:
+            if guard.get('format') in (INTAKE_FORMAT, WORKER_INTAKE_FORMAT):
+                if guard['format'] == INTAKE_FORMAT and self.intake is None:
+                    admission = self.intake = ActivatedTaskAdmission(config, guard)
+                elif guard['format'] == WORKER_INTAKE_FORMAT and self.workers is None:
+                    admission = self.workers = ActivatedWorkerAdmission(config, guard)
+                else:
                     raise ValueError('business_writer_http_guard_binding_conflict')
-                self.intake = ActivatedTaskAdmission(config, guard)
-                activation, transfer = self.intake.authority[:2]
-                binding = (activation, transfer)
+                binding = admission.authority[:2]
                 if original is not None and binding != original:
                     raise ValueError('business_writer_http_guard_binding_conflict')
                 original = binding
@@ -206,8 +210,12 @@ class ActivatedLedgerGuards:
             mounts, key = self.tasks, payload.get('operation_id')
         else:
             raise PermissionError('business_writer_http_route_not_authorized')
-        if not isinstance(key, str) or key not in mounts:
-            if self.intake is not None and path in self.intake_routes and 'request_id' in payload:
-                return self.intake.dispatch(method, path, payload, peer)
-            raise PermissionError('business_writer_http_original_operation_required')
-        return mounts[key].dispatch(method, path, payload, peer)
+        if isinstance(key, str):
+            if key in mounts:
+                return mounts[key].dispatch(method, path, payload, peer)
+            if key not in self.claims and key not in self.tasks:
+                if self.intake is not None and path in self.intake_routes and 'request_id' in payload:
+                    return self.intake.dispatch(method, path, payload, peer)
+                if self.workers is not None and (path in self.claim_routes or 'update_id' in payload):
+                    return self.workers.dispatch(method, path, payload, peer)
+        raise PermissionError('business_writer_http_original_operation_required')

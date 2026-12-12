@@ -59,11 +59,9 @@ def _worker_report(mutation):
     return json.loads(canonical(mutation))
 
 
-def _binding(activation, transfer, reservation, mutation, local_holder):
+def _reservation_binding(activation, transfer, reservation, mutation, local_holder):
     _validate(transfer, reservation)
-    create = mutation['format'] == CREATE
-    if (reservation['format'] != RESERVE or not _identifier(mutation['task_id'])
-            or digest(mutation) != reservation['mutation_sha256']
+    if (reservation['format'] != RESERVE or digest(mutation) != reservation['mutation_sha256']
             or reservation['grant']['owner'] != local_holder):
         raise ValueError('business_writer_reserved_task_binding_conflict')
     path = Path(activation['database'])
@@ -74,10 +72,18 @@ def _binding(activation, transfer, reservation, mutation, local_holder):
             or digest(_expected(transfer, receipt)[1]) != digest(receipt) or receipt['grant'] != reservation['grant']):
         raise ValueError('business_writer_local_activation_conflict')
     binding = dict(role=reservation['role'], group=reservation['group'], scope=reservation['scope'],
-                   operation_id=reservation['operation_id'], grant=reservation['grant'], task_id=mutation['task_id'],
+                   operation_id=reservation['operation_id'], grant=reservation['grant'],
                    activation_sha256=digest(activation), mutation_sha256=reservation['mutation_sha256'],
                    reservation_sha256=digest(reservation))
-    if create:
+    return path, binding
+
+
+def _binding(activation, transfer, reservation, mutation, local_holder):
+    path, binding = _reservation_binding(activation, transfer, reservation, mutation, local_holder)
+    if not _identifier(mutation['task_id']):
+        raise ValueError('business_writer_reserved_task_binding_conflict')
+    binding['task_id'] = mutation['task_id']
+    if mutation['format'] == CREATE:
         binding['request_id'] = mutation['request_id']
     if mutation['format'] == REPORT:
         binding.update({key: mutation[key] for key in ('update_id', 'node', 'epoch')})
@@ -280,10 +286,9 @@ def commit_worker_report(activation, transfer, reservation, mutation, *, local_h
                    owner_token_file=owner_token_file, timeout=timeout)
 
 
-def _report_store(db, mutation):
+def _require_core_task(db, task_id):
     # The full receiver's entrance/provider hooks need their own authenticated
     # dispatch and finalization. Keep those tasks out of the core report route.
-    task_id = mutation['task_id']
     for table, where, parameters in (
             ('conversation_reply_policies', 'task_id=?', (task_id,)),
             ('entrance_events', 'task_id=?', (task_id,)),
@@ -294,6 +299,10 @@ def _report_store(db, mutation):
     if (Store._phone_workspace_handoff_operation(db, task_id) is not None
             or Store._phone_screen_probe_handoff_operation(db, task_id) is not None):
         raise ValueError('business_writer_worker_report_phone_requires_runtime')
+
+
+def _report_store(db, mutation):
+    _require_core_task(db, mutation['task_id'])
     store = Store.__new__(Store)
     store.clock = time.time
     store.notification_policy = {'mode': mutation['notification_mode']}
