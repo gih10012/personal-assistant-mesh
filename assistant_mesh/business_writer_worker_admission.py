@@ -19,6 +19,7 @@ from .worker_claim_receipts import (
 
 
 WORKER_INTAKE_FORMAT = 'amita-business-writer-http-worker-intake/1'
+WORKER_ROUTE = '/v1/activated-worker'
 REPORT_IDENTITY = {'id', 'operation_id', 'update_id', 'epoch'}
 REPORT_CONTENT = {'checkpoint', 'status', 'result'}
 
@@ -37,6 +38,19 @@ class ActivatedWorkerAdmission(ActivatedAdmission):
             self.workers[node] = list(capabilities)
         with _read_snapshot(self.database) as db:
             _pin_claim(db, self.database, self.authority[0], self.inode, historical=True)
+
+    def unwrap(self, envelope, peer):
+        # A misdirected poll must never look like a valid legacy claim. Check
+        # the intended activation and authenticated identity before admission.
+        if (set(envelope) != {'worker_node', 'activation_sha256', 'route', 'request'}
+                or peer.get('role') != 'worker' or peer.get('node') not in self.workers
+                or peer['node'] != envelope['worker_node']
+                or envelope['activation_sha256'] != digest(self.authority[0])
+                or envelope['route'] not in (CLAIM, RECEIPT, SETTLE_ROUTE, '/v1/task/update',
+                                             '/v1/task/status', '/v1/task/settle')
+                or not isinstance(envelope['request'], dict)):
+            raise PermissionError('business_writer_worker_activation_required')
+        return envelope['route'], envelope['request']
 
     def dispatch(self, method, path, payload, peer):
         claim = path in (CLAIM, RECEIPT, SETTLE_ROUTE)
@@ -141,6 +155,8 @@ class ActivatedWorkerAdmission(ActivatedAdmission):
                 and result['status'] in ('committed', 'not_executed')):
             settlement = operation.settle()
             result.update(settlement=settlement['status'], settlement_operation_id=settlement['settlement_operation_id'])
+            if settlement['status'] == 'settled':
+                result['settlement_receipt'] = settlement['receipt']
             if path == CLAIM and result.get('task') and result['task']['deadline'] <= time.time():
                 result.update(task=None, replayed=True)
         return result

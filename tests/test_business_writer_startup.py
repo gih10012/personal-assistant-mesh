@@ -1,6 +1,6 @@
 """Read-only startup checks using a real signed/activated SQLite handoff."""
 import copy
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 import io
 import json
@@ -591,9 +591,10 @@ class BusinessWriterStartupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'original_ledger_required'):
             api.dispatch('POST', '/v1/tasks', remote, peer)
 
-    def test_enrolled_workers_claim_new_work_and_report_on_the_original_receiver(self):
+    @contextmanager
+    def _enrolled_workers(self):
         from assistant_mesh.business_writer_worker_admission import WORKER_INTAKE_FORMAT
-        from assistant_mesh.business_writer_reservation import SETTLE
+        from assistant_mesh.business_writer_reservation import FORMATS, SETTLE
 
         def save(name, value):
             path = self.root / name
@@ -632,7 +633,9 @@ class BusinessWriterStartupTests(unittest.TestCase):
                 if original in lost:
                     lost.remove(original)
                     raise TimeoutError()
-                return dict(receipt=activation['receipt'], status='settlement_confirmed', command_receipt=command)
+                receipt = dict(command, format=FORMATS[SETTLE], status='applied', index=4 + len(calls),
+                               term=1, request_sha256=digest(command))
+                return dict(receipt=activation['receipt'], status='settlement_confirmed', command_receipt=receipt)
             self.assertEqual(command, intent['reservation'])
             return dict(receipt=activation['receipt'], status='reservation_confirmed', members=[1, 2],
                         command_receipt=command, barrier=self.current['barrier'], replica_writer_reservation=original)
@@ -648,67 +651,157 @@ class BusinessWriterStartupTests(unittest.TestCase):
                 url = 'http://127.0.0.1:' + str(server.server_port)
                 worker, other, outsider, operator = (Client(dict(control_url=url, token_file=tokens[name]))
                     for name in ('worker', 'other', 'outsider', 'operator'))
-                create = dict(id='fresh', request_id='fresh-request', operation_id='fresh-create',
-                              input='New work', required=['compute'], context={'session_scope': 'fresh'})
-                self.assertEqual('settled', operator.request('/v1/tasks', create)['settlement'])
-                poll = dict(claim_id='c1-{}-{}'.format(int(time.time()), 'a' * 32))
-                report = dict(id='fresh', operation_id='report', epoch=1, update_id='finish')
-                body = dict(report, status='completed', checkpoint={'done': True}, result='Done')
-                update, status, settle = '/v1/task/update', '/v1/task/status', '/v1/task/settle'
-                for client, route, payload, code in (
-                        (worker, CLAIM, dict(poll, capabilities=['leader']), 400),
-                        (worker, CLAIM, dict(poll, worker_node='other'), 400),
-                        (operator, CLAIM, poll, 403), (outsider, CLAIM, poll, 403),
-                        (worker, '/v1/claim', {}, 403), (worker, update, body, 403)):
-                    with self.assertRaises(HTTPError) as denied:
-                        client.request(route, payload)
-                    self.assertEqual(code, denied.exception.code)
-                self.assertEqual(2, len(calls))
-                self.assertEqual('unknown', worker.request(RECEIPT, poll)['status'])
-                empty = dict(claim_id=exact_claim_id('fresh'), source_epoch=0, task_id='fresh')
-                response = other.request(CLAIM, empty)
-                self.assertEqual(('committed', 'settled', None),
-                                 (response['status'], response['settlement'], response['task']))
-                self.assertEqual('empty', other.request(RECEIPT, dict(claim_id=empty['claim_id'], reconcile=True))['phase'])
-                fresh = worker.request(CLAIM, poll)
-                self.assertEqual(('committed', 'settled'), (fresh['status'], fresh['settlement']))
-                task = worker_claim.confirm(fresh, poll['claim_id'])
-                self.assertEqual(('fresh', 1, 'worker'), (task['id'], task['epoch'], task['node']))
-                for route, payload in ((RECEIPT, poll), (CLAIM, poll), (update, body)):
-                    with self.assertRaises(HTTPError) as denied:
-                        other.request(route, payload)
-                    self.assertEqual(403, denied.exception.code)
-                saved = len(calls)
-                restarted = API(config)
-                replay = restarted.dispatch('POST', CLAIM, poll, peers['worker'])
-                self.assertTrue(replay['replayed'])
-                self.assertIsNone(replay['task'])
-                self.assertEqual(fresh['receipt'], replay['receipt'])
-                self.assertEqual(replay, worker.request(RECEIPT, poll))
-                self.assertEqual(saved, len(calls))
-
-                result = worker.request(update, body)
-                self.assertEqual(('committed', 'unknown'), (result['status'], result['settlement']))
-                self.assertEqual(result['receipt'], operator.request(status, report)['receipt'])
-                saved = len(calls)
-                self.assertEqual(result['receipt'], restarted.dispatch('POST', update, body, peers['worker'])['receipt'])
-                with self.assertRaises(HTTPError) as denied:
-                    worker.request(update, dict(body, result='changed'))
-                self.assertEqual(400, denied.exception.code)
-                self.assertEqual(saved, len(calls))
-                self.assertEqual('settled', worker.request(settle, report)['status'])
-                self.assertEqual(calls[-1], calls[-2])
-                self.assertEqual('assignment_fenced', worker.request(RECEIPT, dict(poll, reconcile=True))['phase'])
-                stale = worker.request(update, dict(body, update_id='stale', operation_id='stale', result='changed'))
-                self.assertEqual(('not_executed', 'settled'), (stale['status'], stale['settlement']))
-                with sqlite3.connect(self.database) as db:
-                    self.assertEqual(('completed', 'Done', 1), db.execute(
-                        "SELECT status,result,attempts FROM tasks WHERE id='fresh'").fetchone())
-                    self.assertEqual(('pending', 0), db.execute(
-                        "SELECT status,epoch FROM tasks WHERE id='other-eligible'").fetchone())
+                yield worker, other, outsider, operator, config, peers, calls, lost, digest(activation)
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
+
+    def test_enrolled_workers_claim_new_work_and_report_on_the_original_receiver(self):
+        with self._enrolled_workers() as (worker, other, outsider, operator, config, peers, calls, _, _):
+            create = dict(id='fresh', request_id='fresh-request', operation_id='fresh-create',
+                          input='New work', required=['compute'], context={'session_scope': 'fresh'})
+            self.assertEqual('settled', operator.request('/v1/tasks', create)['settlement'])
+            poll = dict(claim_id='c1-{}-{}'.format(int(time.time()), 'a' * 32))
+            report = dict(id='fresh', operation_id='report', epoch=1, update_id='finish')
+            body = dict(report, status='completed', checkpoint={'done': True}, result='Done')
+            update, status, settle = '/v1/task/update', '/v1/task/status', '/v1/task/settle'
+            for client, route, payload, code in (
+                    (worker, CLAIM, dict(poll, capabilities=['leader']), 400),
+                    (worker, CLAIM, dict(poll, worker_node='other'), 400),
+                    (operator, CLAIM, poll, 403), (outsider, CLAIM, poll, 403),
+                    (worker, '/v1/claim', {}, 403), (worker, update, body, 403)):
+                with self.assertRaises(HTTPError) as denied:
+                    client.request(route, payload)
+                self.assertEqual(code, denied.exception.code)
+            self.assertEqual(2, len(calls))
+            self.assertEqual('unknown', worker.request(RECEIPT, poll)['status'])
+            empty = dict(claim_id=exact_claim_id('fresh'), source_epoch=0, task_id='fresh')
+            response = other.request(CLAIM, empty)
+            self.assertEqual(('committed', 'settled', None),
+                             (response['status'], response['settlement'], response['task']))
+            self.assertEqual('empty', other.request(RECEIPT, dict(claim_id=empty['claim_id'], reconcile=True))['phase'])
+            fresh = worker.request(CLAIM, poll)
+            self.assertEqual(('committed', 'settled'), (fresh['status'], fresh['settlement']))
+            task = worker_claim.confirm(fresh, poll['claim_id'])
+            self.assertEqual(('fresh', 1, 'worker'), (task['id'], task['epoch'], task['node']))
+            for route, payload in ((RECEIPT, poll), (CLAIM, poll), (update, body)):
+                with self.assertRaises(HTTPError) as denied:
+                    other.request(route, payload)
+                self.assertEqual(403, denied.exception.code)
+            saved = len(calls)
+            restarted = API(config)
+            replay = restarted.dispatch('POST', CLAIM, poll, peers['worker'])
+            self.assertTrue(replay['replayed'])
+            self.assertIsNone(replay['task'])
+            self.assertEqual(fresh['receipt'], replay['receipt'])
+            self.assertEqual(replay, worker.request(RECEIPT, poll))
+            self.assertEqual(saved, len(calls))
+
+            result = worker.request(update, body)
+            self.assertEqual(('committed', 'unknown'), (result['status'], result['settlement']))
+            self.assertEqual(result['receipt'], operator.request(status, report)['receipt'])
+            saved = len(calls)
+            self.assertEqual(result['receipt'], restarted.dispatch('POST', update, body, peers['worker'])['receipt'])
+            with self.assertRaises(HTTPError) as denied:
+                worker.request(update, dict(body, result='changed'))
+            self.assertEqual(400, denied.exception.code)
+            self.assertEqual(saved, len(calls))
+            self.assertEqual('settled', worker.request(settle, report)['status'])
+            self.assertEqual(calls[-1], calls[-2])
+            self.assertEqual('assignment_fenced', worker.request(RECEIPT, dict(poll, reconcile=True))['phase'])
+            stale = worker.request(update, dict(body, update_id='stale', operation_id='stale', result='changed'))
+            self.assertEqual(('not_executed', 'settled'), (stale['status'], stale['settlement']))
+            with sqlite3.connect(self.database) as db:
+                self.assertEqual(('completed', 'Done', 1), db.execute(
+                    "SELECT status,result,attempts FROM tasks WHERE id='fresh'").fetchone())
+                self.assertEqual(('pending', 0), db.execute(
+                    "SELECT status,epoch FROM tasks WHERE id='other-eligible'").fetchone())
+
+    def test_rolling_worker_uses_pinned_intake_and_reconciles_original_report_after_restart(self):
+        from types import SimpleNamespace
+        from assistant_mesh.business_writer_worker_admission import WORKER_ROUTE
+        from assistant_mesh.business_writer_worker_client import ActivatedWorkerClient, UPDATE, STATUS, REPORT_SETTLE
+        from assistant_mesh.rolling_worker import ClaimGate
+        from assistant_mesh.worker import Worker
+        from tests.test_rolling_runtime import _Session
+
+        reports = self.root / 'private-reports'
+        reports.mkdir(mode=0o700)
+        with self._enrolled_workers() as (client, _, _, operator, _, _, calls, lost, pin):
+            config = dict(node_id='worker', durable_worker_claims=True,
+                          activated_worker=dict(activation_sha256=pin, report_directory=str(reports)))
+            session = _Session()
+            with self.assertRaisesRegex(ValueError, 'native_history_and_coordination_unavailable'):
+                ClaimGate.for_worker(Worker(config, client=client), session)
+            with self.assertRaises(HTTPError) as denied:
+                client.request(WORKER_ROUTE, dict(worker_node='worker', activation_sha256='0' * 64,
+                    route=CLAIM, request=dict(claim_id='c1-{}-{}'.format(int(time.time()), '0' * 32))))
+            self.assertEqual(403, denied.exception.code)
+            self.assertFalse(calls)
+            operator.request('/v1/tasks', dict(id='original-core', operation_id='create-core',
+                request_id='core-request', input='Work', required=['compute'], context={'session_scope': 'core'}))
+            submitted = []
+            identity = dict(id='original-core', epoch=1, operation_id='core-report-op', update_id='original-update')
+
+            def dispatch(route, envelope):
+                self.assertEqual(WORKER_ROUTE, route)
+                action, body = envelope['route'], envelope['request']
+                submitted.append((action, body))
+                if action == CLAIM:
+                    self.assertEqual(('admit', {'claim': body['claim_id']}), session.actions[-1])
+                    lost.add(body['claim_id'])  # first settlement reply is lost
+                if action == UPDATE:
+                    intent = json.loads((reports / (digest(body['operation_id']) + '.json')).read_text())
+                    self.assertEqual('unknown', intent['status'])
+                    self.assertEqual({k: body[k] for k in identity}, intent['identity'])
+                    self.assertEqual(submitted[0][1]['claim_id'], intent['claim_id'])
+                if action == STATUS:
+                    raise TimeoutError('status unavailable')
+                response = client.request(route, envelope)
+                if action == UPDATE and body['status'] == 'completed':
+                    raise TimeoutError('lost final acknowledgement')
+                return response
+
+            core = SimpleNamespace(config=config, client=SimpleNamespace(request=dispatch))
+            gate = ClaimGate.for_worker(core, session)
+            worker = Worker(config, client=gate)
+            worker.tick(force=True)
+            worker.current = gate.request('/v1/claim', {})['task']
+            self.assertEqual('original-core', worker.current['id'])
+            self.assertEqual([CLAIM, worker_claim.SETTLE_ROUTE], [item[0] for item in submitted])
+            worker.current['checkpoint']['operation_id'] = 'original-native-id'
+            worker.tick(force=True, require_ack=True)
+            self.assertEqual('original-native-id', gate.task['checkpoint']['operation_id'])
+            final = dict(identity, checkpoint={'side_effect_started': False}, status='completed', result='Private answer')
+            with self.assertRaises(TimeoutError):
+                gate.request(UPDATE, final)
+            self.assertTrue(gate.unknown)
+            with self.assertRaises(ValueError):
+                gate.request(UPDATE, dict(id='original-core', epoch=1, status='needs_review'))
+            self.assertEqual(identity, submitted[-1][1])
+            self.assertEqual([UPDATE, UPDATE, STATUS], [item[0] for item in submitted[2:]])
+            path = reports / (digest('core-report-op') + '.json')
+            self.assertEqual('unknown', json.loads(path.read_text())['status'])
+            self.assertNotIn('Private answer', path.read_text())
+            lost.add('core-report-op')
+            with self.assertRaisesRegex(ValueError, 'settlement_unconfirmed'):
+                ActivatedWorkerClient(config, client).reconcile_report('core-report-op')
+            pending = json.loads(path.read_text())
+            self.assertEqual(('unknown', 'committed', 'unknown'),
+                             (pending['status'], pending['outcome'], pending['settlement']))
+            saved = len(calls)
+            with patch.object(client, 'request', wraps=client.request) as observed:
+                reconciled = ActivatedWorkerClient(config, client).reconcile_report('core-report-op')
+                self.assertEqual([(STATUS, identity), (REPORT_SETTLE, identity)],
+                    [(call.args[1]['route'], call.args[1]['request']) for call in observed.call_args_list])
+            self.assertEqual(('committed', 'settled'), (reconciled['status'], reconciled['settlement']))
+            self.assertEqual(pending['evidence_sha256'], reconciled['evidence_sha256'])
+            self.assertEqual(calls[-1], calls[-2])
+            self.assertEqual(saved + 1, len(calls))
+            self.assertEqual('core-report-op', calls[-1]['reservation_operation_id'])
+            with sqlite3.connect(self.database) as db:
+                self.assertEqual(('completed', 'Private answer', 1), db.execute(
+                    "SELECT status,result,attempts FROM tasks WHERE id='original-core'").fetchone())
 
     def test_guarded_operator_creates_the_original_root_task(self):
         def save(name, value):

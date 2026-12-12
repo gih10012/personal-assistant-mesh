@@ -494,6 +494,8 @@ def main():
         return serve(config)
     if args.command == 'worker':
         from .worker import Worker
+        if 'activated_worker' in config:
+            parser.error('activated_worker_native_history_and_coordination_unavailable')
         return Worker(config, config_path=str(Path(args.config).expanduser().resolve())).run()
     if args.command == 'node':
         from .node import run

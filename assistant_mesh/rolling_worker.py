@@ -142,6 +142,19 @@ class ClaimGate:
         self.claim_backoff = BoundedBackoff(2, 30)
         self.next_claim_read = 0
 
+    @classmethod
+    def for_worker(cls, worker, session):
+        config = getattr(worker, 'config', {})
+        client = worker.client
+        if 'activated_worker' in config:
+            # The activated core receiver has no native session commit,
+            # restoration or agent coordination routes. Fail before polling.
+            if callable(getattr(worker, 'open_backend', None)):
+                raise ValueError('activated_worker_native_history_and_coordination_unavailable')
+            from .business_writer_worker_client import ActivatedWorkerClient
+            client = ActivatedWorkerClient(config, client)
+        return cls(client, session, durable_claims=config.get('durable_worker_claims') is True)
+
     def __getattr__(self, name):
         return getattr(self.original, name)
 
@@ -284,8 +297,7 @@ def run_worker(factory, session=None):
             if session.state == 'stopped' or session.stop.is_set():
                 return 0
         worker = factory()
-        gate = ClaimGate(worker.client, session,
-                         durable_claims=getattr(worker, 'config', {}).get('durable_worker_claims') is True)
+        gate = ClaimGate.for_worker(worker, session)
         worker.client = gate
         while not worker.stop.is_set():
             if session.connected and gate.unsettled_claim is not None:

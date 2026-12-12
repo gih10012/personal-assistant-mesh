@@ -322,6 +322,15 @@ def _apply(db, mutation, binding, manifest):
             raise ValueError('business_writer_worker_report_outbox_coverage_required')
         store._update_task_in_db(db, binding['task_id'], binding['node'], binding['epoch'],
                                  mutation['checkpoint'], mutation['result'], mutation['status'])
+        # Enrolled Workers carry presence on their fenced checkpoints. Never
+        # elect here or revive an expired Leader term with a delayed report.
+        if (mutation['status'] is None and {'worker_claim_receipts', 'nodes', 'leader'} <= set(manifest['tables'])
+                and db.execute('SELECT 1 FROM worker_claim_receipts WHERE node=? AND task_id=? AND task_epoch=?',
+                               (binding['node'], binding['task_id'], binding['epoch'])).fetchone()):
+            now = store.clock()
+            db.execute('UPDATE nodes SET seen=? WHERE id=?', (now, binding['node']))
+            db.execute('UPDATE leader SET deadline=? WHERE node=? AND epoch=? AND deadline>?',
+                       (now + 90, binding['node'], task['leader_epoch'], now))
         return _result(binding)
     if db.execute('SELECT 1 FROM tasks WHERE id=?', (binding['task_id'],)).fetchone():
         raise ValueError('business_writer_task_create_identity_conflict')

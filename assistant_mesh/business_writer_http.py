@@ -154,7 +154,8 @@ class ActivatedLedgerGuards:
     def __init__(self, config):
         from .business_writer_task_admission import ActivatedTaskAdmission, INTAKE_FORMAT, INTAKE_ROUTES
         from .business_writer_worker_claim import ActivatedWorkerClaim, CLAIM, HTTP_FORMAT, RECEIPT, SETTLE_ROUTE
-        from .business_writer_worker_admission import ActivatedWorkerAdmission, WORKER_INTAKE_FORMAT
+        from .business_writer_worker_admission import ActivatedWorkerAdmission, WORKER_INTAKE_FORMAT, WORKER_ROUTE
+        self.worker_route = WORKER_ROUTE
         self.claim_routes = (CLAIM, RECEIPT, SETTLE_ROUTE)
         self.workers = None
         self.intake_routes = INTAKE_ROUTES
@@ -204,6 +205,8 @@ class ActivatedLedgerGuards:
             return self.single.dispatch(method, path, payload, peer)
         if not isinstance(payload, dict) or method != 'POST':
             raise PermissionError('business_writer_http_route_not_authorized')
+        if path == self.worker_route and self.workers is not None:
+            path, payload = self.workers.unwrap(payload, peer)
         if path in self.claim_routes:
             mounts, key = self.claims, payload.get('claim_id')
         elif path in ('/v1/tasks', '/v1/task/update', '/v1/task/control', '/v1/task/status', '/v1/task/settle'):
