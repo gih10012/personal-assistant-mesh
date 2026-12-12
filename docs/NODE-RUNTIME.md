@@ -129,6 +129,23 @@ python3 -m assistant_mesh --config /absolute/private/node.json node
 
 ## 连续记忆、自治和恢复
 
+### AMITA 独立 Codex 环境
+
+每个计算节点给 AMITA 指定独立的 `auth_home`，启用
+`strict_auth_home` 和原生记忆。授权由本人在该配置内完成。安装
+`amita-worker@amita-workers` 时，在该节点的 AMITA 配置内用原生 Codex CLI
+登记仓库的本地 marketplace，再安装插件。插件提供设备查询和入口跟进 Skill。
+设备专属插件只在可使用原设备能力的节点启用。
+
+核对当前实际配置中的账号类型，用 `skills/list` 验证 Skill 发现。迁移会话时
+用原任务保存的选定 Codex artifact 恢复同一 thread，沿原回执核对。owner 通用
+记忆可先存入 AMITA 工作区独立文档，由本工作区的 `AGENTS.md` 按需引用。通过
+受信渠道同步这个选定版本。Codex 继续在各节点自己的环境维护生成的记忆。
+
+2026-12-12 东京和笔记本的 AMITA 配置均读到两项原生 Skill，笔记本额外装有
+本机 niri 插件。笔记本 Claw 和 Leader 切换后已读到新心跳。Claw 原 thread
+可在独立配置中读回。同一份选定偏好已由两端核对，持续联邦同步仍待实现。
+
 Codex 部署不能只检查 `--version`。维护工具支持同一官方完整 artifact 的
 保留布局安装，要求明确版本、target 和整个 artifact 的 SHA256：
 

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "amita-worker",
+  "version": "0.1.0",
+  "description": "Device queries and conversation follow-up for an enrolled AMITA Codex Worker.",
+  "author": { "name": "gih10012" },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "AMITA Worker",
+        "shortDescription": "Device queries and entrance follow-up",
+        "category": "Productivity"
+      }
+    }
+  }
+}
