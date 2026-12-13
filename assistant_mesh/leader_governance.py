@@ -215,13 +215,29 @@ class Governance:
             if (not isinstance(role_profile, dict) or not text(role_profile.get('model'))
                     or not text(role_profile.get('reasoning_effort'))):
                 raise GovernanceError('governance_role_profile_incomplete')
-        preferred = rating.get('route_id') or (self.policy or {}).get('defaults', {}).get(rating['difficulty'])
+        requested = rating.get('route_id')
+        preferred = requested or (self.policy or {}).get('defaults', {}).get(rating['difficulty'])
+        def matches_profile(route):
+            return bool(role_profile and route['model'] == role_profile['model']
+                        and route['effort'] == role_profile['reasoning_effort'])
+
         candidates = [r for r in self.routes.values() if rating['difficulty'] in r['difficulties']
-                      and (rating['difficulty'] != 'D3' or r['quality'] == 'strong')]
+                      and (rating['difficulty'] != 'D3' or r['quality'] == 'strong')
+                      and (r['effort'] != 'persistent' or r['id'] == requested
+                           or (not requested and matches_profile(r)))]
         return sorted(candidates, key=lambda r: (
-            not (role_profile and r['model'] == role_profile['model']
-                 and r['effort'] == role_profile['reasoning_effort']),
+            r['id'] != requested, not matches_profile(r),
             r['id'] != preferred, r.get('marginal_cost_usd', 0), r['id']))
+
+    def has_rating(self, task):
+        """An explicit rating can follow a task outside the original project."""
+        context = task.get('context')
+        if isinstance(context, dict) and 'governance' in context:
+            return True
+        if not task.get('id'):
+            return False
+        with self.transaction() as db:
+            return db.execute('SELECT 1 FROM task_ratings WHERE task_id=?', (task['id'],)).fetchone() is not None
 
     def task_rating(self, task, persist=False):
         with self.transaction() as db:
@@ -239,7 +255,9 @@ class Governance:
         route = self.select_route(rating, role_profile)
         return {'rating': rating, 'route': dict(route), 'policy_revision': self.policy['revision'],
                 'policy_sha256': self.policy_hash, 'quota_policy': 'wait_for_qualified_route',
-                'selection_basis': 'owner_role_profile' if role_profile is not None else 'task_route_or_default',
+                'selection_basis': 'owner_role_profile' if role_profile and route['id'] != rating.get('route_id')
+                    and (route['model'], route['effort']) == (role_profile['model'], role_profile['reasoning_effort'])
+                    else 'task_route_or_default',
                 'automatic_free_or_pi_fallback': False, 'independent_quality_verified': False,
                 'qualified_free_routes_allowed': True, 'model_outage_switches_harness': False}
 

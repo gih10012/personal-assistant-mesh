@@ -142,9 +142,26 @@ python3 -m assistant_mesh --config /absolute/private/node.json node
 记忆可先存入 AMITA 工作区独立文档，由本工作区的 `AGENTS.md` 按需引用。通过
 受信渠道同步这个选定版本。Codex 继续在各节点自己的环境维护生成的记忆。
 
-2026-12-12 东京和笔记本的 AMITA 配置均读到两项原生 Skill，笔记本额外装有
-本机 niri 插件。笔记本 Claw 和 Leader 切换后已读到新心跳。Claw 原 thread
-可在独立配置中读回。同一份选定偏好已由两端核对，持续联邦同步仍待实现。
+2026-12-12 使用各自专用配置运行 [原生能力检查](../deploy/NATIVE-PROFILE-PROBE.md)。
+东京读到 19 个已启用插件、32 个已启用 Skill，笔记本读到 20 个插件和 9 个
+Skill。两端的记忆、记忆使用和生成设置全部启用。数量包含账户可见的插件，
+具体工具权限需分别核对。笔记本的 niri 插件留在原设备。Claw 原 thread
+可在独立配置中读回。两端已启用通用偏好的增量同步。
+
+### 通用偏好同步
+
+把选定条目写进专用私有仓库的 `OWNER-PREFERENCES.md`。工作区同名文件
+指向这份文档，使用编辑器原子替换时应先解析其真实路径。原生 Codex
+会话、自动生成的记忆、凭据和本机插件各自独立。当前节点由
+`amita-shared-preferences.service` 记录本机修订。笔记本使用原 SSH
+身份与东京交换修订，东京从本地待合并分支接收。两端每两分钟检查一次。
+
+在私有仓库上设置 `amita.memoryNode` 和节点专属的 Git 署名，主分支为
+`shared`，两端共用已审阅的初始版本。发起连接的一端用私有环境文件
+`~/.config/amita/shared-preferences.env` 指定 `AMITA_MEMORY_PEER_ARGS="--peer tokyo"`。
+通过 `git log --all --oneline` 追踪来源。撤销偏好时从文档移除对应条目。
+独立修订可自动合并。同一处修改冲突时，服务输出 `needs_merge` 和双方
+版本号。负责的 Agent 核对两边内容后合并原分支，保留两个父版本。
 
 Codex 部署不能只检查 `--version`。维护工具支持同一官方完整 artifact 的
 保留布局安装，要求明确版本、target 和整个 artifact 的 SHA256：

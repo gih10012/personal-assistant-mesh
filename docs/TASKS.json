@@ -2,14 +2,22 @@
   "schema": 1,
   "project": "personal-assistant-mesh",
   "goal_status": "active",
-  "updated_at": "2026-12-11",
+  "updated_at": "2026-12-13",
   "plan": "docs/PLAN.md",
   "effective_owner_goal": "docs/GOAL.md",
+  "owner_direction_20261212_model_routing": {
+    "goal": "docs/GOAL.md#2026-12-12-模型分工与持续执行",
+    "task_ids": ["PAM-004", "PAM-007", "PAM-010"],
+    "policy": "owner-governance-20261212-aa-v3",
+    "current_state": "两端 Leader 与 Claw 已滚动部署。两节点从各自的受管目录匹配 AA 具体档位。东京在任 Leader 已完成选型，原生轮次确认 D3 实际为 GPT-6.3 Astra/xhigh。D1 用 Luna/max，D2 用 6.2 Sol/high，长任务按需显式选择 advanced-persistent。",
+    "follow_up": "把近期授权、额度和实际调用证据接入建议。Persistent 预选已确认，待真正需要持续执行的任务提供轮次证据。沿原任务和回执接续。",
+    "native_goal_created_at": 1795086591
+  },
   "owner_direction_20261211_codex_environments": {
     "goal": "docs/GOAL.md#2026-12-11-全节点-codex-环境与通用记忆",
-    "status": "已记录，待实施与验收",
+    "status": "东京与笔记本已启用独立 AMITA 原生配置，实测双向合并各自新增的通用偏好。两个工作区均已读回插件、Skill、记忆使用与生成开关。",
     "scope": "所有能够运行 AMITA Codex Worker 的节点。独立维护 AMITA 配置、原生会话、记忆、Skill、插件和 MCP。",
-    "follow_up": "盘点现有受管配置并延续原会话，按节点和角色部署独立环境，导入本机对 AMITA 有用的通用偏好，再接通受信节点间的有来源记忆同步。",
+    "follow_up": "按节点与真实角色继续核对原生记忆和插件的使用情况。可迁移的能力按需要分发，桌面能力留在已授权的设备。",
     "acceptance": "至少两个节点同步同一个选定条目，各自的 AMITA 记忆、Skill 和插件实用可查。普通 Codex 状态与设备绑定能力通过原入口核对。",
     "task_ids": ["PAM-003", "PAM-005", "PAM-006", "PAM-010"],
     "native_goal_created_at": 1795086591

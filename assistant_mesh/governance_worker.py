@@ -32,6 +32,10 @@ def make_worker(worker_class, codex_class, governance, scopes=(), profile_loader
 
             def current_profile(agent):
                 if not getattr(agent, '_route_binding', None):
+                    # Codex has already verified the task's model and effort
+                    # against its account. Keep the same pair on turn/start.
+                    if getattr(agent, 'routing_selection', None):
+                        return None
                     return profile_loader(agent) if profile_loader is not None else None
                 route = agent._route_binding['route']
                 return dict(model=route['model'], reasoning_effort=route['effort'],
@@ -144,9 +148,18 @@ def make_worker(worker_class, codex_class, governance, scopes=(), profile_loader
             # EntranceWorker decorators still own closed-failure/full-history.
             super(GovernedWorker, self).__init__(config, backend=QuotaObservedCodex, **options)
 
+        def _governed(self, task):
+            # Only the installed Worker can enable rated tasks across scopes.
+            # The caller cannot opt a task out of a mandatory scope or remove
+            # a saved decision by dropping the in-band rating.
+            return (task.get('scope') in scopes or
+                    (self.config.get('govern_rated_tasks') is True and governance.has_rating(task)))
+
         def _role_profile(self, task):
             from .task_model import preference
-            if self.config['codex'].get('task_model_routing') is True and not (task.get('context') or {}).get('governance', {}).get('route_id'):
+            rating = (task.get('context') or {}).get('governance', {})
+            if (self.config['codex'].get('task_model_routing') is True and isinstance(rating, dict)
+                    and not rating.get('route_id')):
                 from .model_recovery import startable
                 if startable(task):
                     return preference(self.config, task, hasattr(self, 'entrance_policy'))
@@ -155,7 +168,7 @@ def make_worker(worker_class, codex_class, governance, scopes=(), profile_loader
         def model_recovery_state(self, task=None):
             """Supervisor-facing local read; never starts account/model RPCs."""
             task = self.current if task is None else task
-            if task is None or task.get('scope') not in scopes:
+            if task is None or not self._governed(task):
                 return dict(status='not_governed', next_recheck_at=None,
                             network_ready_independent=True, automatic_task_replay=False)
             role = self._role_profile(task)
@@ -171,7 +184,7 @@ def make_worker(worker_class, codex_class, governance, scopes=(), profile_loader
 
         def open_backend(self):
             task = self.current
-            self._governance_enabled = task.get('scope') in scopes
+            self._governance_enabled = self._governed(task)
             if not self._governance_enabled:
                 self._governance_binding = self._governance_attempt = None
                 return super(GovernedWorker, self).open_backend()
