@@ -239,12 +239,76 @@ def _execution_child(item, event, calls):
     return True
 
 
+def _patch_literal(source):
+    """Recognize one legacy, standalone JSON-literal call without running JS."""
+    require(isinstance(source, str), 'invalid_patch_source')
+    before, marker, rest = source.replace('\r\n', '\n').partition('text(await tools.apply_patch(')
+    literal, _, after = rest.partition('\n')
+    require(marker and not before.rpartition('\n')[2].strip()
+            and 'apply_patch' not in before and 'apply_patch' not in after
+            and '/*' not in before and '`' not in before and '\\\n' not in before,
+            'ambiguous_patch_source')
+    literal = literal.rstrip()
+    if literal.endswith(';'):
+        literal = literal[:-1]
+    require(literal.startswith('"') and literal.endswith('"))'), 'invalid_patch_source')
+    try:
+        return json.loads(literal[:-2])
+    except ValueError:
+        raise Conflict('native_partial_invalid_patch_literal') from None
+
+
+def _file_change_child(item, event, source):
+    """Match a completion-only native patch receipt to its pending outer exec."""
+    shape(item, ('type', 'id', 'changes', 'status', 'stdout', 'stderr'))
+    require(event == 'item_completed' and item['status'] == 'completed'
+            and isinstance(item['stdout'], str) and isinstance(item['stderr'], str),
+            'file_change_not_completed')
+    require(isinstance(item['id'], str) and item['id'].startswith('exec-'), 'invalid_patch_id')
+    native_id(item['id'][5:])
+    changes = item['changes']
+    require(isinstance(changes, dict) and 1 <= len(changes) <= 9, 'invalid_patch_changes')
+    lines = _patch_literal(source).rstrip('\n').split('\n')
+    require(lines[0] == '*** Begin Patch' and lines[-1] == '*** End Patch', 'invalid_patch_envelope')
+    seen = set()
+    index = 1
+    while index < len(lines) - 1:
+        header, _, path = lines[index].partition(': ')
+        require(header in ('*** Add File', '*** Update File') and path.startswith('/')
+                and path == path.strip() and not any(ord(c) < 32 for c in path)
+                and not set(path[1:].split('/')).intersection(('', '.', '..'))
+                and path in changes and path not in seen, 'patch_path_changed')
+        seen.add(path)
+        start = index = index + 1
+        while index < len(lines) - 1 and not lines[index].startswith('*** '):
+            index += 1
+        body = lines[start:index]
+        change = changes[path]
+        if header == '*** Add File':
+            shape(change, ('type', 'content'))
+            require(change['type'] == 'add' and all(line.startswith('+') for line in body),
+                    'invalid_patch_add')
+            content = '\n'.join(line[1:] for line in body)
+            require(change['content'] in (content, content + '\n'), 'patch_content_changed')
+        else:
+            shape(change, ('type', 'unified_diff', 'move_path'))
+            require(change['type'] == 'update' and change['move_path'] is None
+                    and isinstance(change['unified_diff'], str) and change['unified_diff'].strip()
+                    and body and all(not line or line.startswith(('@@', ' ', '+', '-')) for line in body)
+                    and any(line.startswith(('+', '-')) for line in body), 'invalid_patch_update')
+            if lines[index] == '*** End of File':
+                index += 1
+    require(seen == set(changes), 'patch_path_changed')
+
+
 def history_receipts(raw, thread, turn):
     """Bind complete native bytes and receipt pairing; do not interpret Shell."""
     require(raw.endswith(b'\n'), 'history_incomplete_line')
     active, starts, completes, calls, outputs = False, 0, 0, {}, {}
     started_items = set()
     event_tools = set()
+    pending_exec, patched_calls = {}, set()
+    native_items, patch_ids = set(), set()
     lines = raw.splitlines(keepends=True)
     for index, line in enumerate(lines):
         require(len(line) <= MAX_LINE, 'history_line_budget')
@@ -274,12 +338,24 @@ def history_receipts(raw, thread, turn):
             elif event in ('item_started', 'item_completed'):
                 native = item.get('item'); require(isinstance(native, dict), 'unknown_native_item')
                 key = native.get('id')
-                if (native.get('type') not in ('UserMessage', 'AgentMessage', 'Reasoning', 'Plan', 'ContextCompaction')
+                if key is not None:
+                    name(key)
+                    require(key not in patch_ids, 'duplicate_patch_id')
+                if native.get('type') == 'FileChange' and (
+                        'call_id' not in native or (key and key.startswith('exec-'))):
+                    require(len(pending_exec) == 1, 'unbound_file_change')
+                    call, source = next(iter(pending_exec.items()))
+                    require(call not in patched_calls and key not in native_items and key not in calls,
+                            'duplicate_file_change')
+                    _file_change_child(native, event, source)
+                    patch_ids.add(key)
+                    patched_calls.add(call)
+                elif (native.get('type') not in ('UserMessage', 'AgentMessage', 'Reasoning', 'Plan', 'ContextCompaction')
                         and not _execution_child(native, event, calls)):
                     tool = native.get('call_id') or key
                     name(tool); event_tools.add(tool)
                 if key is not None:
-                    name(key)
+                    native_items.add(key)
                     if event == 'item_started':
                         require(key not in started_items, 'duplicate_native_item'); started_items.add(key)
                     else:
@@ -290,10 +366,17 @@ def history_receipts(raw, thread, turn):
         elif kind == 'response_item':
             if event in ('custom_tool_call', 'function_call'):
                 call = item.get('call_id'); name(call)
-                require(call not in calls, 'duplicate_tool_call'); calls[call] = hashlib.sha256(line).hexdigest()
+                require(call not in calls and call not in patch_ids, 'duplicate_tool_call')
+                calls[call] = hashlib.sha256(line).hexdigest()
+                if event == 'custom_tool_call' and item.get('name') == 'exec':
+                    pending_exec[call] = item.get('input')
             elif event in ('custom_tool_call_output', 'function_call_output'):
                 call = item.get('call_id'); name(call)
                 require(call in calls and call not in outputs, 'unmatched_tool_output')
+                if call in patched_calls:
+                    require(event == 'custom_tool_call_output' and item.get('output') is not None,
+                            'unmatched_patch_output')
+                pending_exec.pop(call, None)
                 outputs[call] = hashlib.sha256(line).hexdigest()
             else:
                 require(event in ('message', 'reasoning', 'additional_tools'), 'unknown_response_item')

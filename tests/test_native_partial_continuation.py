@@ -275,6 +275,97 @@ class NativePartialContinuationTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             partial.history_receipts(self.raw(before + [event(unknown), self.output, self.records[-1]]), self.thread, self.turn)
 
+    def patch_receipt(self, additions=1):
+        patch = '*** Begin Patch\n*** Update File: /fixture/old\n@@\n-old\n+new\n'
+        changes = {'/fixture/old': {'type': 'update', 'unified_diff': '@@ -1 +1 @@\n-old\n+new\n',
+                                    'move_path': None}}
+        for number in range(additions):
+            path = '/fixture/new-' + str(number)
+            patch += '*** Add File: ' + path + '\n+first\n+second\n'
+            changes[path] = {'type': 'add', 'content': 'first\nsecond' + ('\n' if number else '')}
+        self.call['payload']['input'] = 'text(await tools.apply_patch(' + json.dumps(patch + '*** End Patch\n') + '))'
+        child = {'type': 'FileChange', 'id': 'exec-33333333-3333-4333-8333-333333333333',
+                 'status': 'completed', 'stdout': 'applied', 'stderr': '', 'changes': changes}
+        return {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': child}}
+
+    def test_patch_child_keeps_original_receipts_and_requires_explicit_review(self):
+        child = self.patch_receipt(additions=8)
+        source = self.call['payload']['input']
+        self.call['payload']['input'] = 'text("before");\n' + source + ';\ntext("after")'
+        self.records.insert(-2, child)
+        self.payload = self.specification()
+        self.stage()
+        with self.assertRaisesRegex(Conflict, 'all_tool_receipts_must_be_reviewed'):
+            self.accept(dict(self.payload, known_local_progress=[]))
+        review = self.payload['known_local_progress'][0]
+        for field in ('call_sha256', 'output_sha256'):
+            with self.subTest(field=field), self.assertRaisesRegex(Conflict, 'original_tool_receipt_changed'):
+                self.accept(dict(self.payload, known_local_progress=[dict(review, **{field: '0' * 64})]))
+        receipt = self.accept()
+        self.assertFalse(receipt['effects_zero'])
+        self.assertFalse(receipt['independent_execution_verification'])
+        self.assertEqual(hashlib.sha256(self.raw(self.records)).hexdigest(), receipt['history_sha256'])
+
+    def test_patch_child_requires_one_pending_exec_and_unique_completion(self):
+        child = self.patch_receipt(additions=0)
+        other = copy.deepcopy(self.call)
+        other['payload']['call_id'] = 'second'
+        output = copy.deepcopy(self.output)
+        output['payload']['call_id'] = 'second'
+        second = copy.deepcopy(child)
+        second['payload']['item']['id'] = 'exec-44444444-4444-4444-8444-444444444444'
+        wrong_output = copy.deepcopy(self.output)
+        wrong_output['payload']['type'] = 'function_call_output'
+
+        def parse(*events):
+            records = self.records[:-3] + list(events) + self.records[-1:]
+            return partial.history_receipts(self.raw(records), self.thread, self.turn)
+
+        receipts = parse(self.call, child, self.output, other, second, output)
+        self.assertEqual({'original-call', 'second'}, set(receipts))
+        for events in ((child, self.call, self.output), (self.call, self.output, child),
+                       (self.call, child), (self.call, child, wrong_output),
+                       (self.call, other, child, self.output, output),
+                       (self.call, child, second, self.output),
+                       (self.call, child, self.output, other, child, output)):
+            with self.subTest(events=events), self.assertRaises(Conflict):
+                parse(*events)
+        for field, value in (('name', 'other'), ('type', 'function_call')):
+            changed = copy.deepcopy(self.call)
+            changed['payload'][field] = value
+            with self.subTest(field=field), self.assertRaises(Conflict):
+                parse(changed, child, self.output)
+
+    def test_patch_child_rejects_ambiguous_source_changed_paths_or_unknown_effects(self):
+        child = self.patch_receipt()
+        item = child['payload']['item']
+        source = self.call['payload']['input']
+
+        def reject(event=child, code=source):
+            call = copy.deepcopy(self.call)
+            call['payload']['input'] = code
+            records = self.records[:-3] + [call, event, self.output, self.records[-1]]
+            with self.subTest(event=event, code=code), self.assertRaises(Conflict):
+                partial.history_receipts(self.raw(records), self.thread, self.turn)
+
+        for code in ('text(await tools.apply_patch(variable))', '//' + source, '/*\n' + source + '\n*/',
+                     'const textBlock = `\n' + source + '\n`', source + '\n' + source,
+                     source.replace('/fixture/new-0', 'relative'), source.replace('/fixture/new-0', '/fixture/old'),
+                     source.replace('*** Add File', '*** Delete File'), source.replace('*** End Patch', ''),
+                     source.replace('+first', '+changed'), source.replace('*** Update File', '*** Add File')):
+            reject(code=code)
+        reject(dict(child, payload=dict(child['payload'], type='item_started')))
+        changes = item['changes']
+        update = changes['/fixture/old']
+        for fields in ({'id': 'exec-malformed'}, {'call_id': 'unknown'}, {'call_id': 'original-call'},
+                       {'status': 'in_progress'},
+                       {'status': 'failed'}, {'stderr': None}, {'stdout': []}, {'extra': True},
+                       {'changes': {}}, {'changes': {'/fixture/old': update}},
+                       {'changes': dict(changes, extra=update)},
+                       {'changes': dict(changes, **{'/fixture/old': dict(update, move_path='/fixture/else')})},
+                       {'changes': dict(changes, **{'/fixture/old': dict(update, unified_diff='')})}):
+            reject(dict(child, payload=dict(child['payload'], item=dict(item, **fields))))
+
     def test_goal_accounting_and_unknown_managed_hold_are_not_silently_discarded(self):
         goal = {'status': 'complete', 'threadId': self.thread, 'objective': 'original goal',
                 'createdAt': 10, 'tokensUsed': 120, 'timeUsedSeconds': 8, 'tokenBudget': 300}
