@@ -221,6 +221,24 @@ class EntranceTests(unittest.TestCase):
         self.action(notice, 'silent', {'reason': 'old result is unrelated to the new greeting'})
         self.finish(notice)
         self.assertEqual(1, len(self.rows('entrance_events')))
+
+    def test_handoff_keeps_the_project_and_validated_rating_under_original_identity(self):
+        original = self.receive()
+        task = self.store.claim('entry')
+        rating = dict(difficulty='D3', risk='medium', priority=5, rationale='Multi-stage deployment',
+                      route_id='advanced-persistent')
+        request = dict(input='finish the deployment', project_id='workspace', governance=rating)
+        for value in (dict(request, governance=dict(rating, priority=True)),
+                      dict(request, session_scope='legacy'), dict(request, project_id='\n')):
+            with self.assertRaises(ValueError):
+                self.action(task, 'handoff', value)
+        self.assertEqual(1, len(self.rows('tasks')))
+        accepted = self.action(task, 'handoff', request)
+        self.assertEqual(original, accepted['handoff']['id'])
+        self.assertEqual(accepted, self.action(task, 'handoff', request))
+        claimed = self.store.claim('leader')
+        self.assertEqual('workspace', claimed['context']['project_id'])
+        self.assertEqual(rating, claimed['context']['governance'])
         self.assertEqual([], self.rows('outbox'))
         self.store.enqueue('authorized-direct', 'Leader direct owner communication')
         self.assertEqual('authorized-direct', self.rows('outbox')[0]['id'])

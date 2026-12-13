@@ -102,9 +102,10 @@ class PhoneChat:
         def record(db, event_id, kind, source_ref, text, metadata, *args, **kwargs):
             existing = db.execute('SELECT 1 FROM entrance_events WHERE event_id=?', (event_id,)).fetchone()
             task_id = previous_record(db, event_id, kind, source_ref, text, metadata, *args, **kwargs)
-            if existing is None and kind == 'message' and not metadata.get('branch_id'):
+            if existing is None and kind in ('message', 'notification') and not metadata.get('branch_id'):
                 self._select_shared_branch(db, event_id, task_id)
-                self._include_branch_history(db, task_id)
+                if kind == 'message':
+                    self._include_branch_history(db, task_id)
             return task_id
 
         store._entrance_record = record
@@ -237,6 +238,26 @@ class PhoneChat:
         db.execute('UPDATE tasks SET context=?,scope=? WHERE id=?',
                    (canonical(context), scope, task_id))
         db.execute('INSERT INTO claw_chat_branches VALUES(?,?)', (event_id, scope))
+
+    def route_unclaimed_notices(self, db, cutoff):
+        """Join recent, never-attempted notices to the same usable owner thread."""
+        now = self.store.clock()
+        today = (int(now + 8 * 3600) // 86400) * 86400 - 8 * 3600
+        rows = db.execute("""SELECT e.event_id,t.id,t.checkpoint,t.context,t.required
+            FROM entrance_events e JOIN tasks t ON t.id=e.task_id
+            WHERE e.direction='internal' AND e.kind='notification' AND e.conversation_id=?
+              AND e.processed_at IS NULL AND e.decision IS NULL AND e.received_at BETWEEN ? AND ?
+              AND t.created>=? AND t.scope=? AND t.status='pending' AND t.node IS NULL
+              AND t.attempts=0 AND t.epoch=0 AND t.deadline IS NULL
+              AND NOT EXISTS (SELECT 1 FROM claw_chat_branches b WHERE b.event_id=e.event_id)
+            ORDER BY e.received_at LIMIT 32""",
+            (self.policy['conversation_id'], max(cutoff, today), now, cutoff, self.policy['scope'])).fetchall()
+        for row in rows:
+            context = json.loads(row['context'])
+            if (json.loads(row['checkpoint']) == {} and json.loads(row['required']) == [self.policy['capability']]
+                    and context.get('session_scope') == self.policy['scope']
+                    and (context.get('entrance') or {}).get('event_id') == row['event_id']):
+                self._select_shared_branch(db, row['event_id'], row['id'])
 
     def _mode(self, db):
         workers = db.execute('SELECT capabilities FROM nodes WHERE seen>?', (self.store.clock()-60,))

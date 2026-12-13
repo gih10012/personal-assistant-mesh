@@ -27,6 +27,27 @@ class PhoneConversationTests(unittest.TestCase):
         return self.chat.request(self.node, 'mesh_chat_' + action,
                                  dict(arguments, session_id=self.node['session_id']))
 
+    def test_fresh_results_follow_shared_successor_without_replaying_prior_day(self):
+        with self.store.transaction() as db:
+            self.store._entrance_notice(db, 'before', 'older result', None)
+            self.store._entrance_notice(db, 'today', 'current result', None)
+            db.execute("UPDATE entrance_events SET received_at=received_at-86400 WHERE source_ref='before'")
+            self.store._entrance_notice(db, 'blocked', 'original', None)
+            db.execute("""UPDATE tasks SET status='needs_review',epoch=1,attempts=1,checkpoint=?
+                WHERE id=(SELECT task_id FROM entrance_events WHERE source_ref='blocked')""",
+                (json.dumps({'side_effect_started': True}),))
+            self.store._entrance_notice(db, 'after', 'next result', None)
+            branch = self.chat._shared_scope(db)
+            self.assertNotEqual(branch, self.scope['scope'])
+            for _ in range(2):
+                self.chat.route_unclaimed_notices(db, 0)
+            items = {r['source_ref']: (r['scope'], r['epoch']) for r in db.execute(
+                'SELECT e.source_ref,t.scope,t.epoch FROM entrance_events e JOIN tasks t ON t.id=e.task_id')}
+            self.assertEqual((branch, 0), items['today'])
+            self.assertEqual((branch, 0), items['after'])
+            self.assertEqual((self.scope['scope'], 0), items['before'])
+            self.assertEqual((self.scope['scope'], 1), items['blocked'])
+
     def test_original_scope_reply_retry_and_import(self):
         self.assertEqual('shared', self.call('status')['mode'])
         message = dict(event_id='original', created_at_ms=1700000000000, text='remember this')

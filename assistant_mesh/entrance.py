@@ -565,12 +565,23 @@ def entrance_store_class(original_store, policy, media=None):
                            (canonical(decision), self.clock(), event['event_id']))
                 return dict(self._entrance_current(db), event_id=event['event_id'], decision=decision)
             if action == 'handoff':
-                if (event['kind'] != 'message' or set(arguments) != {'input'}):
+                if (event['kind'] != 'message' or 'input' not in arguments
+                        or set(arguments) - {'input', 'governance', 'project_id'}):
                     raise ValueError('entrance_handoff_arguments_invalid')
                 text = _string(arguments['input'], 'entrance_handoff_input_invalid', 60000)
                 context = {'origin': {'kind': 'entrance-handoff',
                     'message_id': event['source_ref'], 'event_id': event['event_id'],
                     'entrance_task_id': task['id'], 'conversation_id': selected['conversation_id']}}
+                if 'governance' in arguments:
+                    from .leader_governance import metadata
+                    context['governance'] = metadata(arguments['governance'])
+                if 'project_id' in arguments:
+                    project = _string(arguments['project_id'], 'entrance_project_invalid', 256)
+                    if not project.strip() or any(ord(char) < 32 for char in project):
+                        raise ValueError('entrance_project_invalid')
+                    context['project_id'] = project
+                elif 'governance' in arguments:
+                    context['project_id'] = 'handoff-' + event['event_id']
                 # Same original inbox ID, not a new retry identity. No copied
                 # entrance session, parent scope, /goal or old effect markers.
                 identity = self._create_task_in_db(db, text, ['leader'], None,

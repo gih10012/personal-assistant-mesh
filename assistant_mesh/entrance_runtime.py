@@ -204,7 +204,10 @@ class EntranceWorker(Worker):
                 'reply': {'text': 'natural owner reply', 'observed_latest_message_id':
                     'history.latest_inbound_event_id', 'reply_key': 'primary'},
                 'silent': {'reason': 'private decision; not sent to owner'},
-                'handoff': {'input': 'model-understood task for current Leader'},
+                'handoff': {'input': 'task for current Leader', 'project_id': 'optional stable project label',
+                            'governance': {'difficulty': 'D1/D2/D3', 'risk': 'low/medium/high',
+                                           'priority': '0-9', 'rationale': 'short rating reason',
+                                           'route_id': 'optional approved route for this task'}},
                 'status': {'event_id': 'original event ID'},
                 'media': {'attachment_id': 'opaque staged attachment ID'}},
             'history': '分页可读全部已授权原inbox/outbox与新入口事件；不把本地归档称完整云端历史。'
