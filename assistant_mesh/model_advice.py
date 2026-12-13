@@ -14,7 +14,7 @@ from .provider_runtime import _owner_bytes, _unique_object
 
 REQUIREMENTS = frozenset(('max_incremental_spend_usd', 'min_intelligence_score',
     'max_latency_seconds', 'min_context_tokens', 'min_task_quality',
-    'required_capabilities', 'prefer', 'data_scope', 'operation_state'))
+    'required_capabilities', 'prefer', 'data_scope', 'operation_state', 'required_harness'))
 
 
 def model_advice(config, requirements=None, now=None):
@@ -61,11 +61,20 @@ def model_advice(config, requirements=None, now=None):
             raise ValueError('invalid_owner_model_evidence')
         selected = dict(value['requirements'])
         selected.update(requirements or {})
-        advice = advise_models(value['snapshot'], value['candidates'], selected,
-                               value['policy'], time.time() if now is None else now)
+        sampled = time.time() if now is None else now
+        candidates = value['candidates']
+        native = None
+        if 'model_native_route_config' in config or 'model_native_route_file' in config:
+            from .native_route_evidence import add_candidates
+            candidates, native = add_candidates(config, value['snapshot'], candidates, selected, value['policy'], sampled)
+        advice = advise_models(value['snapshot'], candidates, selected, value['policy'], sampled)
         if refresh is not None:
             advice['frontier_refresh'] = refresh
-            advice['decision_sha256_scope'] = 'model_frontier decision only; refresh metadata excluded'
+        if native is not None:
+            advice['native_route_evidence'] = native
+        if refresh is not None or native is not None:
+            advice['decision_sha256_scope'] = ('model_frontier decision only; refresh metadata excluded'
+                if native is None else 'model_frontier decision only; refresh and native observation metadata excluded')
             advice['advice_sha256'] = hashlib.sha256(json.dumps(advice, ensure_ascii=False,
                 sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf8')).hexdigest()
         return advice
@@ -98,6 +107,8 @@ def advice_summary(advice):
         summary['frontier_refresh']['source_counts'] = {
             'total': len(refresh.get('sources', [])),
             'fresh': sum(source.get('fresh') is True for source in refresh.get('sources', []))}
+    if 'native_route_evidence' in advice:
+        summary['native_route_evidence'] = advice['native_route_evidence']
     return summary
 
 
@@ -107,9 +118,13 @@ def main(argv=None):
     parser.add_argument('--evidence-file')
     parser.add_argument('--refresh-dir')
     parser.add_argument('--requirements-file')
+    parser.add_argument('--native-route-config')
+    parser.add_argument('--native-route-file')
     args = parser.parse_args(argv)
     if args.evidence_file is None and args.refresh_dir is None:
         parser.error('one of --evidence-file or --refresh-dir is required')
+    if bool(args.native_route_config) != bool(args.native_route_file):
+        parser.error('--native-route-config and --native-route-file are required together')
     try:
         requirements = None
         if args.requirements_file:
@@ -120,6 +135,8 @@ def main(argv=None):
             config['model_advice_file'] = args.evidence_file
         if args.refresh_dir is not None:
             config['model_refresh_dir'] = args.refresh_dir
+        if args.native_route_config is not None:
+            config.update(model_native_route_config=args.native_route_config, model_native_route_file=args.native_route_file)
         output = model_advice(config, requirements)
     except Exception:
         output = dict(status='invalid_requirements', recommendation=None,
