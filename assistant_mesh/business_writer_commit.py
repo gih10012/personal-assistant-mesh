@@ -10,6 +10,7 @@ from .business_checkpoint import _read_snapshot
 from .business_journal import canonical, digest
 from .business_writer_activation import _inspect_activation, ledger_path
 from .business_writer_grant import _expected
+from .business_writer_handoff import _hash
 from .business_writer_reservation import RESERVE, _validate, confirm_replica_mutation
 from .business_writer_seal import _connect, _coverage, _identifier, _integer
 from .store import Store
@@ -46,8 +47,9 @@ def _task_create(mutation):
 
 
 def _worker_report(mutation):
-    if (not isinstance(mutation, dict) or set(mutation) != {
+    if (not isinstance(mutation, dict) or set(mutation) - {'native_task_sha256'} != {
             'format', 'task_id', 'update_id', 'node', 'epoch', 'checkpoint', 'result', 'status', 'notification_mode'}
+            or ('native_task_sha256' in mutation and not _hash(mutation['native_task_sha256']))
             or mutation['format'] != REPORT
             or not all(_identifier(mutation[key]) for key in ('task_id', 'update_id', 'node'))
             or not _integer(mutation['epoch'], 1)
@@ -186,6 +188,8 @@ def _result(binding):
                       node=binding['node'], epoch=binding['epoch'], ok=True)
         if binding.get('session_action') == 'commit':
             result.update(saved=True, artifact_saved=True, scope=binding['task_scope'])
+        if binding.get('session_action') == 'guard':
+            result.update(saved=True, artifact_saved=False, scope=binding['task_scope'])
         return result
     return dict(id=binding['task_id'], status='paused')
 
@@ -315,18 +319,21 @@ def _report_store(db, mutation):
     return store
 
 
-def _apply(db, mutation, binding, manifest, session_payload=None):
+def _apply(db, mutation, binding, manifest, session_payload=None, fresh=None):
     if mutation['format'] == PAUSE:
         return Store._control_task_in_db(db, binding['task_id'], 'pause', time.time)
     if mutation['format'] == SESSION:
         from .business_writer_worker_session import apply_session
-        apply_session(db, mutation, session_payload, manifest)
+        apply_session(db, mutation, session_payload, manifest, fresh)
         return _result(binding)
     if mutation['format'] == REPORT:
         store = _report_store(db, mutation)
         task = db.execute('SELECT * FROM tasks WHERE id=?', (binding['task_id'],)).fetchone()
         if task is None or json.loads(task['context']).get('remote_proxy'):
             raise ValueError('business_writer_worker_report_original_local_task_required')
+        if 'native_task_sha256' in mutation:
+            from .business_writer_worker_native import validate_native_report
+            validate_native_report(db, task, mutation)
         if (task['parent_id'] is None and mutation['status'] not in (None, 'waiting_children', 'continuing')
                 and 'outbox' not in manifest['tables']):
             raise ValueError('business_writer_worker_report_outbox_coverage_required')
@@ -375,6 +382,7 @@ def _decide(activation, transfer, reservation, mutation, *, local_holder, execut
         raise ValueError('business_writer_current_reservation_required')
     observation = dict(binding=binding, reservation_receipt=admission['command_receipt'],
                        barrier=admission['barrier'], members=admission['members'])
+    fresh = {}
     start_id, commit_id = _keys(binding)
     with closing(_connect(path, readonly=False)) as db, db:
         db.execute('PRAGMA recursive_triggers=ON')
@@ -394,7 +402,7 @@ def _decide(activation, transfer, reservation, mutation, *, local_holder, execut
             # the state and result, so a rejected lease or report rolls back all.
             db.execute('SAVEPOINT worker_report')
             try:
-                result = _apply(db, mutation, binding, manifest, session_payload)
+                result = _apply(db, mutation, binding, manifest, session_payload, fresh)
             except ValueError:
                 db.execute('ROLLBACK TO worker_report')
                 db.execute('RELEASE worker_report')
@@ -424,4 +432,6 @@ def _decide(activation, transfer, reservation, mutation, *, local_holder, execut
         db.commit()
     if _identity(path) != inode:
         raise ValueError('business_writer_activated_file_changed')
-    return dict(status=receipt['outcome'], receipt=receipt, evidence_sha256=digest(receipt))
+    # A read-back can confirm the mutation, never grant another native steer.
+    return dict(status=receipt['outcome'], receipt=receipt, evidence_sha256=digest(receipt),
+                **(fresh if receipt['outcome'] == 'committed' else {}))

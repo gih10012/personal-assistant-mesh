@@ -592,7 +592,7 @@ class BusinessWriterStartupTests(unittest.TestCase):
             api.dispatch('POST', '/v1/tasks', remote, peer)
 
     @contextmanager
-    def _enrolled_workers(self, *, codex_sessions=False):
+    def _enrolled_workers(self, *, codex_sessions=False, native_task=None):
         from assistant_mesh.business_writer_worker_admission import WORKER_INTAKE_FORMAT
         from assistant_mesh.business_writer_reservation import FORMATS, SETTLE
 
@@ -619,6 +619,8 @@ class BusinessWriterStartupTests(unittest.TestCase):
         policy = dict(common, format=WORKER_INTAKE_FORMAT, workers={'worker': ['compute'], 'other': ['read']})
         if codex_sessions:
             policy['codex_session_workers'] = ['worker']
+        if native_task:
+            policy['codex_native_tasks'] = {'worker': native_task}
         config = dict(port=0, database=str(self.database), peers=list(peers.values()),
                       activated_ledger_guard=[save('roots.json', canonical(dict(common, format=INTAKE_FORMAT))),
                                               save('workers.json', canonical(policy))])
@@ -903,6 +905,151 @@ class BusinessWriterStartupTests(unittest.TestCase):
             self.assertFalse(any(c['operation_id'] == writes[-1]['operation_id'] for c in calls))
             with sqlite3.connect(self.database) as db:
                 self.assertEqual(original, db.execute('SELECT artifact FROM native_sessions WHERE scope=?', (scope,)).fetchone()[0])
+
+    def test_single_turn_worker_consumes_original_steer_and_seals_before_final_report(self):
+        from types import SimpleNamespace
+        from assistant_mesh.business_writer_worker_native import native_digest, STEERING, ENQUEUE
+        from assistant_mesh.business_writer_worker_client import REPORT_SETTLE, STATUS, UPDATE
+        from assistant_mesh.codex import Codex
+        from assistant_mesh.rolling_worker import ClaimGate
+        from assistant_mesh.worker import Worker
+        from tests.test_rolling_runtime import _Session
+
+        task = dict(id='isolated-native', input='Return a private answer', required=['compute'],
+                    context={'session_scope': 'isolated-native-scope'})
+        target = native_digest(task)
+        reports = self.root / 'native-reports'
+        reports.mkdir(mode=0o700)
+        source = self.root / 'native-turn.jsonl'
+        thread = '01a116fc-8aae-7001-a0e2-07a1073c5bcb'
+        calls, steers = [], []
+        with self._enrolled_workers(codex_sessions=True, native_task=target) as (client, _, _, operator, _, _, votes, lost, pin):
+            config = dict(node_id='worker', durable_worker_claims=True, codex=dict(native_transport='unix',
+                sandbox='read-only', approval_policy='never', auth_home=str(self.root), workspace=str(self.root)),
+                activated_worker=dict(activation_sha256=pin, report_directory=str(reports),
+                                      codex_sessions=True, native_task_sha256=target))
+            for name in ('unselected', task['id']):
+                operator.request('/v1/tasks', dict(task, id=name, operation_id='create-' + name,
+                    request_id='request-' + name, context=dict(session_scope=name + '-scope')))
+
+            def request(route, envelope):
+                body = envelope['request']
+                calls.append((envelope['route'], body))
+                response = client.request(route, envelope)
+                if envelope['route'] == STEERING and body['action'] == 'ack':
+                    raise TimeoutError('steer acknowledgement lost')
+                return response
+
+            def enqueue():
+                original = dict(activation_sha256=pin, id=task['id'], epoch=1, request_id='original-steer')
+                message = dict(original, text='Include the original note')
+                identity = dict(id=task['id'], epoch=1, update_id='original-steer', operation_id='original-steer')
+                with self.assertRaises(HTTPError) as denied:
+                    client.request(ENQUEUE, message)
+                self.assertEqual(403, denied.exception.code)
+                self.assertEqual('unknown', operator.request(STATUS, identity)['status'])
+                lost.add('original-steer')
+                issued = operator.request(ENQUEUE, message)
+                self.assertEqual(('committed', 'unknown'), (issued['status'], issued['settlement']))
+                self.assertEqual(dict(id='original-steer', state='queued'), issued['coordination'])
+                before = len(votes)
+                observed = operator.request(STATUS, identity)
+                self.assertEqual(issued['receipt'], observed['receipt'])
+                self.assertNotIn('coordination', observed)
+                with self.assertRaises(HTTPError):
+                    operator.request(ENQUEUE, dict(original, text='Conflicting note'))
+                self.assertEqual(before, len(votes))
+                self.assertEqual('settled', operator.request(REPORT_SETTLE, identity)['status'])
+                self.assertEqual(votes[-2], votes[-1])
+                self.assertEqual('settled', operator.request(ENQUEUE, dict(message, request_id='uncertain-steer',
+                    text='Unconfirmed native receipt'))['settlement'])
+
+            class Backend(Codex):
+                # Exercise Codex.start/steer/finish, its actual event callbacks and
+                # history checks. Only the app-server wire and process are fixtures.
+                transport_name, _socket_owner_verified = 'unix', True
+                auth_home = str(self.root)
+                rpc_depth, _native_cleanup_forced, _reader_forced_close = 0, False, False
+                turn_id = None
+
+                def __init__(self, options, **callbacks):
+                    self.config, self.tools = options, callbacks['tools']
+                    self.on_activity = callbacks['on_activity']
+                    self.events, self.deferred, self._rpc_pending = Queue(), [], set()
+                    self.process = SimpleNamespace(poll=lambda: 0 if self.closed else None)
+                    self.reader = SimpleNamespace(join=lambda **_: None, is_alive=lambda: not self.closed)
+                    self.closed = False
+
+                def rpc(self, method, params, **options):
+                    if method == 'account/read':
+                        return dict(account=dict(type='fixture'))
+                    if method == 'account/rateLimits/read':
+                        return {}
+                    if method in ('thread/start', 'thread/read'):
+                        return dict(thread=dict(id=thread, path=str(source), status=dict(type='idle')))
+                    if method == 'thread/goal/get':
+                        return dict(goal=None)
+                    if method == 'turn/start':
+                        with sqlite3.connect(database) as db:
+                            saved = json.loads(db.execute('SELECT checkpoint FROM tasks WHERE id=?',
+                                                          (task['id'],)).fetchone()[0])
+                            if not saved['side_effect_started'] or saved['thread_id'] != thread:
+                                raise AssertionError('missing original guard')
+                        rejected = gate.original._send(UPDATE, dict(id=task['id'], epoch=1,
+                            operation_id='premature', update_id='premature', status='completed',
+                            checkpoint={'side_effect_started': False}, result='No artifact'))
+                        if rejected['status'] != 'not_executed':
+                            raise AssertionError(rejected)
+                        enqueue()
+                        self.events.put(dict(method='turn/started', params=dict(threadId=thread,
+                            turn=dict(id='turn-1', status='inProgress'))))
+                        self.events.put(dict(method='item/completed', params=dict(threadId=thread,
+                            turnId='turn-1', item=dict(type='agentMessage', text='Original answer'))))
+                        self.events.put(dict(method='turn/completed', params=dict(threadId=thread,
+                            turn=dict(id='turn-1', status='completed'))))
+                        records = [dict(type='session_meta', payload=dict(id=thread, timestamp='2026-12-13T01:02:03Z'))]
+                        records += [dict(type='event_msg', payload=dict(type=kind, turn_id='turn-1'))
+                                    for kind in ('task_started', 'task_complete')]
+                        source.write_text(''.join(canonical(r) + '\n' for r in records))
+                        source.chmod(0o600)
+                        return dict(turn=dict(id='turn-1'))
+                    if method == 'turn/steer':
+                        steers.append(params['input'][0]['text'])
+                        if len(steers) == 2:
+                            raise TimeoutError('native receipt lost')
+                        return dict(turnId=params['expectedTurnId'])
+                    raise AssertionError(method)
+
+                def close(self):
+                    self.closed = True
+                    self.events.put({'eof': True})
+
+            database = self.database
+            worker = Worker(config, client=SimpleNamespace(request=request), backend=Backend)
+            session = _Session()
+            gate = worker.client = ClaimGate.for_worker(worker, session)
+            self.assertTrue(worker.run_once())
+            gate.finish_boundary(worker)
+            self.assertEqual(['Include the original note', 'Unconfirmed native receipt'], steers,
+                             [(route, call.get('action'), call.get('status'),
+                               (call.get('checkpoint') or {}).get('runtime_failure')) for route, call in calls])
+            self.assertEqual('checkpoint', session.actions[-1][0])
+            self.assertFalse(gate.unknown)
+            self.assertEqual(['guard', 'upload', 'commit'], [v['action'] for route, v in calls if route == '/v1/session'])
+            taken = [v for route, v in calls if route == STEERING and v['action'] == 'take']
+            self.assertEqual(['original-steer', 'uncertain-steer'], [v['payload']['id'] for v in taken])
+            replay = gate.original._send(STEERING, taken[0])
+            self.assertNotIn('coordination', replay)
+            with sqlite3.connect(self.database) as db:
+                self.assertEqual(('completed', 'Original answer', 1), db.execute(
+                    "SELECT status,result,attempts FROM tasks WHERE id='isolated-native'").fetchone())
+                self.assertEqual(('pending', 0), db.execute(
+                    "SELECT status,attempts FROM tasks WHERE id='unselected'").fetchone())
+                self.assertEqual('submitted', db.execute("SELECT state FROM steering WHERE id='original-steer'").fetchone()[0])
+                self.assertEqual('unknown', db.execute("SELECT state FROM steering WHERE id='uncertain-steer'").fetchone()[0])
+                self.assertEqual('unknown', db.execute("SELECT state FROM steering WHERE id='steer'").fetchone()[0])
+                self.assertEqual(dict(tasks=[], wait_requested=False), json.loads(db.execute(
+                    "SELECT response FROM agent_actions WHERE id='isolated-native:settled:1'").fetchone()[0]))
 
     def test_guarded_operator_creates_the_original_root_task(self):
         def save(name, value):

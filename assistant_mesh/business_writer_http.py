@@ -205,9 +205,17 @@ class ActivatedLedgerGuards:
             return self.single.dispatch(method, path, payload, peer)
         if not isinstance(payload, dict) or method != 'POST':
             raise PermissionError('business_writer_http_route_not_authorized')
+        if path == '/v1/activated-task/steer' and self.workers is not None:
+            key = payload.get('request_id')
+            if not isinstance(key, str) or key in self.tasks or key in self.claims:
+                raise PermissionError('business_writer_http_original_operation_required')
+            return self.workers.dispatch(method, path, payload, peer)
+        if (self.workers is not None and peer.get('node') in self.workers.native_tasks
+                and path in (self.claim_routes[0], '/v1/task/update')):
+            raise PermissionError('business_writer_worker_activation_required')
         if path == self.worker_route and self.workers is not None:
             path, payload = self.workers.unwrap(payload, peer)
-            if path == '/v1/session':
+            if path in ('/v1/session', '/v1/steering', '/v1/agent/action'):
                 key = payload.get('operation_id')
                 if not isinstance(key, str) or key in self.tasks or key in self.claims:
                     raise PermissionError('business_writer_http_original_operation_required')

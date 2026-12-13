@@ -147,10 +147,9 @@ class ClaimGate:
         config = getattr(worker, 'config', {})
         client = worker.client
         if 'activated_worker' in config:
-            # Session storage alone cannot provide agent coordination.
-            # Native execution remains disabled before any poll.
             if callable(getattr(worker, 'open_backend', None)):
-                raise ValueError('activated_worker_native_history_and_coordination_unavailable')
+                from .business_writer_worker_native import install_single_turn
+                install_single_turn(worker)
             from .business_writer_worker_client import ActivatedWorkerClient
             client = ActivatedWorkerClient(config, client)
         return cls(client, session, durable_claims=config.get('durable_worker_claims') is True)
@@ -246,7 +245,8 @@ class ClaimGate:
                 raise
             self.task, self.final_update = copy.deepcopy(task), None
             return result
-        if route == '/v1/session' and getattr(self.original, 'guarded_sessions', False) is True:
+        if (route in ('/v1/session', '/v1/steering', '/v1/agent/action')
+                and getattr(self.original, 'guarded_sessions', False) is True):
             try:
                 return self.original.request(route, body)
             except (OSError, ValueError):

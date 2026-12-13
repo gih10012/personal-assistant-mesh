@@ -16,6 +16,7 @@ from .business_writer_reservation import RESERVE_FIELDS, SETTLE, SETTLE_FIELDS, 
 from .business_writer_seal import _identifier, _integer
 from .business_writer_worker_admission import REPORT_CONTENT, REPORT_IDENTITY, WORKER_ROUTE
 from .business_writer_worker_claim import SETTLEMENT_FORMAT as CLAIM_SETTLEMENT, SETTLE_ROUTE
+from .business_writer_worker_native import AGENT, STEERING, coordinate_request, coordination_id, native_digest
 from .business_writer_worker_session import ROUTE as SESSION_ROUTE, selection, session_mutation, update_id
 from .config import private_json
 from .enrollment import _private_directory
@@ -35,7 +36,10 @@ class ActivatedWorkerClient:
         policy = config['activated_worker']
         self.node = config.get('node_id')
         if (config.get('durable_worker_claims') is not True or not _identifier(self.node)
-                or not isinstance(policy, dict) or set(policy) - {'activation_sha256', 'report_directory', 'codex_sessions'}
+                or not isinstance(policy, dict) or set(policy) - {
+                    'activation_sha256', 'report_directory', 'codex_sessions', 'native_task_sha256'}
+                or ('native_task_sha256' in policy and (
+                    not _hash(policy['native_task_sha256']) or policy.get('codex_sessions') is not True))
                 or type(policy.get('codex_sessions', False)) is not bool
                 or not _hash(policy.get('activation_sha256')) or not isinstance(policy.get('report_directory'), str)):
             raise ValueError('activated_worker_explicit_binding_required')
@@ -46,6 +50,9 @@ class ActivatedWorkerClient:
         if policy.get('codex_sessions'):
             self.binding['codex_sessions'] = True
         self.guarded_sessions = policy.get('codex_sessions', False)
+        self.native_task = policy.get('native_task_sha256')
+        if self.native_task:
+            self.binding['native_task_sha256'] = self.native_task
         self.client = client
         self.assignment = self.pending = None
         self.settled_claim = None
@@ -67,6 +74,8 @@ class ActivatedWorkerClient:
             return self._update(body)
         if route == SESSION_ROUTE and self.guarded_sessions:
             return self._session(body)
+        if route in (AGENT, STEERING) and self.native_task:
+            return self._coordinate(route, body)
         raise ValueError('activated_worker_route_unavailable')
 
     def _settle(self, result, identity):
@@ -126,12 +135,50 @@ class ActivatedWorkerClient:
                     or not _integer(task.get('epoch'), 1) or task.get('status') != 'running'
                     or type(task.get('deadline')) not in (float, int) or not task['deadline'] > time.time()):
                 raise ValueError('activated_worker_assignment_invalid')
+            if self.native_task and (reply.get('native_task_sha256') != self.native_task
+                    or native_digest(task) != self.native_task or task['epoch'] != 1
+                    or task.get('parent_id') or task.get('children') or task.get('sessions')
+                    or task.get('checkpoint') != {'wait_children_requested': False}
+                    or task['context'] != {'session_scope': task.get('scope')}):
+                raise ValueError('activated_worker_native_task_changed')
             self.assignment = dict(id=task['id'], epoch=task['epoch'], claim_id=claim_id)
             if self.guarded_sessions:
                 scope = (task.get('execution_resource') or {}).get('native_scope', task['scope'])
                 selected = selection(scope, task['sessions'].get('codex'))
                 self.assignment.update(task_scope=task['scope'], selection_sha256=selected)
         return reply
+
+    def _coordinate(self, route, body):
+        if (self.pending or not self.assignment or not isinstance(body, dict)
+                or body.get('task_id') != self.assignment['id'] or body.get('epoch') != self.assignment['epoch']):
+            raise ValueError('activated_worker_original_assignment_required')
+        fields = set(body) - {'task_id', 'epoch'}
+
+        def call(action, payload):
+            key = coordination_id(self.assignment['claim_id'], action, payload)
+            request = dict(self.assignment, action=action, payload=payload, update_id=key, operation_id=key,
+                           native_task_sha256=self.native_task)
+            del request['selection_sha256']
+            mutation = coordinate_request(route, request, self.node)
+            if action == 'peek':
+                return self._send(route, request)
+            return self._submit(route, {k: request[k] for k in REPORT_IDENTITY}, request, mutation)
+
+        if route == AGENT:
+            if (fields != {'action', 'call_id', 'arguments'} or body['action'] != 'children'
+                    or body['arguments'] != {}):
+                raise ValueError('activated_worker_agent_action_unavailable')
+            return call('children', {'call_id': body['call_id']})
+        if fields == {'id', 'state'}:
+            return call('ack', dict(id=body['id'], state=body['state']))
+        if fields:
+            raise ValueError('activated_worker_steering_request_invalid')
+        reply = call('peek', {})
+        if reply.get('claim_id') != self.assignment['claim_id'] or 'pending' not in reply:
+            raise ValueError('activated_worker_steering_unconfirmed')
+        if reply['pending'] is None:
+            return {'steering': None}
+        return call('take', {'id': reply['pending']})
 
     def _session(self, body):
         if (self.pending or not self.assignment or not isinstance(body, dict)
@@ -140,9 +187,14 @@ class ActivatedWorkerClient:
                 or body.get('action') not in ('upload', 'download', 'commit')
                 or not isinstance(body.get('payload'), dict)):
             raise ValueError('activated_worker_original_assignment_required')
-        key = update_id(self.assignment['claim_id'], body['action'], body['payload'])
+        action = body['action']
+        if self.native_task and action == 'commit' and body['payload'].get('parts') == 0:
+            action = 'guard'
+        key = update_id(self.assignment['claim_id'], action, body['payload'])
         request = dict(self.assignment, operation_id=body.get('call_id', key), update_id=key,
-                       action=body['action'], payload=body['payload'])
+                       action=action, payload=body['payload'])
+        if self.native_task:
+            request.update(native_task_sha256=self.native_task)
         mutation = session_mutation(request, self.node)
         if body['action'] == 'download':
             reply = self._send(SESSION_ROUTE, request)
@@ -172,13 +224,15 @@ class ActivatedWorkerClient:
         report = _worker_report(dict(format=REPORT, task_id=identity['id'], epoch=identity['epoch'],
                                      node=self.node, update_id=identity['update_id'], notification_mode='private',
                                      **{key: payload[key] for key in REPORT_CONTENT}))
+        if self.native_task:
+            report['native_task_sha256'] = self.native_task
         return self._submit(UPDATE, identity, payload, report)
 
     def _submit(self, route, identity, payload, report):
         path = self._path(identity['operation_id'])
         intent = dict(self.binding, identity=identity, claim_id=self.assignment['claim_id'],
                       mutation_sha256=digest(report), status='unknown')
-        if route == SESSION_ROUTE:
+        if route in (SESSION_ROUTE, AGENT, STEERING):
             intent.update(session_action=payload['action'], task_scope=payload['task_scope'])
         # Exclusive, fsynced before the only submission. Even the original
         # Worker's exception-path failure report must not replace a lost ACK.
@@ -196,6 +250,17 @@ class ActivatedWorkerClient:
             self._record(path, intent, response)
         if response['status'] != 'committed':
             raise ValueError('activated_worker_report_not_committed')
+        if route in (AGENT, STEERING) and payload['action'] != 'ack':
+            # A historical receipt never authorizes native delivery.
+            output = response.get('coordination')
+            if (not isinstance(output, dict)
+                    or (route == AGENT and (not isinstance(output.get('tasks'), list)
+                        or type(output.get('wait_requested')) is not bool))
+                    or (route == STEERING and ((output.get('steering') or {}).get('id') != payload['payload']['id']
+                        or output['steering'].get('state') != 'pending'))):
+                raise ValueError('activated_worker_fresh_coordination_required')
+            self.pending = None
+            return output
         self.pending = None
         if route == UPDATE and payload['status'] is not None:
             self.assignment = None
@@ -219,6 +284,8 @@ class ActivatedWorkerClient:
             expected.update(session_action=intent['session_action'], task_scope=intent['task_scope'])
             if intent['session_action'] == 'commit':
                 result.update(saved=True, artifact_saved=True, scope=intent['task_scope'])
+            if intent['session_action'] == 'guard':
+                result.update(saved=True, artifact_saved=False, scope=intent['task_scope'])
         binding = receipt.get('binding')
         if (not isinstance(binding, dict) or digest({k: binding.get(k) for k in expected}) != digest(expected)
                 or (status == 'committed' and digest(receipt.get('result')) != digest(result))

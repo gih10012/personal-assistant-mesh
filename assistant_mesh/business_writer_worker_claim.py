@@ -40,6 +40,10 @@ def _claim_binding(activation, transfer, reservation, mutation, local_holder):
     _, task_digest = parse_claim(mutation.get('claim_id'))
     exact = task_digest is not None
     fields = {'format', 'claim_id', 'worker_node', 'capabilities'}
+    if 'native_task_sha256' in mutation:
+        if (mutation['format'] != PENDING or not _hash(mutation['native_task_sha256'])):
+            raise ValueError('activated_worker_native_task_binding_required')
+        fields.add('native_task_sha256')
     if exact:
         fields.update(('task_id', 'source_epoch'))
     if (set(mutation) != fields or (not exact and mutation['format'] != PENDING)
@@ -55,6 +59,8 @@ def _claim_binding(activation, transfer, reservation, mutation, local_holder):
         binding['source_epoch'] = mutation['source_epoch']
     if mutation['format'] == PENDING:
         binding['pending_only'] = True
+    if 'native_task_sha256' in mutation:
+        binding['native_task_sha256'] = mutation['native_task_sha256']
     return path, dict(binding, claim_id=mutation['claim_id'], worker_node=mutation['worker_node'])
 
 
@@ -125,7 +131,7 @@ def _pending_tasks(db, binding):
     # A poll never resumes an expired execution or leases work whose report
     # would require a different receiver. Store applies the normal capability,
     # Leader, native-session and resource checks in this same transaction.
-    query = "SELECT id,context FROM tasks WHERE status='pending'"
+    query = "SELECT * FROM tasks WHERE status='pending'"
     args = ()
     if 'task_id' in binding:
         query += ' AND id=? AND epoch=?'
@@ -133,6 +139,10 @@ def _pending_tasks(db, binding):
     for row in db.execute(query, args):
         if not _identifier(row['id']) or json.loads(row['context']).get('remote_proxy'):
             continue
+        if 'native_task_sha256' in binding:
+            from .business_writer_worker_native import eligible
+            if not eligible(db, row, binding['native_task_sha256']):
+                continue
         try:
             _require_core_task(db, row['id'])
         except ValueError:
@@ -224,7 +234,8 @@ class ActivatedWorkerClaim:
             raise ValueError('business_writer_worker_claim_guard_invalid')
         reservation = guard['reservation']
         _, binding = _claim_binding(activation, transfer, reservation, claim, holder)
-        self.payload = {key: binding[key] for key in ('claim_id', 'task_id', 'source_epoch') if key in binding}
+        self.payload = {key: binding[key] for key in ('claim_id', 'task_id', 'source_epoch', 'native_task_sha256')
+                        if key in binding}
         self.identity = dict(self.payload, worker_node=binding['worker_node'])
         if sum(peer.get('role') == 'worker' and peer.get('node') == binding['worker_node']
                for peer in config['peers']) != 1:
