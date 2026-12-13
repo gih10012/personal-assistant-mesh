@@ -1213,12 +1213,17 @@ class Worker:
                     rollout = agent.native_rollout() if self.harness == 'codex' else state.get('pi_session_file')
                 if self.harness == 'codex' and yielded_seal is None:
                     lifecycle = getattr(agent, 'native_lifecycle', None)
-                    if isinstance(lifecycle, dict) and lifecycle.get('goal_managed'):
+                    plain = (isinstance(lifecycle, dict) and not lifecycle.get('goal_managed')
+                             and self.config.get('seal_plain_native_turn') is True)
+                    if isinstance(lifecycle, dict) and (lifecycle.get('goal_managed') or plain):
                         phase = 'native_settle'
                         seal = getattr(agent, 'seal_native_lifecycle', None)
                         if not callable(seal):
                             raise CodexError('codex_goal_controller_required')
-                        seal()
+                        if plain:
+                            seal(plain=True)
+                        else:
+                            seal()
                         lifecycle = agent.native_lifecycle
                         goal = lifecycle.get('goal')
                         if (lifecycle.get('settled') is not True
@@ -1257,7 +1262,12 @@ class Worker:
                 if isinstance(state.get('native_execution_intent'), dict):
                     state['native_execution_intent'] = dict(state['native_execution_intent'], settled=True)
                 if yielded_seal is None:
-                    sessions.save(self.client, task, self.config.get('node_id'), self.harness, state, rollout, self.tick)
+                    saved = sessions.save(self.client, task, self.config.get('node_id'), self.harness, state, rollout, self.tick)
+                    if self.config.get('seal_plain_native_turn') is True and (
+                            not isinstance(saved, dict) or saved.get('ok') is not True
+                            or saved.get('saved') is not True or saved.get('artifact_saved') is not True
+                            or saved.get('scope') != task.get('scope')):
+                        raise CodexError('codex_recovery_history_commit_unconfirmed')
                 phase = 'coordination'
                 coordination = self.client.request('/v1/agent/action', {'task_id': task['id'], 'epoch': task['epoch'],
                     'call_id': task['id'] + ':settled:' + str(task['epoch']), 'action': 'children', 'arguments': {}})

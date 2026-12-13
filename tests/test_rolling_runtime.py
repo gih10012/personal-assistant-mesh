@@ -171,6 +171,30 @@ class RollingRuntimeStoreTests(unittest.TestCase):
             self.assertEqual(2, db.execute('SELECT COUNT(*) FROM runners').fetchone()[0])
         self.assertTrue(self.call(owner, 'admit', {'claim': 'first-after-reconnect'})['admitted'])
 
+    def test_reconnected_idle_owner_preserves_fenced_old_claims(self):
+        owner = self.runner('active', autorestart=True)
+        self.store.activate('activate', owner[0])
+        old = self.runner('retained')
+        supervisor = Supervisor(self.temporary.name)
+        with self.store.transaction() as db:
+            db.execute("UPDATE runners SET state='standby',note='rollback_standby' WHERE id=?", (owner[0],))
+            for work in ({'phase': 'unknown', 'task': {'id': 't', 'epoch': 1}},
+                         {'phase': 'claiming', 'claim': 'a' * 32},
+                         {'phase': 'unknown', 'claim': 'invalid'}):
+                db.execute("UPDATE runners SET state='retained',note='heartbeat_stale_process_retained',work=? WHERE id=?",
+                           (json.dumps(work), old[0]))
+                supervisor._recover(db, time.time())
+                self.assertEqual('standby', self.store._runner(db, owner[0])['state'])
+            for claim in ('a' * 32, 'c1-1796903000-' + 'b' * 32):
+                work = json.dumps({'phase': 'unknown', 'claim': claim})
+                db.execute("UPDATE runners SET state='standby',note='rollback_standby' WHERE id=?", (owner[0],))
+                db.execute('UPDATE runners SET work=? WHERE id=?', (work, old[0]))
+                supervisor._recover(db, time.time())
+                self.assertEqual('active', self.store._runner(db, owner[0])['state'])
+                self.assertEqual(work, self.store._runner(db, old[0])['work'])
+        self.assertFalse(self.call(old, 'admit', {'claim': 'new'})['admitted'])
+        self.assertTrue(self.call(owner, 'admit', {'claim': 'next'})['admitted'])
+
     def test_automatic_recovery_transfers_owner_before_clearing_pending(self):
         old = self.runner('source', autorestart=True)
         self.store.activate('activate-source', old[0])

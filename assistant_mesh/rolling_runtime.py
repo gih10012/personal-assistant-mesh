@@ -628,6 +628,27 @@ class Supervisor:
             db.execute("UPDATE runners SET state='active',note='automatic_rollback' WHERE id=?", (previous['id'],))
             RuntimeStore._record_active(db, previous)
 
+    @staticmethod
+    def _retained_claim_only(row, now):
+        """A retained peer cannot admit a claim or bind a new task.
+
+        Only an already active source that returned idle may use this
+        exception. Never launch a replacement or clear the old receipt.
+        """
+        if (row['state'] != 'retained' or not row['ready']
+                or row['note'] != 'heartbeat_stale_process_retained'
+                or not row['heartbeat'] or row['heartbeat'] <= now - 10
+                or not row['work'] or not LinuxProcess.alive(row['pid'], row['birth'])):
+            return False
+        try:
+            work = json.loads(row['work'])
+        except (ValueError, TypeError):
+            return False
+        return (isinstance(work, dict) and set(work) == {'phase', 'claim'}
+                and work['phase'] == 'unknown' and isinstance(work['claim'], str)
+                and (re.fullmatch(r'[0-9a-f]{32}', work['claim']) is not None
+                     or _DURABLE_CLAIM.fullmatch(work['claim']) is not None))
+
     def _recover(self, db, now):
         for recovery in db.execute('SELECT * FROM recovery WHERE enabled=1').fetchall():
             rows = db.execute('SELECT * FROM runners WHERE component=? ORDER BY created',
@@ -663,12 +684,13 @@ class Supervisor:
             source = self.store._runner(db, recovery['source'])
             # A retained idle owner may reconnect and release its work under
             # the supervisor lock. Already quiescent rollback standbys do not
-            # hold claim admission. Staged launches and unknown work still do.
+            # hold claim admission. Keep unknown bound work and staged launches fenced.
             if (source['state'] == 'standby' and source['note'] == 'rollback_standby'
                     and source['ready'] and source['work'] is None
                     and LinuxProcess.alive(source['pid'], source['birth'])
                     and source['heartbeat'] is not None and source['heartbeat'] > now - 10
                     and all(row['id'] == source['id'] or row['state'] == 'stopped'
+                        or self._retained_claim_only(row, now)
                         or (row['state'] == 'standby' and row['note'] == 'rollback_standby'
                             and row['ready'] and row['work'] is None)
                         or (row['state'] != 'queued' and (row['death_confirmed']
