@@ -1,5 +1,6 @@
 import { abilityAccessCtrl, common } from '@kit.AbilityKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { distributedDeviceManager } from '@kit.DistributedServiceKit';
 import { ble } from '@kit.ConnectivityKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
@@ -15,6 +16,9 @@ export struct NearbyPanel {
   @Prop nodeId: string = '';
   @Prop meshId: string = '';
   @State active: boolean = false;
+  @StorageProp('meshContinuationStatus') continuationStatus: string = '';
+  @State devices: string = '';
+  @State checking: boolean = false;
   @State status: string = '';
   @State offers: string[] = [];
   @State endpoint: string = '';
@@ -40,6 +44,34 @@ export struct NearbyPanel {
     this.probe.stop();
     this.identity = null;
     this.peer = '';
+  }
+
+  private async checkDevices(): Promise<void> {
+    if (!this.foreground || this.checking || this.active || this.connecting) { return; }
+    if (!canIUse('SystemCapability.DistributedHardware.DeviceManager')) {
+      this.devices = '本机不支持查询系统受信设备';
+      return;
+    }
+    this.checking = true;
+    this.devices = '';
+    const generation = this.generation;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const permission = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(context,
+        ['ohos.permission.DISTRIBUTED_DATASYNC']);
+      if (generation !== this.generation) { return; }
+      if (permission.authResults[0] !== 0) { this.devices = '未获系统分布式数据同步权限'; return; }
+      const manager = distributedDeviceManager.createDeviceManager(context.abilityInfo.bundleName);
+      try {
+        const count = (await manager.getAvailableDeviceList()).length;
+        if (generation === this.generation) {
+          this.devices = count === 0 ? '系统暂无可用的受信设备' :
+            '系统受信设备 ' + count + ' 台 · 接续以对端系统提示为准';
+        }
+      } finally { distributedDeviceManager.releaseDeviceManager(manager); }
+    } catch (_) {
+      if (generation === this.generation) { this.devices = '暂时无法查询系统受信设备'; }
+    } finally { this.checking = false; }
   }
 
   private async importIdentity(): Promise<void> {
@@ -156,16 +188,25 @@ export struct NearbyPanel {
 
   build() {
     Column({ space: 8 }) {
+      Text('多设备接续').fontSize(18).fontWeight(FontWeight.Bold)
+      Text(this.continuationStatus).fontSize(13)
+      Text('两端登录同一华为账号，在对话或任务页从另一台设备的系统接续入口打开。').fontSize(13)
+      Button(this.checking ? '正在查询' : '查看系统受信设备数量')
+        .enabled(this.foreground && !this.active && !this.connecting && !this.checking)
+        .onClick((): void => { this.checkDevices(); })
+      if (this.devices.length > 0) { Text(this.devices).fontSize(12) }
+      Divider()
+      Text('附近连接').fontSize(18).fontWeight(FontWeight.Bold)
       Button(this.active ? '正在查找附近地址' : '查找附近地址')
-        .enabled(this.foreground && !this.active && !this.connecting).onClick((): void => { this.discover(); })
+        .enabled(this.foreground && !this.active && !this.connecting && !this.checking).onClick((): void => { this.discover(); })
       ForEach(this.offers, (address: string) => {
-        Button(address).enabled(!this.active && !this.connecting).onClick((): void => { this.endpoint = address; })
+        Button(address).enabled(!this.active && !this.connecting && !this.checking).onClick((): void => { this.endpoint = address; })
       }, (address: string): string => address)
       Button(this.peer.length > 0 ? '更换近缘凭据 · ' + this.peer : '导入近缘凭据')
-        .enabled(this.foreground && !this.active && !this.connecting && this.meshId.length > 0)
+        .enabled(this.foreground && !this.active && !this.connecting && !this.checking && this.meshId.length > 0)
         .onClick((): void => { this.importIdentity(); })
       TextInput({ text: this.endpoint, placeholder: 'IPv4 地址:端口' }).onChange((value: string): void => { this.endpoint = value; })
-      Button('验证近缘连接').enabled(this.foreground && !this.active && !this.connecting && this.peer.length > 0)
+      Button('验证近缘连接').enabled(this.foreground && !this.active && !this.connecting && !this.checking && this.peer.length > 0)
         .onClick((): void => { this.ping(); })
       if (this.status.length > 0) { Text(this.status).fontSize(12) }
     }.width('100%').alignItems(HorizontalAlign.Start)
