@@ -2,9 +2,24 @@
   "schema": 1,
   "project": "personal-assistant-mesh",
   "goal_status": "active",
-  "updated_at": "2026-12-13",
+  "updated_at": "2026-12-14",
   "plan": "docs/PLAN.md",
   "effective_owner_goal": "docs/GOAL.md",
+  "owner_direction_20261214": {
+    "goal": "docs/GOAL.md#2026-12-14-可达子网模型资源与鸿蒙多端",
+    "status": "in_progress",
+    "native_goal_created_at": 1795086591,
+    "original_dependencies_preserved": true,
+    "work": [
+      {"task_ids":["PAM-003","PAM-007"],"target":"东京原领取回执恢复、滚动发布和生产写入权接管"},
+      {"task_ids":["PAM-002","PAM-003","PAM-005"],"target":"按认证可达性组成子网，支持局部协作、异构中继、离线增量重汇合"},
+      {"task_ids":["PAM-004","PAM-007e","PAM-010"],"target":"本地和云端模型平级，根据智力、真实成本、负载与可达性选择或等待"},
+      {"task_ids":["PAM-005","PAM-006","PAM-009"],"target":"独立平板身份、手机和 Claw 共享上下文、跟随活跃设备提醒、后台执行和升级"},
+      {"task_ids":["PAM-006","PAM-008"],"target":"鸿蒙原生简洁 UI，平板对话加工作台，手机对话优先，文档文件与设备详情按需展开"},
+      {"task_ids":["PAM-002","PAM-005","PAM-006"],"target":"星闪和系统接续作为可选通信能力，接通会话任务、文件和设备操作，四端集中验收"}
+    ],
+    "acceptance": "手机、平板、电脑与公网节点按实际可达性工作。场景覆盖断网、断路切换、后台、单端提醒、额度不足和恢复合并。仅实际执行且可读回的能力算通过。"
+  },
   "owner_direction_20261212_model_routing": {
     "goal": "docs/GOAL.md#2026-12-12-模型分工与持续执行",
     "task_ids": ["PAM-004", "PAM-007", "PAM-010"],
