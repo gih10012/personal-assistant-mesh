@@ -127,19 +127,21 @@ class NearIdentity:
         return context
 
 
-def _local_ip(address):
+def _local_ip(address, *, public=False):
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
         raise NearLinkError('numeric_local_ip_required') from None
+    if public and ip.is_global and not ip.is_multicast and not ip.is_reserved:
+        return ip
     if not any(ip in network for network in _LOCAL_NETWORKS):
         raise NearLinkError('numeric_local_ip_required')
     return ip
 
 
-def _endpoint(address, port, *, listening=False):
+def _endpoint(address, port, *, listening=False, public=False):
     host, scoped, zone = address.partition('%')
-    ip = _local_ip(host)
+    ip = _local_ip(host, public=public)
     if type(port) is not int or not (0 if listening else 1) <= port <= 65535:
         raise NearLinkError('invalid_near_link_port')
     if ip.version == 4:
@@ -255,7 +257,7 @@ async def _response(identity, peer_id, request, consume, query_device):
     return dict(reply, status='handled' if handled is True else 'unhandled')
 
 
-async def _serve_connection(connection, identity, context, peer_by_pin, consume, query_device):
+async def _serve_connection(connection, identity, context, peer_by_pin, consume, query_device, forwards):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES)
     protocol = asyncio.StreamReaderProtocol(reader)
@@ -269,6 +271,10 @@ async def _serve_connection(connection, identity, context, peer_by_pin, consume,
         if peer_id is None:
             raise NearLinkError('unknown_peer_certificate')
         request = await _read_frame(reader)
+        if request.get('kind') == 'forward' and forwards:
+            from .near_relay import forward
+            await forward(identity, peer_id, request, reader, writer, forwards)
+            return
         await _write_frame(writer, await _response(identity, peer_id, request, consume, query_device))
         writer.close()
         await writer.wait_closed()
@@ -277,18 +283,21 @@ async def _serve_connection(connection, identity, context, peer_by_pin, consume,
             transport.abort()
 
 
-async def serve(identity, address, port=DEFAULT_PORT, *, consume=None, query_device=None, on_listening=None):
+async def serve(identity, address, port=DEFAULT_PORT, *, consume=None, query_device=None,
+                on_listening=None, forwards=None, public=False):
     """Listen until cancelled. The optional async consumer returns True after accepting data."""
+    if public and identity.allow_no_alpn:
+        raise NearLinkError('public_listener_requires_alpn')
     context = identity.tls_context(server=True)
     peer_by_pin = {pin: peer for peer, pin in identity.peers.items()}
-    family, endpoint = _endpoint(address, port, listening=True)
+    family, endpoint = _endpoint(address, port, listening=True, public=public)
     loop = asyncio.get_running_loop()
     active = set()
 
     async def handle(connection):
         try:
             await asyncio.wait_for(
-                _serve_connection(connection, identity, context, peer_by_pin, consume, query_device),
+                _serve_connection(connection, identity, context, peer_by_pin, consume, query_device, forwards),
                 timeout=SESSION_SECONDS,
             )
         except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
@@ -310,7 +319,7 @@ async def serve(identity, address, port=DEFAULT_PORT, *, consume=None, query_dev
             while True:
                 connection, source = await loop.sock_accept(listener)
                 try:
-                    _local_ip(source[0])
+                    _local_ip(source[0], public=public)
                 except NearLinkError:
                     connection.close()
                     continue
@@ -328,10 +337,17 @@ async def serve(identity, address, port=DEFAULT_PORT, *, consume=None, query_dev
 
 
 async def exchange(identity, address, peer_id, *, port=DEFAULT_PORT, payload=None, request_id=None,
-                   device_query=None, status_only=False):
+                   device_query=None, status_only=False, via=(), public=False):
     """Ping, send bytes, or query a registered peer and verify its receipt."""
     if peer_id not in identity.peers:
         raise NearLinkError('unregistered_target_node_id')
+    if via:
+        from .near_relay import MAX_RELAYS
+        if (not isinstance(via, (list, tuple)) or len(via) > MAX_RELAYS
+                or any(not isinstance(node, str) or node not in identity.peers for node in via)
+                or len(set(via)) != len(via) or peer_id in via):
+            raise NearLinkError('invalid_relay_chain')
+    first = via[0] if via else peer_id
     if request_id is None:
         request_id = uuid.uuid4().hex
     if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
@@ -352,7 +368,7 @@ async def exchange(identity, address, peer_id, *, port=DEFAULT_PORT, payload=Non
         statuses = ('handled', 'unhandled')
     expected = dict(_envelope(identity, peer_id, request_id),
                     source_node_id=peer_id, target_node_id=identity.node_id)
-    family, endpoint = _endpoint(address, port)
+    family, endpoint = _endpoint(address, port, public=public)
     context = identity.tls_context(server=False)
     loop = asyncio.get_running_loop()
 
@@ -365,8 +381,11 @@ async def exchange(identity, address, peer_id, *, port=DEFAULT_PORT, payload=Non
                 ssl_handshake_timeout=SESSION_SECONDS,
             )
             try:
-                if _peer_fingerprint(writer) != identity.peers[peer_id]:
+                if _peer_fingerprint(writer) != identity.peers[first]:
                     raise NearLinkError('target_certificate_mismatch')
+                if via:
+                    from .near_relay import connect_chain
+                    await connect_chain(identity, reader, writer, context, [*via, peer_id], request_id)
                 await _write_frame(writer, request)
                 receipt = await _read_frame(reader)
                 fields = set(expected) | {'status'}
@@ -409,7 +428,11 @@ async def _serve_cli(identity, args):
     if args.device_query_peers:
         from .device_query import near_query_handler
         query_device = near_query_handler(identity, args.device_query_peers)
-    server = asyncio.create_task(serve(identity, args.bind, args.port,
+    forwards = None
+    if args.forward_peers:
+        from .near_relay import load_forwards
+        forwards = load_forwards(identity, args.forward_peers)
+    server = asyncio.create_task(serve(identity, args.bind, args.port, forwards=forwards, public=args.public,
                                        consume=consumer, query_device=query_device, on_listening=ready))
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
@@ -430,12 +453,17 @@ def main(argv=None):
     listen = commands.add_parser('serve', help='Start the foreground listener')
     listen.add_argument('--bind', required=True, help='Local or private numeric IP')
     listen.add_argument('--port', type=int, default=DEFAULT_PORT)
+    listen.add_argument('--forward-peers', metavar='FILE',
+                        help='Private map of authorized source/next-node pairs to fixed endpoints')
+    listen.add_argument('--public', action='store_true', help='Explicitly allow global unicast IPs')
     listen.add_argument('--receive-once', metavar='FILE', help='Save one payload to a new file')
     listen.add_argument('--device-query-peers', metavar='FILE',
                         help='Private map of pinned source nodes to local device-query client configs')
     for name in ('ping', 'send'):
         command = commands.add_parser(name)
         command.add_argument('--address', required=True, help='Peer local or private numeric IP')
+        command.add_argument('--public', action='store_true', help='Explicitly allow global unicast IPs')
+        command.add_argument('--via', action='append', default=[], help='Pinned relay ID, in order')
         command.add_argument('--peer', required=True, help='Peer original AMITA node ID')
         command.add_argument('--port', type=int, default=DEFAULT_PORT)
         command.add_argument('--request-id', help='Optional 32 lowercase hexadecimal digits')
@@ -452,7 +480,8 @@ def main(argv=None):
             with Path(args.file).expanduser().open('rb') as stream:
                 payload = stream.read(MAX_DATA_BYTES + 1)
         receipt = asyncio.run(exchange(identity, args.address, args.peer, port=args.port,
-                                       payload=payload, request_id=args.request_id))
+                                       payload=payload, request_id=args.request_id,
+                                       via=args.via, public=args.public))
         print(json.dumps(receipt, ensure_ascii=True))
         return 2 if receipt['status'] == 'unhandled' else 0
     except ValueError as error:

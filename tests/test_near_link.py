@@ -232,6 +232,34 @@ class NearLinkTest(unittest.TestCase):
                     pass
                 self.assertEqual(listener.wait(timeout=2), 0)
 
+    def test_authorized_relay_requires_original_target_pin_and_receipt(self):
+        self._config('relay', 'unregistered', {'phone': self.pins['phone'], 'laptop': self.pins['laptop']},
+                     node_id='relay')
+        self._config('source', 'phone', {'relay': self.pins['unregistered'], 'laptop': self.pins['laptop']})
+        # Misroute the fixed target to a different authenticated TLS server.
+        self._config('decoy', 'unregistered', {'phone': self.pins['phone']}, node_id='laptop')
+        output = self.root / 'relay-delivery'
+        payload = self.root / 'relay-input'
+        payload.write_bytes(b'only the actual target')
+        operation_id = uuid4().hex
+        for destination in ('decoy', 'laptop'):
+            with self._listener('127.0.0.1', '--receive-once', output, config=destination) as (_, target_port):
+                rules = self._private_json('forward', {'phone': {
+                    'laptop': {'address': '127.0.0.1', 'port': target_port}}})
+                with self._listener('127.0.0.1', '--forward-peers', rules, config='relay') as (_, port):
+                    result = self._client('source', 'send', port, '--via', 'relay', '--file', payload,
+                                          '--request-id', operation_id)
+                    if destination == 'decoy':
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn('target_certificate_mismatch', result.stderr)
+                        self.assertFalse(output.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        receipt = json.loads(result.stdout)
+                        self.assertEqual((receipt['status'], receipt['request_id'], receipt['source_node_id']),
+                                         ('handled', operation_id, 'laptop'))
+                        self.assertEqual(output.read_bytes(), payload.read_bytes())
+
     def test_ipv6_listener_without_consumer(self):
         if not socket.has_ipv6:
             self.skipTest('IPv6 is unavailable')
