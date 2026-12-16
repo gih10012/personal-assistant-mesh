@@ -14,7 +14,7 @@ import types
 import unittest
 from unittest import mock
 
-from tests.test_legacy_fenced_receiver import _source_base
+from tests.test_legacy_fenced_receiver import _frozen_support, _source_base
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +40,7 @@ class NativeGoalScopedTests(unittest.TestCase):
         for name, raw in _source_base().items():
             (historical / name).write_bytes(raw)
         entrance = load('_goal_scoped_entrance_builder', ROOT / 'deploy/build-entrance-candidate.py')
-        entrance.build(historical.parent, cls.root / 'entrance', ROOT)
+        entrance.build(historical.parent, cls.root / 'entrance', _frozen_support(cls.root, entrance.MODULES))
         final = load('_goal_scoped_final_builder', ROOT / 'deploy/build-conversation-final-candidate.py')
         base = cls.root / 'entrance'
         report = final.build(base, cls.root / 'final', final.inspect_base(base)['base_manifest_sha256'], ROOT)

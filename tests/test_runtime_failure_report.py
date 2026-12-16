@@ -68,7 +68,8 @@ class RuntimeFailureReportTests(unittest.TestCase):
     def updates(self):
         return [body for route, body in self.client.calls if route == '/v1/task/update']
 
-    def failure(self, phase, category, attempted, status='waiting_backend'):
+    def failure(self, phase, category, attempted, status='needs_review'):
+        # The shared fixture carries an unresolved effect from an earlier turn.
         update = self.updates()[-1]
         report = update['checkpoint']['runtime_failure']
         self.assertEqual({'phase': phase, 'category': category,
@@ -110,7 +111,8 @@ class RuntimeFailureReportTests(unittest.TestCase):
         self.original = copy.deepcopy(self.task)
         self.restore_mock.side_effect = ValueError('native_session_artifact_empty')
         self.worker.run_once()
-        self.failure('native_restore', 'native_session_artifact_empty', False)
+        self.failure('native_restore', 'native_session_artifact_empty', False,
+                     status='waiting_backend')
         self.assert_original_identity()
         self.assertFalse(self.task['checkpoint']['side_effect_started'])
 
@@ -172,11 +174,35 @@ class RuntimeFailureReportTests(unittest.TestCase):
         self.failure('backend_preflight', 'codex_rpc_failed_account_read', False)
         self.assertIn('codex_rpc_failed_account_read', self.updates()[-1]['result'])
 
-    def test_existing_auth_wait_status_policy_is_not_reclassified_by_report(self):
+    def test_preflight_auth_error_does_not_release_inherited_effect(self):
         self.worker.open_backend.side_effect = CodexError('auth ' + PRIVATE)
         self.worker.run_once()
-        self.failure('backend_preflight', 'worker_unavailable', False, status='waiting_auth')
+        self.failure('backend_preflight', 'worker_unavailable', False)
         self.assertNotIn(PRIVATE, self.updates()[-1]['result'])
+        self.assert_original_identity()
+        self.agent.start.assert_not_called()
+
+    def assert_fresh_preflight_wait(self, error, category, status):
+        # An independent synthetic attempt, with no previous turn or session.
+        self.task['checkpoint'] = {'side_effect_started': False}
+        self.task['sessions'] = {}
+        original = copy.deepcopy(self.task)
+        self.worker.open_backend.side_effect = CodexError(error)
+        self.worker.run_once()
+        report = self.failure('backend_preflight', category, False, status=status)
+        original['checkpoint']['runtime_failure'] = report
+        self.assertEqual(original, self.task)
+        self.assertNotIn(PRIVATE, self.updates()[-1]['result'])
+        self.restore_mock.assert_not_called()
+        self.agent.start.assert_not_called()
+        self.agent.finish.assert_not_called()
+
+    def test_fresh_preflight_backend_error_can_wait(self):
+        self.assert_fresh_preflight_wait('codex_usage_limit_exceeded',
+                                         'codex_usage_limit_exceeded', 'waiting_backend')
+
+    def test_fresh_preflight_auth_error_can_wait(self):
+        self.assert_fresh_preflight_wait('auth ' + PRIVATE, 'worker_unavailable', 'waiting_auth')
 
     def test_start_lost_reply_is_unknown_even_without_returned_checkpoint(self):
         self.agent.start.side_effect = OSError(PRIVATE)
