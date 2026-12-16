@@ -102,7 +102,9 @@ class _OriginalLease:
 
 def _unprepared(reason):
     return {'format': FORMAT, 'prepared': False, 'serving': False, 'state': 'not_prepared',
-            'reason': reason, 'automatic_retry': False, 'cloud_execution_verified': False}
+            'reason': reason, 'automatic_retry': False,
+            'provider_identity_verified': False, 'provenance': 'not_observed',
+            'remote_quiescence_verified': False, 'cloud_execution_verified': False}
 
 
 def install_owner(api, document, *, authorized=False):
@@ -238,12 +240,19 @@ class CloudOwnerRuntime:
             job_id = self.membership.jobs.planned_id(self.config['grant']['mesh_task_id'],
                                                     self.config['grant']['request_id'])
             membership = self.membership.get(job_id)
+            provenance = membership.get('provenance')
+            provider_verified = membership.get('provider_identity_verified')
+            if not ((provider_verified is True and provenance == 'owner_observed_official_cloud') or
+                    (provider_verified is False and provenance == 'owner_authorized_unattested_entrance')):
+                provenance = 'not_observed'
+                provider_verified = False
             live = (membership['membership_state'] != 'closed' and not membership['expired']
                     and self.lease.current())
             return {'format': FORMAT, 'prepared': live, 'serving': self._thread.is_alive(),
                     'state': 'loopback_serving' if live else 'loopback_authority_unavailable',
                     'loopback_port': self._server.server_port, 'job_id': job_id,
-                    'cloud_execution_verified': False}
+                    'provider_identity_verified': provider_verified, 'provenance': provenance,
+                    'remote_quiescence_verified': False, 'cloud_execution_verified': False}
 
     def close(self):
         with self._lock:
