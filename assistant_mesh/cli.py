@@ -377,7 +377,11 @@ def main():
     parser.add_argument('--node-id', help='Local inventory label only, never an authenticated actor override')
     parser.add_argument('--freshness-seconds', type=float, help='Local inventory observation TTL; default 30, maximum 300')
     parser.add_argument('--issuer', help='Read-only foreign capability issuer filter, never an actor override')
+    parser.add_argument('--reason-summary', action='store_true',
+                        help='mesh-capabilities: show only reason counts over the returned page')
     args = parser.parse_args()
+    if args.reason_summary and args.command != 'mesh-capabilities':
+        parser.error('reason_summary_requires_mesh_capabilities_command')
     if args.command == 'network-inventory':
         return _network_command(args)
     if args.node_id is not None or args.freshness_seconds is not None:
@@ -458,6 +462,12 @@ def main():
                 query['include_unavailable'] = '1'
             route = 'capability-projection' if args.command == 'mesh-capabilities' else 'capability-export'
             value = client.request('/v1/mesh/' + route + ('?' + urlencode(query) if query else ''))
+            if args.reason_summary:
+                from .federation_projection import summarize_returned_reasons
+                try:
+                    value = summarize_returned_reasons(value, query.get('limit', 100))
+                except ValueError as exc:
+                    parser.error(str(exc))
         elif args.command == 'mesh-task':
             if not args.id:
                 parser.error('mesh-task requires --id')

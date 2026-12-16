@@ -200,6 +200,10 @@ python3 -m assistant_mesh --config /absolute/private/local-to-remote.json mesh-h
 python3 -m assistant_mesh --config /absolute/private/local-to-remote.json mesh-capability-export --after 0 --limit 100
 ```
 
+同一查询可加 `--reason-summary`，只输出本次过滤和限额内已返回行的原因计数，
+不输出能力或来源标识。到达 limit 不代表完整目录；计数仍是来源声明及本地估算，
+不验证远端可用性，也不授予调用权限。
+
 CLI 只读 export 不导入该页。Node 才按本地已保存的 issuer cursor 拉取，
 不要在出错后手动清表/改 issuer 来制造“成功恢复”。模型查询入口：
 

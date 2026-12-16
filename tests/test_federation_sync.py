@@ -218,6 +218,33 @@ class FederationSyncTests(unittest.TestCase):
                 'arguments': {'action': 'federated_capabilities', 'arguments': {'actor': 'operator'}}})
         self.assertFalse(denied['success'])
 
+    def test_cli_reason_summary_counts_only_authorized_returned_page(self):
+        self.advertise('a-private-revoked')
+        self.advertise('b-private-candidate')
+        self.api.resources.revoke('node:source-worker', 'a-private-revoked', 1)
+        self.api.federation_projection.apply('source', self.api.federation_source.export())
+        output = io.StringIO()
+        args = ['mesh', '--config', str(self.root / 'operator.json'), 'mesh-capabilities',
+                '--reason-summary', '--issuer', 'source', '--include-unavailable', '--limit', '1']
+        with patch('sys.argv', args), contextlib.redirect_stdout(output), patch.object(
+                Client, 'request', autospec=True, side_effect=Client.request) as request:
+            main()
+        request.assert_called_once()
+        self.assertIn('include_unavailable=1', request.call_args[0][1])
+        self.assertNotIn('reason-summary', request.call_args[0][1])
+        value = json.loads(output.getvalue())
+        self.assertEqual(1, value['reason_counts']['revoked'])
+        self.assertEqual(0, value['reason_counts']['delegation_candidate_only'])
+        self.assertEqual(1, sum(value['reason_counts'].values()))
+        self.assertEqual(1, value['returned_rows'])
+        self.assertTrue(value['limit_reached'])
+        self.assertEqual('not_assessed', value['catalog_completeness'])
+        self.assertFalse(value['availability_verified'])
+        self.assertFalse(value['managed_invocation_authorized'])
+        self.assertNotIn('private-revoked', output.getvalue())
+        self.assertNotIn('private-candidate', output.getvalue())
+        self.assertNotIn('issuer', value)
+
     def test_options_are_not_model_authority_or_native_restrictions(self):
         for options in ({'interval_seconds': 0}, {'interval_seconds': True}, {'page_limit': False},
                         {'page_limit': 1001}, {'freshness_seconds': 0}):

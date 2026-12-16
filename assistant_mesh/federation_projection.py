@@ -30,6 +30,35 @@ _CAPABILITY_FIELDS = frozenset(('id', 'principal', 'kind', 'description', 'spec'
                                'lease_expired', 'verification', 'health_verification'))
 
 
+_SUMMARY_REASONS = (
+    'revoked', 'source_disconnected', 'source_stale', 'lease_expired_estimate',
+    'source_health_unavailable', 'delegation_candidate_only',
+)
+
+
+def summarize_returned_reasons(view, limit):
+    """Only summarize returned rows; no contact, identity, or full-catalog claim."""
+    rows = view.get('capabilities') if isinstance(view, dict) else None
+    if (type(limit) is not int or not 1 <= limit <= MAX_RECORDS
+            or not isinstance(rows, list) or len(rows) > limit):
+        raise ValueError('invalid_capability_projection_for_summary')
+    counts = dict.fromkeys(_SUMMARY_REASONS, 0)
+    unclassified = 0
+    for row in rows:
+        reason = row.get('unavailable_reason') if isinstance(row, dict) else None
+        if isinstance(reason, str) and reason in counts:
+            counts[reason] += 1
+        else:
+            unclassified += 1
+    return {
+        'scope': 'returned_rows_only', 'catalog_completeness': 'not_assessed',
+        'returned_rows': len(rows), 'limit_reached': len(rows) == limit,
+        'reason_counts': counts, 'unclassified_rows': unclassified,
+        'freshness_verification': 'declared_estimate',
+        'availability_verified': False, 'managed_invocation_authorized': False,
+    }
+
+
 def _sequence(value, positive=False):
     if (isinstance(value, bool) or not isinstance(value, int)
             or not (1 if positive else 0) <= value <= _MAX_SEQUENCE):
