@@ -20,6 +20,35 @@ def event(kind, identity, **fields):
     return {'type': 'event_msg', 'payload': dict(fields, type=kind, turn_id=identity)}
 
 
+class PortablePrefixEvidenceTests(unittest.TestCase):
+    def test_forwards_only_anchored_byte_evidence_and_never_authority(self):
+        binding = dict(task_id='original', thread_id='native-thread', harness='codex', epoch=3)
+
+        def describe(raw, **changes):
+            return {'binding': dict(binding, **changes), 'size': len(raw),
+                    'sha256': hashlib.sha256(raw).hexdigest()}
+
+        prefix = describe(b'first\n')
+        head = describe(b'first\nsecond\n')
+        witness = dict(longer=head, prefix=prefix)
+
+        def expect(relation, reference, observed, trusted=None):
+            self.assertEqual(dict(relation=relation, resume_authorized=False,
+                                  execution_verified=False, unknown_effects_changed=False),
+                             history.compare_prefix_evidence(reference, observed, trusted))
+
+        expect('same_bytes', prefix, dict(prefix))
+        expect('different_bytes', prefix, describe(b'other\n'))
+        expect('unknown', prefix, head)
+        expect('observed_continues', prefix, head, witness)
+        expect('observed_behind', head, prefix, witness)
+        expect('unknown', prefix, head, dict(witness, prefix=describe(b'first\n', task_id='other')))
+        expect('unknown', prefix, head, dict(witness, longer=describe(b'first\nsecond\n', epoch=2)))
+        expect('unknown', prefix, head, dict(witness, longer=describe(b'other\nsecond\n')))
+        expect('unknown', prefix, describe(b'first\nsecond\n', thread_id='other'), witness)
+        expect('unknown', dict(prefix, path='not a portable descriptor'), head, witness)
+
+
 @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY')
                      and os.open in getattr(os, 'supports_dir_fd', ()),
                      'owned no-follow history descriptors are required')
