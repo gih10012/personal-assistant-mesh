@@ -124,6 +124,23 @@ class RoutingContext:
                     pools.append(view)
             sections['local_pools'] = self._section(pools, limit,
                 'observed' if self.allocations is not None else 'not_initialized')
+            # Local owner bindings can name the same dimension even when their
+            # usage keys differ. Label the identity, not an independent budget
+            # for each binding. Missing/truncated evidence is not independence.
+            pool_views = {pool['id']: pool for pool in pools[:limit]}
+            for binding in sections['local_pool_bindings']['records']:
+                cap = selected[binding['capability_id']]
+                pool = pool_views.get(binding['pool_id'])
+                dimension = None if pool is None else pool['dimensions'].get(binding['dimension'])
+                binding['observed_shared_budget_key'] = (
+                    [binding['pool_id'], binding['pool_epoch'], binding['dimension']]
+                    if self.registry._live(cap, now) and cap['epoch'] == binding['capability_epoch']
+                    and pool is not None and pool['available'] and pool['epoch'] == binding['pool_epoch']
+                    and dimension is not None and dimension['unit'] == binding['unit'] else None)
+            sections['local_pool_bindings']['budget_key_scope'] = 'this_local_authority_and_snapshot_only'
+            sections['local_pool_bindings']['budget_key_semantics'] = (
+                'Equal non-null keys share one owner-declared pool dimension; null does not establish '
+                'independence. No capacity is summed and admission is not checked.')
             remote = []
             if self.projection is not None:
                 remote = self.projection._discover_view(db, now, issuer, kind, include_unavailable, limit + 1)['capabilities']
