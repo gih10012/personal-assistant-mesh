@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.test_legacy_fenced_receiver import _source_base
+from tests.test_legacy_fenced_receiver import _frozen_support, _source_base
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -65,7 +65,7 @@ class CloudFrozenCandidateTests(unittest.TestCase):
         for name, data in _source_base().items():
             (base / name).write_bytes(data)
         entrance = _load('_cloud_existing_entrance_builder', 'build-entrance-candidate.py')
-        entrance.build(base.parent, root / 'existing', REPOSITORY)
+        entrance.build(base.parent, root / 'existing', _frozen_support(root, entrance.MODULES))
         cls.files = {path.name: path.read_bytes() for path in (root / 'existing' / 'assistant_mesh').glob('*.py')}
 
     def setUp(self):

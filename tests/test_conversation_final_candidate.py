@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.test_legacy_fenced_receiver import _source_base
+from tests.test_legacy_fenced_receiver import _frozen_support, _source_base
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +32,7 @@ class ConversationFinalCandidateTests(unittest.TestCase):
             for name, data in _source_base().items():
                 (historical / name).write_bytes(data)
             entrance = load('_final_fixture_entrance', ROOT / 'deploy/build-entrance-candidate.py')
-            entrance.build(historical.parent, root / 'base', ROOT)
+            entrance.build(historical.parent, root / 'base', _frozen_support(root, entrance.MODULES))
             base = root / 'base'
             (base / 'assistant_mesh/conversation_authority.py').write_bytes(
                 (ROOT / 'assistant_mesh/conversation_authority.py').read_bytes())

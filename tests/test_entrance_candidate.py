@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.test_legacy_fenced_receiver import _source_base
+from tests.test_legacy_fenced_receiver import _frozen_support, _source_base
 
 
 SCRIPT = r'''
@@ -159,7 +159,7 @@ class EntranceCandidateTests(unittest.TestCase):
             for name, data in original.items():
                 (base / name).write_bytes(data)
             candidate = root / 'candidate'
-            report = builder.build(base.parent, candidate, repository)
+            report = builder.build(base.parent, candidate, _frozen_support(root, builder.MODULES))
             self.assertEqual(38, report['unchanged_original_modules'])
             self.assertEqual(original['worker.py'], (candidate/'assistant_mesh/worker.py').read_bytes())
             self.assertEqual(original['codex.py'], (candidate/'assistant_mesh/codex.py').read_bytes())
