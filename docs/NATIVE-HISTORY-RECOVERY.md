@@ -74,6 +74,13 @@
    两端长度不同必须另有同身份见证，同时核对较长完整文件的长度/哈希和较短
    截止位置的前缀长度/哈希；长度差本身只得到 `unknown`。该函数不读取
    历史、不认证见证来源、不核验静止或回执新鲜度、不授予恢复权限。
+   离线 CLI：`python3 -B -m assistant_mesh.native_history < metadata.json`。
+   标准输入至多 8192 字节 UTF-8 JSON，顶层只有 `reference`、`observed`
+   和可省略的 `trusted_witness`。两个描述对象仅含
+   `binding: {task_id, thread_id, harness, epoch}`、`size`、`sha256`；
+   见证只含同结构的 `longer`（完整长版本）和 `prefix`（在短版本截止
+   位的实测前缀）。不传路径、文件内容或凭据。输入错误退出 2；
+   `relation: unknown` 是可读结果，不是授权。绝不启动恢复或重放。
 6. 写入前再检查源、目标和 authority 引用均未改变；保持同一原
    thread，按本次明确维护授权原子发布已核验的**完整源字节**。
    保留已有完整目标备份，不恢复旧任务 DB、不清除效果标记。

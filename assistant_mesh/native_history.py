@@ -329,3 +329,52 @@ def verify_history(path, thread_id, prefix, closed_turn_ids, tick=None):
         _check_binding(path, source, ancestors, initial)
     fingerprint = dict(initial, sha256=digest.hexdigest())
     return {'path': str(path), 'fingerprint': fingerprint}
+
+
+
+PORTABLE_EVIDENCE_MAX_BYTES = 8192
+
+
+def main(argv=None):
+    """Compare portable prefix evidence from bounded JSON stdin; no files."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    options = sys.argv[1:] if argv is None else list(argv)
+    if options not in ([], ['-h'], ['--help']):
+        parser.error('expected metadata on stdin; file arguments are not supported')
+    parser.parse_args(options)
+
+    def closed_descriptor(value):
+        return (isinstance(value, dict) and set(value) == {'binding', 'size', 'sha256'}
+                and isinstance(value['binding'], dict)
+                and set(value['binding']) == {'task_id', 'thread_id', 'harness', 'epoch'})
+
+    try:
+        raw = sys.stdin.buffer.read(PORTABLE_EVIDENCE_MAX_BYTES + 1)
+        if len(raw) > PORTABLE_EVIDENCE_MAX_BYTES:
+            raise ValueError
+        value = json.loads(raw.decode('utf8'), object_pairs_hook=_unique_object,
+                           parse_constant=_invalid_constant)
+        if (not isinstance(value, dict)
+                or set(value) not in ({'reference', 'observed'}, {'reference', 'observed', 'trusted_witness'})
+                or not all(closed_descriptor(value[key]) for key in ('reference', 'observed'))):
+            raise ValueError
+        witness = value.get('trusted_witness')
+        if ('trusted_witness' in value and (not isinstance(witness, dict)
+                or set(witness) != {'longer', 'prefix'}
+                or not all(closed_descriptor(witness[key]) for key in ('longer', 'prefix')))):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        print(json.dumps({'error': 'native_prefix_evidence_input_invalid', 'resume_authorized': False,
+                          'replay_authorized': False}), file=sys.stderr)
+        return 2
+    result = compare_prefix_evidence(value['reference'], value['observed'], witness)
+    result.update(witness_authenticity_verified=False, replay_authorized=False)
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
