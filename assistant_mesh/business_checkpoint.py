@@ -19,7 +19,10 @@ from .business_replica import Replica
 
 
 class CheckpointMismatch(ValueError):
-    pass
+    def __init__(self, code, *, diagnostic=None):
+        super().__init__(code)
+        # Optional operator guidance, never part of accepted witness fields.
+        self.diagnostic = diagnostic
 
 
 @dataclass(frozen=True)
@@ -64,13 +67,21 @@ def _read_snapshot(path):
         yield db
 
 
-def _checked_manifest(state, expected):
+def _checked_manifest(state, expected, *, replica=False):
     manifest = dict(state['manifest'])
     manifest_sha256 = manifest.pop('sha256', None)
     if (manifest_sha256 != expected.manifest_sha256 or digest(manifest) != manifest_sha256
             or state['authority'] != expected.authority or state['incarnation'] != expected.incarnation
-            or state['generation'] != expected.generation or state['head'] != expected.head):
+            or state['generation'] != expected.generation):
         raise CheckpointMismatch('business_checkpoint_position_conflict')
+    observed_head = state['head']
+    if observed_head != expected.head:
+        diagnostic = None
+        if (replica and type(observed_head) is int and observed_head >= 0
+                and state.get('coverage_issues') == []):
+            diagnostic = ('replica_observed_head_behind_expected' if observed_head < expected.head
+                          else 'replica_observed_head_ahead_of_expected')
+        raise CheckpointMismatch('business_checkpoint_position_conflict', diagnostic=diagnostic)
     if state['coverage_issues'] != []:
         raise CheckpointMismatch('business_checkpoint_incomplete_coverage')
     return manifest
@@ -141,7 +152,7 @@ def _replica_snapshot(path, expected):
         if source is None:
             raise CheckpointMismatch('business_checkpoint_replica_baseline_required')
         state = Replica._state_value(source)
-        manifest = _checked_manifest(state, expected)
+        manifest = _checked_manifest(state, expected, replica=True)
         if state['cursor'] != expected.head:
             raise CheckpointMismatch('business_checkpoint_replica_not_caught_up')
         if db.execute('SELECT 1 FROM replica_sources WHERE authority=? AND incarnation<>? LIMIT 1',

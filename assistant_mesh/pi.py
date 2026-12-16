@@ -68,6 +68,18 @@ def _model_metadata(model):
             if key in ('input', 'output', 'cacheRead', 'cacheWrite')
             and isinstance(number, (int, float)) and not isinstance(number, bool)
             and (isinstance(number, int) or math.isfinite(number)) and number >= 0}
+    # This is a configured candidate list, not a capability/authorization probe.
+    # Keep the two declared inputs distinct from all positive runtime evidence.
+    value['catalog_evidence'] = {
+        'protocol': 'configured' if 'api' in value else 'unknown',
+        'price': 'declared' if value.get('declared_cost') else 'unknown',
+        'effective_cost': 'unknown',
+        'authentication': 'unknown',
+        'inference': 'unknown',
+        'tool_round_trip': 'unknown',
+        'privacy': 'unknown',
+        'freshness': 'unknown',
+    }
     return value
 
 

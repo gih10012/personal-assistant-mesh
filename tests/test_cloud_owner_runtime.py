@@ -114,6 +114,31 @@ class CloudOwnerRuntimeTests(unittest.TestCase):
         self.assertEqual('owner_installed', installed['state'])
         self.assertFalse(runtime.membership.jobs.get(self.job_id)['submission_attempted'])
 
+    def test_status_separates_saved_provider_observation_from_local_runtime(self):
+        def assert_status(value, verified, provenance):
+            self.assertIs(value['provider_identity_verified'], verified)
+            self.assertEqual(value['provenance'], provenance)
+            self.assertFalse(value['cloud_execution_verified'])
+            self.assertFalse(value['remote_quiescence_verified'])
+            self.assertNotIn('provider_task_id', value)
+            self.assertNotIn('provider_url', value)
+
+        not_started = self.runtime()
+        assert_status(not_started.status(), False, 'not_observed')
+        runtime = self.installed()
+        assert_status(runtime.status(), False, 'owner_authorized_unattested_entrance')
+        membership = runtime.membership.get(self.job_id)
+        observed = dict(membership, provider_identity_verified=True,
+                        provenance='owner_observed_official_cloud',
+                        provider_task_id='synthetic-job', provider_url='synthetic-url')
+        with mock.patch.object(runtime.membership, 'get', return_value=observed):
+            assert_status(runtime.status(), True, 'owner_observed_official_cloud')
+        malformed = dict(observed, provenance='unrecognized')
+        with mock.patch.object(runtime.membership, 'get', return_value=malformed):
+            assert_status(runtime.status(), False, 'not_observed')
+        self.assertFalse(runtime.close()['remote_quiescence_verified'])
+        assert_status(runtime.status(), False, 'not_observed')
+
     def test_missing_claim_wrong_holder_and_epoch_are_unprepared_without_files(self):
         for changes in ({'mesh_task_id': 'PAM-DOCUMENT-ONLY'}, {'mesh_epoch': 99}, {}):
             config = copy.deepcopy(self.config)

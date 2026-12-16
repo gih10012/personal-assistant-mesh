@@ -27,6 +27,10 @@ from assistant_mesh.store import Store
 
 ISSUER = 'https://idp.example.test'
 RESOURCE = 'https://mesh.example.test/mcp'
+EXPECTED_HTTP_TOOLS = {
+    'mesh_submit_task', 'mesh_task_status', 'mesh_approved_result',
+    'mesh_connect', 'mesh_discover', 'mesh_node_update', 'mesh_work_pull', 'mesh_work_report',
+}
 
 
 def policy(resource=RESOURCE):
@@ -279,9 +283,7 @@ class ActualSDKHTTPTests(unittest.TestCase):
         self.assertEqual(200, initialized[0])
         self.assertEqual('2025-11-25', initialized[2]['result']['protocolVersion'])
         tools = self.http(payload=self.rpc('tools/list'))
-        self.assertEqual({'mesh_submit_task', 'mesh_task_status', 'mesh_approved_result',
-                          'mesh_connect', 'mesh_discover', 'mesh_node_update', 'mesh_work_pull', 'mesh_work_report'},
-                         {tool['name'] for tool in tools[2]['result']['tools']})
+        self.assertEqual(EXPECTED_HTTP_TOOLS, {tool['name'] for tool in tools[2]['result']['tools']})
         for descriptor in tools[2]['result']['tools']:
             self.assertEqual(descriptor['securitySchemes'], descriptor['_meta']['securitySchemes'])
         args = {'request_id': 'same-original-http-request', 'input': 'Synthetic documentation work'}
@@ -352,7 +354,8 @@ class ActualSDKHTTPTests(unittest.TestCase):
                 transport = streamable_http_client(self.resource, http_client=http_client)
                 async with Client(transport, read_timeout_seconds=5) as client:
                     self.assertEqual('2026-07-28', client.protocol_version)
-                    self.assertEqual(3, len((await client.list_tools()).tools))
+                    listed = (await client.list_tools()).tools
+                    self.assertCountEqual(EXPECTED_HTTP_TOOLS, [tool.name for tool in listed])
                     reply = await client.call_tool('mesh_submit_task',
                                                   {'request_id': 'modern-original', 'input': 'new scoped task'})
                     self.assertFalse(reply.is_error)
