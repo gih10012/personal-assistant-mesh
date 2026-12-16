@@ -5,6 +5,7 @@ seed receipts; does NOT rerun completion/native/business acceptance tests.
 """
 import asyncio
 import contextlib
+import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -32,7 +33,12 @@ from tests.test_mcp_events import SECRET, URL, Transport
 from tests.test_mcp_http import policy
 
 
-DEPENDENCY = 'a444ce42d4913c394fe550975c247402de5dfb8a'
+# Public revision matching both pins in deploy/entrance-finish-source.sha256.
+DEPENDENCY = '000e2c12594fa78bd59f7eaffb6bdc166494debe'
+DEPENDENCY_SHA256 = {
+    'conversation_emit': '62cdbd46cec437e69f365f298852e1b05b036a15291356235952e0900ac66547',
+    'conversation_final': 'cf725c549d353f0c496c1c2d945efb1463becc8624c7b85e8654b9995981aae0',
+}
 OWNER, SUBJECT, NODE = 'owner-fixture', 'owner-main-chat', 'fixture-leader'
 PRINCIPAL = {'owner_id': OWNER, 'source': 'chatgpt-chat', 'subject': SUBJECT,
              'scopes': ['tasks:read', 'tasks:submit']}
@@ -44,9 +50,11 @@ def dependency_classes():
     root = Path(__file__).resolve().parents[1]
     modules = {}
     with patch.dict(sys.modules):
-        for name in ('conversation_emit', 'conversation_final'):
+        for name, expected in DEPENDENCY_SHA256.items():
             source = subprocess.run(['git', 'show', DEPENDENCY + ':assistant_mesh/' + name + '.py'],
                 cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=5).stdout
+            if hashlib.sha256(source).hexdigest() != expected:
+                raise AssertionError('exact public feed fixture digest changed: ' + name)
             module = types.ModuleType('assistant_mesh.' + name); module.__package__ = 'assistant_mesh'
             sys.modules[module.__name__] = module
             exec(compile(source, '<reviewed-' + DEPENDENCY + '-' + name + '>', 'exec'), module.__dict__)
