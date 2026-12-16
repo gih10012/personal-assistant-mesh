@@ -194,7 +194,14 @@ class ConversationTests(unittest.TestCase):
         receipt = package.build(self.root / 'remote.zip')
         self.assertFalse(receipt['connected'])
         with zipfile.ZipFile(receipt['archive']) as archive:
-            self.assertCountEqual(['personal-assistant-mesh-remote/plugin.json', 'personal-assistant-mesh-remote/mcp.json'], archive.namelist())
+            expected = [
+                'personal-assistant-mesh-remote/plugin.json',
+                'personal-assistant-mesh-remote/mcp.json',
+                'personal-assistant-mesh-remote/skills/mesh-assistant/SKILL.md',
+                'personal-assistant-mesh-remote/skills/mesh-assistant/agents/openai.yaml',
+                'personal-assistant-mesh-remote/skills/mesh-assistant/references/async-followup.md',
+            ]
+            self.assertCountEqual(expected, archive.namelist())
             config = json.loads(archive.read('personal-assistant-mesh-remote/mcp.json'))
             server = config['mcpServers']['personal-assistant-mesh-public']
             self.assertEqual('streamable-http', server['type'])
