@@ -12,6 +12,19 @@ from tests.test_legacy_fenced_receiver import _frozen_support, _source_base
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+# This is the original public closure named in the production builder, not HEAD.
+CLOSURE_REVISION = 'c46ef1e2cd40bee04ebc117e219158e7e917cb4d'
+RUNTIME_CHECKS_SHA256 = '88612b774c5818160091bc91c5c9b56dae1b20976d664c66e4f8d30fdfb36571'
+
+
+def _exact_closure_input(path, expected):
+    result = subprocess.run(['git', 'show', CLOSURE_REVISION + ':' + path],
+        cwd=str(REPOSITORY), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    if result.returncode:
+        raise AssertionError('exact public cloud closure input missing; fetch full Git history: ' + path)
+    if hashlib.sha256(result.stdout).hexdigest() != expected:
+        raise AssertionError('exact public cloud closure digest changed: ' + path)
+    return result.stdout
 
 
 def _load(name, filename):
@@ -65,8 +78,26 @@ class CloudFrozenCandidateTests(unittest.TestCase):
         for name, data in _source_base().items():
             (base / name).write_bytes(data)
         entrance = _load('_cloud_existing_entrance_builder', 'build-entrance-candidate.py')
-        entrance.build(base.parent, root / 'existing', _frozen_support(root, entrance.MODULES))
+        entrance_support = _frozen_support(root, entrance.MODULES)
+        # These inherited modules also drifted since the reviewed cloud closure.
+        # Keep the historical entry interface, not its newer delivery dependencies.
+        for name, expected in {
+            'entrance_runtime.py': 'cbde1dd3ef935b8f1a8a2ff0e68e485f35e615aab8e68159546389e4807d2892',
+            'claw_cli.py': 'b79180f526385f931e714ce67cdc91c3124368a9a8c600014426918f708a0238',
+        }.items():
+            path = 'assistant_mesh/' + name
+            (entrance_support / path).write_bytes(_exact_closure_input(path, expected))
+        entrance.build(base.parent, root / 'existing', entrance_support)
         cls.files = {path.name: path.read_bytes() for path in (root / 'existing' / 'assistant_mesh').glob('*.py')}
+        builder = _load('_cloud_frozen_input_pins', 'build-cloud-owner-candidate.py')
+        cls.support = root / 'frozen-cloud-support'
+        package = cls.support / 'assistant_mesh'
+        package.mkdir(parents=True, mode=0o700)
+        for name, expected in builder.SUPPORT_SHA256.items():
+            (package / name).write_bytes(_exact_closure_input('assistant_mesh/' + name, expected))
+        cls.runtime_checks = root / 'test_cloud_owner_runtime_frozen.py'
+        cls.runtime_checks.write_bytes(_exact_closure_input(
+            'tests/test_cloud_owner_runtime.py', RUNTIME_CHECKS_SHA256))
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='mesh-cloud-frozen-build.')
@@ -84,7 +115,7 @@ class CloudFrozenCandidateTests(unittest.TestCase):
 
     def test_frozen_bytes_and_hooks_preserved_and_eight_runtime_checks_execute(self):
         target = self.root / 'candidate'
-        report = self.builder.build(self.base, target, self.pin, REPOSITORY)
+        report = self.builder.build(self.base, target, self.pin, self.support)
         self.assertEqual(15, len(report['overlay_modules']))
         self.assertEqual(['config', 'entrance_runtime', 'store', 'worker'], report['preserved_import_boundaries'])
         for name, data in self.files.items():
@@ -97,10 +128,10 @@ class CloudFrozenCandidateTests(unittest.TestCase):
         self.assertFalse((target / 'private-config.json').exists())
         manifest = (target / 'cloud-owner-candidate.json').read_bytes()
         with self.assertRaisesRegex(ValueError, 'destination_must_be_new'):
-            self.builder.build(self.base, target, self.pin, REPOSITORY)
+            self.builder.build(self.base, target, self.pin, self.support)
         self.assertEqual(manifest, (target / 'cloud-owner-candidate.json').read_bytes())
         probe = subprocess.run([sys.executable, '-S', '-B', '-c', PROBE,
-            str(REPOSITORY / 'tests' / 'test_cloud_owner_runtime.py')], cwd=str(target),
+            str(self.runtime_checks)], cwd=str(target),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=20)
         self.assertEqual(0, probe.returncode, probe.stderr)
         result = json.loads(probe.stdout)
@@ -127,7 +158,7 @@ class CloudFrozenCandidateTests(unittest.TestCase):
         package = support / 'assistant_mesh'
         package.mkdir(parents=True, mode=0o700)
         for name in self.builder.SUPPORT_SHA256:
-            (package / name).write_bytes((REPOSITORY / 'assistant_mesh' / name).read_bytes())
+            (package / name).write_bytes((self.support / 'assistant_mesh' / name).read_bytes())
         path = package / 'mcp_http.py'
         changed = path.read_bytes() + b'\nfrom .server import API\n'
         path.write_bytes(changed)
