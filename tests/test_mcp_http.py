@@ -153,12 +153,28 @@ class PolicyAndBusinessTests(unittest.TestCase):
             self.assertEqual(0, db.execute('SELECT COUNT(*) FROM tasks').fetchone()[0])
 
     def test_only_owner_approved_publication_not_raw_results_is_returned(self):
-        receipt = self.call('submit', {'request_id': 'request-one', 'input': 'new task'})
+        original = {'request_id': 'request-one'}
+        receipt = self.call('submit', dict(original, input='new task'))
+        self.assertNotIn('follow_up', receipt)
+        waiting = self.call('status', original, token(scopes=['tasks:read']))
+        self.assertEqual(dict(original, state='status_only', next_read='mesh_task_status',
+                              approved_publication_checked=False), waiting['follow_up'])
         self.store.heartbeat('fixture-worker', ['leader'])
         task = self.store.claim('fixture-worker')
         self.store.update_task(task['id'], 'fixture-worker', task['epoch'],
                                {'side_effect_started': False}, 'PRIVATE_RAW_NATIVE_RESULT', 'completed')
-        self.assertFalse(self.call('result', {'request_id': 'request-one'})['ok'])
+        completed = self.call('status', original, token(scopes=['tasks:read']))
+        self.assertEqual(dict(original, state='task_result_recorded', next_read='mesh_approved_result',
+                              approved_publication_checked=False), completed['follow_up'])
+        self.assertFalse(completed['data']['execution_verified'])
+        self.assertFalse(completed['retry_with_new_id'])
+        self.assertNotIn('PRIVATE_RAW', json.dumps(completed))
+        for rejected in (self.call('status', original, token(subject='subject-other')),
+                         self.call('status', original, token(scopes=['tasks:submit']))):
+            self.assertFalse(rejected['ok'])
+            self.assertNotIn('follow_up', rejected)
+            self.assertNotIn(original['request_id'], json.dumps(rejected))
+        self.assertFalse(self.call('result', original)['ok'])
         self.results.publish({'role': 'operator'}, {
             'publication_id': 'owner-review-one', 'source': 'chatgpt-chat', 'subject': 'owner-main-chat',
             'request_id': 'request-one', 'task_id': receipt['data']['task_id'], 'task_epoch': task['epoch'],
@@ -166,6 +182,7 @@ class PolicyAndBusinessTests(unittest.TestCase):
             'result': {'summary': 'Owner approved public summary', 'artifacts': []}})
         approved = self.call('result', {'request_id': 'request-one'})
         self.assertTrue(approved['ok'])
+        self.assertNotIn('follow_up', approved)
         self.assertNotIn('PRIVATE_RAW', json.dumps(approved))
         self.assertFalse(approved['data']['execution_verified'])
 
