@@ -138,6 +138,38 @@ class ClawCliTests(unittest.TestCase):
         self.assertEqual([], self.fixture.rows('outbox'))
         self.assertEqual(1, len(self.uploads))
 
+    def test_optional_delivery_evidence_keeps_original_wire_and_uncertain_upload(self):
+        req = 'original-message'
+        accepted = {'request_id': req, 'status': 'accepted', 'outcome_unknown': False,
+                    'send_observation': {'request_id': req, 'outcome': 'accepted', 'completed_at': 1}}
+        uncertain = {'request_id': req, 'status': 'not_enqueued', 'outcome_unknown': True,
+                     'upload_state': 'unknown'}
+
+        def run(value, *options):
+            with mock.patch.object(claw_cli, 'private_json', return_value={}), \
+                    mock.patch('assistant_mesh.worker.Client') as client, contextlib.redirect_stdout(io.StringIO()) as out:
+                request = client.return_value.request
+                request.return_value = value
+                self.assertEqual(0, claw_cli.main(['--config', 'fixture', '--task-id', 'task',
+                    '--epoch', '1', '--call-id', 'original-call', 'send-status', '--request-id', req, *options]))
+                return request.call_args, json.loads(out.getvalue())
+
+        wire, base = run(accepted)
+        self.assertEqual(accepted, base)
+        alternate, result = run(accepted, '--evidence')
+        self.assertEqual(wire, alternate)
+        self.assertEqual({'request_id': req}, wire.args[1]['arguments']['arguments'])
+        self.assertEqual('accepted', result['delivery_evidence']['transport_outcome'])
+        self.assertFalse(result['delivery_evidence']['delivery_verified'])
+        uncertain_wire, result = run(uncertain, '--evidence')
+        self.assertEqual(wire, uncertain_wire)
+        self.assertEqual({'transport_outcome': 'not_observed', 'delivery_verified': False,
+                          'upload_effect': 'unknown', 'outcome_unknown': True, 'automatic_retry': False,
+                          'reconcile_with_original_request_id': True}, result['delivery_evidence'])
+        drift = dict(accepted, send_observation=dict(accepted['send_observation'], request_id='different'))
+        _, result = run(drift, '--evidence')
+        self.assertEqual('not_observed', result['delivery_evidence']['transport_outcome'])
+
     def test_download_uses_original_private_membership_and_never_returns_media_key(self):
         self.fixture.receive(self.fixture.message('image-input', items=[{'type': 2, 'image_item': {
             'media': {'aes_key': 'private-source-key', 'encrypt_query_param': 'private-source-cdn'}}}]))

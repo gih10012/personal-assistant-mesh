@@ -26,7 +26,7 @@ Leader 原直接 Claw 权限/旧工具保持，这不是宿主 Shell/文件/网�
 | `status` | 原 channel_error、outbox统计、上下文与媒体配置；配置不等于在线验收 |
 | `history --source events\|inbox\|outbox` | 已审入口的原双方归档/分页；不推进 iLink 或 skill updates 游标 |
 | `context` | 原 owner_context 的来源ID/原毫秒时间、接收/最近poll时间；不输出 token，validity仍unknown |
-| `send-status --request-id ID` | 原 outbox 与本叶 upload reservation 状态；unknown 不自动重发 |
+| `send-status --request-id ID [--evidence]` | 原 outbox 与上传预留状态；可在 CLI 输出中单独标记原传输回执及上传效果，不改变权威请求 |
 | `send-text --request-id ID --text-file FILE` | 原 `_enqueue(...,explicit=True)`；不是内部notice，也不是直接 iLink |
 | `send-media --request-id ID --kind file\|image\|video --file FILE` | 原 ledger持久reserve→已有SDK上传→原explicit outbox/media_items；视频仅源码支持未验收 |
 | `download --attachment-id ID` | 已授权入口附件membership→已审 `entrance_media` 私有原文件；下载不等于理解 |
@@ -80,6 +80,11 @@ submitting、client_id、上下文和retry次数不改。失去RPC ACK用原ID�
 既有控制Client的超时保持不变；较慢上传可能在RPC超时后仍由authority完成。
 此时CLI只报告unconfirmed，按原request ID读send-status；不能当成未发生、
 再次上传或换ID发。上传本身不会持有SQLite writer等模型处理。
+
+`--evidence` 区分已记录的本地传输结果与已送达。即使传输记录为
+`accepted`，也不能核验收件设备已收到。若尚未入队但已有上传预留或
+上传结果未知，需用同一个原 request ID 核对；不能因未入队推断没有
+任何副作用。CLI 不重新查询平台、不触发重试。
 
 ## Root 最小接线（本叶未执行）
 
