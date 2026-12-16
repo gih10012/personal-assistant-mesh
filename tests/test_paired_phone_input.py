@@ -226,9 +226,9 @@ class BluezReportSocketTest(unittest.TestCase):
         mode, reports = hid.encode_plan({'kind': 'tap', 'x': 4321, 'y': 18901})
         tty = Mock()
         tty.read.return_value = b'SEND\n'
-        with (patch.object(bluez, 'now', return_value=100.0) as clock,
-              patch.object(bluez.os, 'tcgetpgrp', return_value=bluez.os.getpgrp()),
-              patch.object(bluez.select, 'select', return_value=([], [], [])) as input_ready):
+        with patch.object(bluez, 'now', return_value=100.0) as clock, \
+             patch.object(bluez.os, 'tcgetpgrp', return_value=bluez.os.getpgrp()), \
+             patch.object(bluez.select, 'select', return_value=([], [], [])) as input_ready:
             session = bluez.Session(Mock(), binding, mode, reports, Mock(), tty, False, verifier)
             session.authenticated = session.registered = session.prompted = True
             session.proxy = Mock()

@@ -157,7 +157,12 @@ class LedgerTests(unittest.TestCase):
         self.store.finish_send('x', 'rejected')
         ticket = self.store.claim_renewal('laptop')
         self.assertTrue(ticket['marker'].startswith('ClawBot 自动刷新'))
-        self.assertIsNone(self.store.claim_renewal('laptop'))
+        # An immediately retried, lost claim ACK returns the same reservation.
+        self.assertEqual(ticket, self.store.claim_renewal('laptop'))
+        self.assertIsNone(self.store.claim_renewal('other-node'))
+        with self.store.transaction() as db:
+            self.assertEqual([(ticket['id'], 'laptop', 'reserved')],
+                             [tuple(row) for row in db.execute('SELECT id,node,status FROM renewals')])
 
     def test_rejected_notification_only_has_one_recovery_submission(self):
         self.store.enqueue('x', 'hello')

@@ -29,9 +29,35 @@ def load(name, path, package=False):
     return module
 
 
+def _native_goal_support(root, builder):
+    # Keep the source-only builder's fixed public input distinct from evolving
+    # product modules. The same ancestor contains every exact bound input.
+    revision = '16f5c03af8985b8d7cf91fcf3d11aee4be9b8094'
+    root = root / 'goal-builder-support'
+    package = root / 'assistant_mesh'
+    package.mkdir(parents=True)
+    pins = dict(builder.PINS)
+    pins.update(builder.ISOLATION_PINS)
+    pins.update({'native_goal_scoped.py': builder.SCOPE_SHA256,
+                 'native_goal_launch.py': builder.LAUNCH_SHA256})
+    for name, expected in pins.items():
+        data = subprocess.check_output(
+            ['git', 'show', revision + ':assistant_mesh/' + name], cwd=ROOT)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise AssertionError('frozen native Goal support drift: ' + name)
+        (package / name).write_bytes(data)
+    deploy = root / 'deploy'
+    deploy.mkdir()
+    name = 'build-conversation-final-candidate.py'
+    (deploy / name).write_bytes((ROOT / 'deploy' / name).read_bytes())
+    return root
+
+
 class NativeGoalScopedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if sys.version_info < (3, 10):
+            raise unittest.SkipTest('source-only native Goal builder requires Python 3.10+')
         cls.temporary = tempfile.TemporaryDirectory(prefix='mesh-goal-scoped-source.')
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.root = Path(cls.temporary.name)
@@ -46,7 +72,9 @@ class NativeGoalScopedTests(unittest.TestCase):
         report = final.build(base, cls.root / 'final', final.inspect_base(base)['base_manifest_sha256'], ROOT)
         cls.builder = load('_goal_scoped_source_builder', ROOT / 'deploy/build-native-goal-scoped-candidate.py')
         cls.target = cls.root / 'scoped'
-        cls.report = cls.builder.build(cls.root / 'final', cls.target, report['candidate_manifest_sha256'], ROOT)
+        cls.builder_support = _native_goal_support(cls.root, cls.builder)
+        cls.report = cls.builder.build(cls.root / 'final', cls.target, report['candidate_manifest_sha256'],
+                                       cls.builder_support)
         cls.package_name = '_fixture_scoped_goal_candidate'
         cls.package = load(cls.package_name, cls.target / 'assistant_mesh/__init__.py', True)
         cls.scope = __import__(cls.package_name + '.native_goal_scoped', fromlist=['x'])
@@ -68,7 +96,7 @@ class NativeGoalScopedTests(unittest.TestCase):
                           'assistant_mesh/worker.py'], self.report['changed_original_files'])
         self.assertFalse(self.report['production_installed'])
         self.assertEqual(12, len(self.report['optional_runtime_modules']))
-        inspected = self.builder.inspect_base(self.root / 'final', ROOT)
+        inspected = self.builder.inspect_base(self.root / 'final', self.builder_support)
         self.assertEqual(self.report['base_manifest_sha256'], inspected['base_manifest_sha256'])
         original = (self.root / 'final/assistant_mesh/worker.py').read_text()
         current = (self.target / 'assistant_mesh/worker.py').read_text()

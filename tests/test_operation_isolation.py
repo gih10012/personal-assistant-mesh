@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import types
 import unittest
@@ -212,6 +213,7 @@ class OperationIsolationTests(unittest.TestCase):
             with reopened.transaction() as db:
                 self.assertEqual(1, db.execute('SELECT COUNT(*) FROM fixture_finals').fetchone()[0])
 
+    @unittest.skipUnless(sys.version_info >= (3, 10), 'source-only native Goal builder requires Python 3.10+')
     def test_generated_native_goal_admission_retains_executor_authority_on_an_isolated_resource(self):
         spec = importlib.util.spec_from_file_location('_operation_isolation_goal_builder', str(ROOT / 'deploy/build-native-goal-scoped-candidate.py'))
         builder = importlib.util.module_from_spec(spec)
