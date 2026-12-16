@@ -357,8 +357,8 @@ class BluezReportSocketTest(unittest.TestCase):
             {'kind': 'long_press_at', 'x': 4321, 'y': 18901, 'button': 'left', 'hold_ms': 700})
         bus = Mock()
         tty = SimpleNamespace(fileno=lambda: 1)
-        with (patch.object(bluez, 'now', return_value=100.0) as clock,
-              patch.object(bluez.os, 'tcgetpgrp', return_value=bluez.os.getpgrp())):
+        with patch.object(bluez, 'now', return_value=100.0) as clock, \
+             patch.object(bluez.os, 'tcgetpgrp', return_value=bluez.os.getpgrp()):
             session = bluez.Session(bus, binding, mode, reports, None, tty, False)
             session.check_peer = Mock()
             session.authenticated = session.registered = session.prompted = session.claimed = True
