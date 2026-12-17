@@ -79,6 +79,16 @@ class NativeGoalScopedTests(unittest.TestCase):
         cls.package = load(cls.package_name, cls.target / 'assistant_mesh/__init__.py', True)
         cls.scope = __import__(cls.package_name + '.native_goal_scoped', fromlist=['x'])
         cls.runtime = __import__(cls.package_name + '.native_goal_runtime.codex', fromlist=['x'])
+        # Check the lazy relative dependency in this isolated fixture's package,
+        # not only in the separate interpreter's ordinary package import below.
+        importlib.invalidate_caches()
+        observer_name = cls.package_name + '.native_goal_runtime.native_goal_observer'
+        observer = importlib.import_module(observer_name)
+        observer_path = cls.target / 'assistant_mesh/native_goal_runtime/native_goal_observer.py'
+        if (Path(observer.__spec__.origin) != observer_path
+                or hashlib.sha256(observer_path.read_bytes()).hexdigest()
+                != cls.builder.PINS['native_goal_observer.py']):
+            raise AssertionError('scoped fixture did not import the exact pinned native Goal observer')
         cls.strategy_module = __import__(cls.package_name + '.native_goal_runtime.worker_strategy', fromlist=['x'])
         cls.authority = __import__(cls.package_name + '.native_goal_runtime.authority', fromlist=['x'])
         cls.old_store = __import__(cls.package_name + '.store', fromlist=['x'])
