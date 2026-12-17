@@ -39,3 +39,9 @@ adds no permission or extension, omits the separate IME module, and adds the
 nonexported host only in the copy. The compact summary is written only after
 the original journal flush; the projection writer catches its own failures.
 This is still an unsigned staging experiment, not an SDK or device result.
+
+The staged summary is trusted only within the process that witnessed the
+current journal and summary flushes. Reads fail closed during saves, after a
+failure, on process restart, and in any separate host process without that
+witness. Persisted bytes alone, including a still-fresh old value, never reopen
+the reader. No in-process visibility is promised across OS process boundaries.

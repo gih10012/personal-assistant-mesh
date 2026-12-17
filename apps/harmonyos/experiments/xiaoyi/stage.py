@@ -10,7 +10,7 @@ APP = 'apps/harmonyos/'
 EXPERIMENT = APP + 'experiments/xiaoyi/'
 AUDITED_BASE = '20d91bf068daed46e0882f3ad84317287fa62e50'
 BASE = ('AppScope', 'entry', 'hvigor', 'hvigorfile.ts', 'oh-package.json5', 'build-profile.json5')
-READER = ('AmitaCurrentTask.ets', 'AmitaTaskStatusAbility.ets', 'TaskStatusStore.ets', 'TaskStatusWriter.ets')
+READER = ('AmitaCurrentTask.ets', 'AmitaTaskStatusAbility.ets', 'TaskStatusStore.ets', 'TaskStatusWriter.ets', 'TaskStatusGeneration.ts')
 SAVE = "    this.store.putSync('snapshot', JSON.stringify(snapshot)); await this.store.flush();"
 
 
@@ -68,7 +68,10 @@ def stage(repo, destination):
         if raw.count(marker) != 1:
             raise ValueError('work journal save anchor changed')
         return ("import { publishCommittedTaskStatus } from '../intentExperiment/reader/TaskStatusWriter';\n"
-                + raw.replace(marker, marker + '\n    await publishCommittedTaskStatus(this.context, snapshot);'))
+                "import { taskStatusGeneration } from '../intentExperiment/reader/TaskStatusGeneration';\n"
+                + raw.replace(marker, '  async save(snapshot: WorkSnapshot): Promise<void> {\n'
+                    + '    const statusGeneration = taskStatusGeneration.begin();\n' + SAVE
+                    + '\n    await publishCommittedTaskStatus(this.context, snapshot, statusGeneration);'))
 
     rewrite('build-profile.json5', profile)
     rewrite('entry/src/main/module.json5', manifest)

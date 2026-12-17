@@ -1,3 +1,4 @@
+import { taskStatusGeneration } from './TaskStatusGeneration';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { TASK_STATUS_KEY, TaskStatusSummary, readTaskStatusProjection } from '../TaskStatusProjection';
@@ -10,7 +11,7 @@ export function loadLocalTaskStatus(context: common.Context, nowMs: number): Tas
   try {
     const store = preferences.getPreferencesSync(context, { name: STORE });
     const value = store.getSync(TASK_STATUS_KEY, '');
-    return readTaskStatusProjection(typeof value === 'string' ? value : '', nowMs);
+    return readTaskStatusProjection(typeof value === 'string' ? taskStatusGeneration.readable(value) : '', nowMs);
   } catch (_) {
     return readTaskStatusProjection('', nowMs);
   }
