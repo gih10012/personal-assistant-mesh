@@ -73,6 +73,13 @@ the trusted owner observer, **not authentication or billing verification perform
 by this library**. The existing `model_provider_policy.py` free contract remains
 separate; live physical dispatch must still validate its exact route and scope.
 Never authorize all paid physical routes through a free virtual alias.
+
+When the existing cost/authority gate fails, the optional record field
+`quota_evidence_status` explains the quota observation: `missing`, `unusable`,
+`future`, `stale`, `observed_unavailable` or `observed_available`. It contains
+no balance, reset time, account or new evidence reference. An available quota
+observation does not make the route eligible or authorized; the existing gate,
+reason code and no-dispatch behavior are unchanged.
 Effective task-cost estimates must refer to the same requested workload; do not
 compare one route's per-token quote with another route's full-task estimate.
 

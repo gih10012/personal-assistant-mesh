@@ -45,6 +45,26 @@ def _live(evidence, now):
             and evidence['observed_at'] <= now < evidence['expires_at'])
 
 
+def _quota_observation_status(cost, now):
+    """Explain quota evidence without returning an account, a balance or a grant."""
+    if cost is None:
+        return 'missing'
+    if not isinstance(cost, dict):
+        return 'unusable'
+    if not _live(cost, now):
+        observed, expires = cost.get('observed_at'), cost.get('expires_at')
+        if (cost.get('verified') is not True or not _text(cost.get('evidence_ref'))
+                or not _number(observed) or not _number(expires) or expires <= observed):
+            return 'unusable'
+        return 'future' if observed > now else 'stale'
+    available = cost.get('quota_available')
+    if available is True:
+        return 'observed_available'
+    if available is False:
+        return 'observed_unavailable'
+    return 'missing' if available is None else 'unusable'
+
+
 def _snapshot(snapshot, now, max_age):
     """One explicit comparable set; different suites cannot be silently pooled."""
     if (not isinstance(snapshot, dict) or snapshot.get('schema') != 1
@@ -228,6 +248,7 @@ def advise_models(snapshot, candidates, requirements=None, policy=None, now=None
                 or cost.get('paid_fallback') is not False
                 or cost.get('auto_reload') is not False):
             reasons.append('effective_cost_or_authority_unknown')
+            record['quota_evidence_status'] = _quota_observation_status(cost, now)
         else:
             record.update(effective_cost_usd=cost['effective_cost_usd'],
                           cost_policy=cost['policy'], cost_evidence_ref=cost['evidence_ref'])
