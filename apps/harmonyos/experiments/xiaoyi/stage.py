@@ -49,8 +49,11 @@ def stage(repo, destination):
         module = value['module']
         if any(a['name'] == 'AmitaTaskStatusAbility' for a in module['abilities']):
             raise ValueError('intent host already exists')
+        original = next(a for a in module['abilities'] if a['name'] == module['mainElement'])
         module['abilities'].append({'name': 'AmitaTaskStatusAbility',
-            'srcEntry': './ets/intentExperiment/reader/AmitaTaskStatusAbility.ets', 'exported': False})
+            'srcEntry': './ets/intents/AmitaTaskStatusAbility.ets', 'exported': False,
+            'startWindowIcon': original['startWindowIcon'],
+            'startWindowBackground': original['startWindowBackground']})
         return json.dumps(value, indent=2) + '\n'
 
     def profile(raw):
@@ -58,7 +61,10 @@ def stage(repo, destination):
         products = [p for p in value['app']['products'] if p['name'] == 'ownerIme']
         if len(products) != 1 or products[0]['compileSdkVersion'] != '26.0.0' or value['app']['signingConfigs']:
             raise ValueError('unexpected source profile')
-        value['app']['products'] = [dict(products[0], name='default')]
+        product = dict(products[0], name='default')
+        strict = product.setdefault('buildOption', {}).setdefault('strictMode', {})
+        strict['useNormalizedOHMUrl'] = True
+        value['app']['products'] = [product]
         value['modules'] = [{'name': 'entry', 'srcPath': './entry',
                              'targets': [{'name': 'default', 'applyToProducts': ['default']}]}]
         return json.dumps(value, indent=2) + '\n'
@@ -67,8 +73,8 @@ def stage(repo, destination):
         marker = '  async save(snapshot: WorkSnapshot): Promise<void> {\n' + SAVE
         if raw.count(marker) != 1:
             raise ValueError('work journal save anchor changed')
-        return ("import { publishCommittedTaskStatus } from '../intentExperiment/reader/TaskStatusWriter';\n"
-                "import { taskStatusGeneration } from '../intentExperiment/reader/TaskStatusGeneration';\n"
+        return ("import { publishCommittedTaskStatus } from '../intents/TaskStatusWriter';\n"
+                "import { taskStatusGeneration } from '../intents/TaskStatusGeneration';\n"
                 + raw.replace(marker, '  async save(snapshot: WorkSnapshot): Promise<void> {\n'
                     + '    const statusGeneration = taskStatusGeneration.begin();\n' + SAVE
                     + '\n    await publishCommittedTaskStatus(this.context, snapshot, statusGeneration);'))
@@ -76,7 +82,7 @@ def stage(repo, destination):
     rewrite('build-profile.json5', profile)
     rewrite('entry/src/main/module.json5', manifest)
     rewrite('entry/src/main/ets/platform/WorkClient.ets', hook)
-    intent = 'entry/src/main/ets/intentExperiment/'
+    intent = 'entry/src/main/ets/intents/'
     base = 'experiments/xiaoyi/'
     projector = files.pop(base + 'TaskStatusProjection.ts').decode()
     anchor = '../../entry/src/main/ets/core/WorkProtocol'
@@ -84,13 +90,16 @@ def stage(repo, destination):
         raise ValueError('projector type import changed')
     files[intent + 'TaskStatusProjection.ts'] = projector.replace(anchor, '../core/WorkProtocol').encode()
     for name in READER:
-        files[intent + 'reader/' + name] = files.pop(base + 'reader/' + name)
+        source = files.pop(base + 'reader/' + name).decode()
+        source = source.replace("'../TaskStatusProjection'", "'./TaskStatusProjection'")
+        source = source.replace("'../../core/WorkProtocol'", "'../core/WorkProtocol'")
+        files[intent + name] = source.encode()
     insight_profile = 'entry/src/main/resources/base/profile/insight_intent.json'
     if insight_profile in files:
         raise ValueError('intent profile already exists')
     # SDK API26 discovers decorator sources through this conventional module profile.
     files[insight_profile] = (json.dumps({'insightIntentsSrcEntry': [
-        {'srcEntry': './ets/intentExperiment/reader/AmitaCurrentTask.ets'}]}, indent=2) + '\n').encode()
+        {'srcEntry': './ets/intents/AmitaCurrentTask.ets'}]}, indent=2) + '\n').encode()
     destination.mkdir(mode=0o700)
     for name, content in files.items():
         out = destination / name

@@ -15,17 +15,17 @@ Intent inputs. Output is a status with counts, never task IDs or result text.
 
 ## Reproduce the source layout
 
-From this checkout, use a new empty destination. Copy only
-`TaskStatusProjection.ts` to `entry/src/main/ets/intentExperiment/` and the three
-`.ets` files from `reader/` into its `reader/` subfolder. Do not copy the test.
-In the copied projector only, change the type-only WorkProtocol import to
-`../core/WorkProtocol`; the reader-to-projector imports stay unchanged.
+Use a new empty destination with `stage.py`. The projector and reader/writer
+sources go together in `entry/src/main/ets/intents/`; the materializer adjusts
+the staged relative imports and does not copy the tests.
 
 For an independent API 26 experiment, use a clean unsigned copy of the public
 Entry product with a standalone profile (one `default` target for `entry`;
-no `phoneime`, empty signing configs). Register only the additional ability
+no `phoneime`, empty signing configs, and
+`buildOption.strictMode.useNormalizedOHMUrl: true` on the staged product).
+Register only the additional ability
 `AmitaTaskStatusAbility` with `srcEntry` pointing at
-`./ets/intentExperiment/reader/AmitaTaskStatusAbility.ets` and `exported: false`,
+`./ets/intents/AmitaTaskStatusAbility.ets` and `exported: false`,
 no skills. Retain the Intent declaration's sole background execution mode.
 These are staging instructions, not a tested package recipe; they do not
 change either checked-in product. Before writing summaries, verify a separate
