@@ -75,7 +75,17 @@ class NativeGoalScopedTests(unittest.TestCase):
         cls.builder_support = _native_goal_support(cls.root, cls.builder)
         cls.report = cls.builder.build(cls.root / 'final', cls.target, report['candidate_manifest_sha256'],
                                        cls.builder_support)
-        cls.package_name = '_fixture_scoped_goal_candidate'
+        # The launch fixture also calls this setup. Never let two separately
+        # built candidates share entries in the interpreter's module cache.
+        cls.package_name = '_fixture_scoped_goal_candidate_' + cls.root.name.rsplit('.', 1)[-1]
+        namespace = cls.package_name
+
+        def remove_candidate_modules():
+            for name in tuple(sys.modules):
+                if name == namespace or name.startswith(namespace + '.'):
+                    sys.modules.pop(name, None)
+
+        cls.addClassCleanup(remove_candidate_modules)
         cls.package = load(cls.package_name, cls.target / 'assistant_mesh/__init__.py', True)
         cls.scope = __import__(cls.package_name + '.native_goal_scoped', fromlist=['x'])
         cls.runtime = __import__(cls.package_name + '.native_goal_runtime.codex', fromlist=['x'])
