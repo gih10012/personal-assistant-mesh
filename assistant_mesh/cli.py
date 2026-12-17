@@ -130,6 +130,27 @@ def _network_command(args):
     return 0
 
 
+def _pi_catalog_error(category):
+    print(json.dumps({'status': 'error', 'diagnostics': [category]}), flush=True)
+
+
+def _pi_catalog_command(args):
+    # This reads only the explicit stdin snapshot, never a profile or endpoint.
+    if any(value is not None and value is not False for key, value in vars(args).items() if key != 'command'):
+        _pi_catalog_error('pi_catalog_evidence_arguments_invalid')
+        raise SystemExit(2)
+    from .pi_catalog_evidence import MAX_CATALOG_BYTES, summarize_catalog
+    try:
+        if sys.stdin.isatty():
+            raise ValueError('pi_catalog_evidence_stdin_required')
+        summary = summarize_catalog(sys.stdin.buffer.read(MAX_CATALOG_BYTES + 1))
+    except (OSError, ValueError, RecursionError):
+        _pi_catalog_error('pi_catalog_evidence_invalid')
+        raise SystemExit(2) from None
+    print(json.dumps(summary, ensure_ascii=True, indent=2, allow_nan=False), flush=True)
+    return 0
+
+
 class _CLIParser(argparse.ArgumentParser):
     def error(self, message):
         # This is only error-output redaction, never command selection. A text
@@ -140,6 +161,9 @@ class _CLIParser(argparse.ArgumentParser):
             self.exit(2)
         if 'provider' in sys.argv[1:]:
             _provider_error('provider_arguments_invalid')
+            self.exit(2)
+        if 'pi-catalog-evidence' in sys.argv[1:]:
+            _pi_catalog_error('pi_catalog_evidence_arguments_invalid')
             self.exit(2)
         if 'network-inventory' in sys.argv[1:]:
             _network_error('network_arguments_invalid')
@@ -348,12 +372,12 @@ def _capability_command(args):
 def main():
     os.umask(0o077)
     parser = _CLIParser(description='Durable personal-assistant mesh')
-    parser.add_argument('--config', help='Required private configuration except for local network-inventory')
+    parser.add_argument('--config', help='Required private configuration except for local network-inventory or pi-catalog-evidence')
     parser.add_argument('command', choices=['serve', 'worker', 'recovery', 'status', 'submit', 'notify', 'doctor', 'probe-codex',
                                           'notify-phone', 'notify-phone-status',
                                           'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph', 'node',
                                           'mesh-hello', 'mesh-links', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export', 'provider', 'tool-release', 'network-inventory',
-                                          'capability-call', 'capability-status', 'capability-result'])
+                                          'capability-call', 'capability-status', 'capability-result', 'pi-catalog-evidence'])
     parser.add_argument('--text')
     parser.add_argument('--request-id')
     parser.add_argument('--action', help='Resource API method, not a native terminal restriction')
@@ -378,6 +402,8 @@ def main():
     parser.add_argument('--freshness-seconds', type=float, help='Local inventory observation TTL; default 30, maximum 300')
     parser.add_argument('--issuer', help='Read-only foreign capability issuer filter, never an actor override')
     args = parser.parse_args()
+    if args.command == 'pi-catalog-evidence':
+        return _pi_catalog_command(args)
     if args.command == 'network-inventory':
         return _network_command(args)
     if args.node_id is not None or args.freshness_seconds is not None:

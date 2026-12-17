@@ -68,6 +68,19 @@ endpoint/headers/key/auth。结果标注 `pi_configured_catalog`、
 `live_auth_verified=false`、`inference_verified=false`。目录可见、零价
 自报、认证/真实推理/工具能力分别核验。
 
+已有本地目录投影时，可在不启动 Pi 或读取凭据的情况下核对声明：
+
+```sh
+assistant-mesh pi-catalog-evidence < /PRIVATE/pi-catalog-projection.json
+```
+
+只接收先前的 `Pi.models()` 输出，不接收 `models.json`、鉴权资料或
+配置路径。标准输入最多 256 KiB、512 行目录，输出以原目录顺序的序号
+对应输入；省略模型 ID、provider、私有字符串及未列入名单的协议名称。
+`declared_cost` 保留声明金额，零值不表示免账单。输入未提供受信采集时间，
+时效仍为未知；有效价格、鉴权、真实推理、工具往返与隐私始终未验证。
+本命令不刷新目录、不选模型、不授予调用权限，也不联系任何 provider。
+
 `Pi.select_model(provider, model_id)` 使用原生 `set_model`，不 prompt、
 不新建/fork session、不覆盖历史。只在本 adapter 未启动工作或收到
 自然 `agent_settled` 后允许；native streaming/compaction/排队中拒绝。
