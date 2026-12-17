@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import stat
 import subprocess
@@ -52,9 +53,12 @@ def _model_metadata(model):
     if not isinstance(model, dict) or not _identity(model.get('id')) or not _identity(model.get('provider')):
         raise CodexError('pi_model_catalog_invalid')
     value = {'id': model['id'], 'provider': model['provider']}
-    for key in ('name', 'api'):
-        if _identity(model.get(key)):
-            value[key] = model[key]
+    if _identity(model.get('name')):
+        value['name'] = model['name']
+    protocol = model.get('api')
+    # Catalog protocol is a token, not an endpoint or a provider error.
+    if isinstance(protocol, str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', protocol):
+        value['api'] = protocol
     if isinstance(model.get('reasoning'), bool):
         value['reasoning'] = model['reasoning']
     for key in ('contextWindow', 'maxTokens'):
