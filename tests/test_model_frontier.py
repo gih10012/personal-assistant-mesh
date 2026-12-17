@@ -238,6 +238,33 @@ class ModelFrontierTests(unittest.TestCase):
         c['cost']['effective_cost_usd'] = 1
         self.assertIn('free_api_not_zero_incremental_cost', self.reasons(self.advise(candidates=[c])))
 
+    def test_blocked_quota_explanations_do_not_grant_dispatch_or_return_evidence(self):
+        cases = (
+            (None, 'missing'),
+            ('not-a-record', 'unusable'),
+            ({'quota_available': None}, 'missing'),
+            ({'quota_available': 'true'}, 'unusable'),
+            ({'quota_available': False}, 'observed_unavailable'),
+            ({'expires_at': NOW}, 'stale'),
+            ({'observed_at': NOW + 1}, 'future'),
+            ({'observed_at': NOW + 1, 'expires_at': NOW}, 'unusable'),
+            ({'verified': False}, 'unusable'),
+            ({'authorized': False}, 'observed_available'),
+        )
+        for changes, label in cases:
+            with self.subTest(label=label, changes=changes):
+                c = candidate()
+                c['cost'] = (dict(c['cost'], evidence_ref='synthetic:do-not-expose', **changes)
+                             if isinstance(changes, dict) else changes)
+                advice = self.advise(candidates=[c])
+                row = advice['records'][0]
+                self.assertEqual(label, row['quota_evidence_status'])
+                self.assertIn('effective_cost_or_authority_unknown', row['reasons'])
+                self.assertFalse(row['eligible'])
+                self.assertIsNone(advice['recommendation'])
+                self.assertFalse(advice['live_dispatch_authorized'])
+                self.assertNotIn('synthetic:do-not-expose', json.dumps(advice))
+
     def test_private_history_not_authorized_by_public_synthetic_trial(self):
         result = self.advise(requirements={'data_scope': 'owner_private'})
         self.assertIn('task_data_scope_not_authorized', self.reasons(result))
