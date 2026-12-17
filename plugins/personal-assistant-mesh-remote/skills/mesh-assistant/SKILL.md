@@ -24,6 +24,17 @@ retain the original request and explain that it awaits handoff. Once reachable,
 read the original request's status before deciding to submit it. Use actual
 Leader receipt and lease evidence to distinguish queued, received, and running.
 
+A failed `mesh_discover` does not identify a network outage or an offline Leader.
+If the response specifically says `session_nodes_not_configured`, discovery is
+not configured at that server. If it says `not_authorized_or_not_visible` or
+`original_binding_or_lease_unavailable`, report that the current binding could
+not confirm visibility; do not infer revocation or replace the binding.
+`discovery_response_not_serializable` means the server withheld a response it
+could not encode, not that any node is offline. If the client shows only MCP
+`-32603` or another unclassified error, say discovery is unconfirmed.
+Follow the existing sign-in flow only for an explicit OAuth prompt. Never ask
+for tokens or use join, submission or work claims to test a failed discovery.
+
 For work that needs a Leader, retain one unique ASCII `request_id` before calling
 `mesh_submit_task`. Include the user's actual goal, useful context, constraints,
 and acceptance condition. Use an existing project label when known; it is not

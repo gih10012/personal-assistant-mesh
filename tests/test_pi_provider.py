@@ -161,7 +161,7 @@ class PiProviderTests(unittest.TestCase):
                    contextWindow=16000, maxTokens=2048, reasoning=True, input=['text', 'image'],
                    cost={'input': 0, 'output': 0, 'arbitrary': 'SECRET'}, available=True)
         original = copy.deepcopy(raw)
-        agent = self.facade([{'models': [raw]}])
+        agent = self.facade([{'models': [raw, dict(raw, api='https://secret.invalid/token')]}])
         catalog = agent.models()
         self.assertEqual('pi_configured_catalog', catalog['source'])
         self.assertFalse(catalog['live_auth_verified'])
@@ -171,6 +171,11 @@ class PiProviderTests(unittest.TestCase):
         self.assertEqual({'input': 0, 'output': 0}, catalog['models'][0]['declared_cost'])
         self.assertEqual('unknown', catalog['models'][0]['catalog_evidence']['availability'])
         self.assertNotIn('available', catalog['models'][0])
+        self.assertEqual('openai-completions', catalog['models'][0]['api'])
+        self.assertEqual('configured', catalog['models'][0]['catalog_evidence']['protocol'])
+        self.assertNotIn('api', catalog['models'][1])
+        self.assertEqual('unknown', catalog['models'][1]['catalog_evidence']['protocol'])
+        self.assertNotIn('secret.invalid', json.dumps(catalog))
         self.assertEqual(original, raw)
         agent.rpc.assert_called_once_with('get_available_models')
 
