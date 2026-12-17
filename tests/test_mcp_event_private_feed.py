@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import subprocess
@@ -158,7 +159,8 @@ class PrivateFeedTests(unittest.TestCase):
             with self.subTest(path=path, method=method, changed=changed), self.assertRaises((ValueError, PermissionError)):
                 self.api.dispatch(method, path, changed, peer)
 
-    def test_actual_client_remote_authorization_owned_lifecycle_and_feed_outage(self):
+    @contextlib.contextmanager
+    def _actual_client_feed(self):
         self.final_row('original-final')
         attach(self.api, self.finals, enabled=True, policies=POLICIES); api = self.api
         token = self.root / 'ingress.token'; token.write_text('SYNTHETIC_PRIVATE_INGRESS_TOKEN_FIXED_FIXTURE'); token.chmod(0o600)
@@ -180,11 +182,18 @@ class PrivateFeedTests(unittest.TestCase):
             client = Client({'control_url': 'http://127.0.0.1:' + str(server.server_address[1]), 'token_file': str(token)})
             access = ProjectEventAccess(policy(), POLICIES, account_active=lambda peer: self.account_live)
             source = RemoteReceiptSource(client, PRINCIPAL, access)
-            page = source(None, 20); self.assertEqual(1, len(page['receipts']))
             directory = self.root / 'events'; directory.mkdir(mode=0o700)
             events = MCPEvents(directory, OWNER, authorize=access, transport=Transport())
             events.subscribe(PRINCIPAL, name='task.completed', arguments={'project_id': 'project-one'},
                 delivery={'mode': 'webhook', 'url': URL, 'secret': SECRET})
+            yield client, access, source, events, directory
+        finally:
+            server.shutdown(); server.server_close(); thread.join(3)
+            self.assertFalse(thread.is_alive())
+
+    def test_actual_client_remote_authorization_and_feed_outage(self):
+        with self._actual_client_feed() as (client, access, source, events, directory):
+            page = source(None, 20); self.assertEqual(1, len(page['receipts']))
             loop = EventDeliveryLoop(events, receipt_source=source)
             self.assertEqual('accepted', loop.step()['state'])
             events.record_task_event(**dict(page['receipts'][0], event_id='evt-existing-durable'))
@@ -195,7 +204,25 @@ class PrivateFeedTests(unittest.TestCase):
             self.assertTrue(outcome['receipt_feed_unavailable']); self.assertEqual('accepted', outcome['state'])
             with events.transaction() as db:
                 self.assertEqual(cursor, db.execute("SELECT value FROM event_metadata WHERE key='receipt_cursor'").fetchone()[0])
+            reopened = MCPEvents(directory, OWNER, authorize=access, transport=Transport())
+            with reopened.transaction() as db:
+                self.assertEqual(cursor, db.execute("SELECT value FROM event_metadata WHERE key='receipt_cursor'").fetchone()[0])
+            self.account_live = False
+            with self.assertRaises(PermissionError):
+                source(None, 20)
+            self.assertFalse(access(PRINCIPAL, 'task.completed', {'project_id': 'project-one'}))
+            self.account_live = 1  # Truthy is not an authority acknowledgement.
+            self.assertEqual((), access.projects(PRINCIPAL))
+            with self.assertRaises(ValueError):
+                ProjectEventAccess(policy(), [dict(POLICIES[0], projects=['*'])], account_active=lambda peer: True)
+
+    @unittest.skipUnless(find_spec('starlette'), 'optional Starlette lifespan; covered in pinned SDK CI')
+    def test_actual_starlette_preserves_owned_lifecycle(self):
+        with self._actual_client_feed() as (_, access, source, events, directory):
             from starlette.applications import Starlette
+            self.assertEqual('accepted', EventDeliveryLoop(events, receipt_source=source).step()['state'])
+            with events.transaction() as db:
+                cursor = db.execute("SELECT value FROM event_metadata WHERE key='receipt_cursor'").fetchone()[0]
             calls = []
             @contextlib.asynccontextmanager
             async def original(app):
@@ -215,17 +242,6 @@ class PrivateFeedTests(unittest.TestCase):
             reopened = MCPEvents(directory, OWNER, authorize=access, transport=Transport())
             with reopened.transaction() as db:
                 self.assertEqual(cursor, db.execute("SELECT value FROM event_metadata WHERE key='receipt_cursor'").fetchone()[0])
-            self.account_live = False
-            with self.assertRaises(PermissionError):
-                source(None, 20)
-            self.assertFalse(access(PRINCIPAL, 'task.completed', {'project_id': 'project-one'}))
-            self.account_live = 1  # Truthy is not an authority acknowledgement.
-            self.assertEqual((), access.projects(PRINCIPAL))
-            with self.assertRaises(ValueError):
-                ProjectEventAccess(policy(), [dict(POLICIES[0], projects=['*'])], account_active=lambda peer: True)
-        finally:
-            server.shutdown(); server.server_close(); thread.join(3)
-            self.assertFalse(thread.is_alive())
 
 
 if __name__ == '__main__':

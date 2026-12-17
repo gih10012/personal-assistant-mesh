@@ -28,11 +28,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
       - run: python -m pip install -r deploy/mcp-http-requirements.txt.example
       - run: python -m unittest tests.test_mcp_http -v
+      - name: Check actual Starlette private-feed lifespan
+        run: |
+          python -c 'from starlette.applications import Starlette'
+          python -m unittest tests.test_mcp_event_private_feed.PrivateFeedTests.test_actual_starlette_preserves_owned_lifecycle -v
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
