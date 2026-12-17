@@ -35,9 +35,11 @@ client capability and back-channel; this source does not silently assume it.
 
 ## Small authenticated surface
 
-Default construction still exposes exactly the original three tools. Passing
-an owner-installed `ConversationService` opts in to five additional tools on
-the **same authenticated `/mcp`**:
+The server registers the three basic task tools and five session-node tools,
+including the read-only `mesh_discover`. The session-node tools require their
+configured service to return node state. Passing an owner-installed
+`ConversationService` opts in to five additional tools on the **same
+authenticated `/mcp`**:
 
 | Tool | Purpose | Resource scopes |
 | --- | --- | --- |
@@ -64,6 +66,24 @@ One conversation binds one original request/task in this first contract. Use
 separate retained conversation IDs for other tasks rather than reassigning an
 existing one. The public opaque conversation ID is not a verified ChatGPT chat
 ID; the authenticated principal plus original task provide the authority.
+
+## Diagnose a discovery result without creating work
+
+`mesh_discover({})` is an authenticated, read-only observation. A retained
+`session_id` is optional. A reachable discovery response is not proof of a
+live model, work route, or successful task.
+
+| Observed response | What it establishes |
+| --- | --- |
+| `session_nodes_not_configured` | This server did not provide a configured session-node service for the request. |
+| `not_authorized_or_not_visible` or `original_binding_or_lease_unavailable` | This request did not establish visibility or the retained binding; it does not establish a network outage. |
+| `session_authority_response_unknown` with `discovery_response_not_serializable` | The server did not disclose the discovery response because it could not encode it. No node state was established. |
+| Only MCP `-32603`, or no structured failure result | Discovery is unconfirmed. That alone does not identify the client, transport, OAuth, server, or Leader as the failing layer. |
+
+Keep the existing request and binding. Do not call join, submit, or work-claim
+tools as a discovery test. Collect only the observed error code, UTC time, and
+any listed failure category; do not copy tokens, raw payloads, or node labels.
+Use the existing OAuth flow only if the client explicitly requests it.
 
 ## Message semantics and restart
 
@@ -156,8 +176,9 @@ directory submission is requested or performed.
 Root must install the optional service in the existing isolated VPS sidecar,
 preserve its private journal/backup and fixed ingress binding, then install the
 remote plugin in the already confirmed main account. No extra public routes
-are required. Verify original3 plus new5 tools, one explicit task, original
-conversation open, Leader-published progress/question, client reply, private
+are required. Verify the three task tools, five session-node tools and five
+opt-in conversation tools, one explicit task, original conversation open,
+Leader-published progress/question, client reply, private
 consumer receipt and same-cursor reconnect. Distinguish journal receipt, actual
 Leader consumption and owner phone/Chat acceptance. The official Codex Cloud
 client can use the same public contract only through its actually supported
