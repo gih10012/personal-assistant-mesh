@@ -87,7 +87,8 @@ class LegacyChannelOwnerTests(unittest.TestCase):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(2)
             connection.connect(str(self.path))
-            connection.sendall(value)
+            if value is not None:
+                connection.sendall(value)
             raw = bytearray()
             while b'\n' not in raw:
                 part = connection.recv(1024)
@@ -205,10 +206,15 @@ class LegacyChannelOwnerTests(unittest.TestCase):
 
     def test_peer_uid_is_checked_before_read_or_execute(self):
         self.start()
-        with patch.object(owner, '_credentials', return_value=(os.getpid(), os.geteuid() + 1)):
-            response = self.raw(json.dumps({'protocol': owner.PROTOCOL, 'action': 'status'}).encode() + b'\n')
-        self.assertEqual('owner_peer_not_authorized', response['error'])
-        self.assertNotIn('lifecycle', response)
+        with patch.object(owner, '_credentials', return_value=(os.getpid(), os.geteuid() + 1)), \
+                patch.object(owner, '_frame', side_effect=AssertionError('read before UID check')) as frame, \
+                patch.object(self.control, '_execute', side_effect=AssertionError('executed before UID check')) as execute:
+            # The peer must be denied before it sends any request bytes.
+            response = self.raw(None)
+            frame.assert_not_called()
+            execute.assert_not_called()
+        self.assertEqual({'ok': False, 'protocol': owner.PROTOCOL,
+                          'error': 'owner_peer_not_authorized'}, response)
         self.assertFalse(self.channel.stop.is_set())
 
     def test_unknown_actions_extra_fields_and_invalid_frames_have_no_effect(self):

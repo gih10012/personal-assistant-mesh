@@ -17,6 +17,11 @@ from assistant_mesh.resources import Registry
 from assistant_mesh.store import Conflict, Store
 
 
+# The generated entry verifier, unlike the general Mesh suite, requires Python 3.9.
+_VERIFIER_UNAVAILABLE = {'error': 'existing_skill_binding_unavailable',
+                         'automatic_retry': False, 'runtime_verified': False}
+
+
 class ExistingCapabilitiesTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -218,9 +223,13 @@ class ExistingCapabilitiesTests(unittest.TestCase):
         self.assertFalse(json.loads(output.getvalue())['profile_link_created'])
         actual = subprocess.run([sys.executable, '-B', str(target / 'scripts/verify.py')],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
-        self.assertEqual(0, actual.returncode, actual.stderr)
-        self.assertTrue(json.loads(actual.stdout)['source_integrity_checked'])
-        self.assertFalse(json.loads(actual.stdout)['runtime_verified'])
+        report = json.loads(actual.stdout)
+        if sys.version_info >= (3, 9):
+            self.assertEqual(0, actual.returncode, actual.stderr)
+            self.assertTrue(report['source_integrity_checked'])
+            self.assertFalse(report['runtime_verified'])
+        else:
+            self.assertEqual((1, _VERIFIER_UNAVAILABLE), (actual.returncode, report))
         self.assertEqual(snapshot, {name: (installed / name).read_bytes() for name in snapshot})
         self.assertTrue(all(item['arguments']['health'] == 'unavailable'
                             for item in receipt['registration_requests']))
@@ -265,15 +274,20 @@ class ExistingCapabilitiesTests(unittest.TestCase):
                                     universal_newlines=True, timeout=10)
             return result.returncode, json.loads(result.stdout)
         status, report = check()
-        self.assertEqual(0, status)
-        self.assertTrue(report['source_integrity_checked'])
+        if sys.version_info >= (3, 9):
+            self.assertEqual(0, status)
+            self.assertTrue(report['source_integrity_checked'])
+        else:
+            # In the legacy matrix rejection is required even with an intact binding.
+            self.assertEqual((1, _VERIFIER_UNAVAILABLE), (status, report))
         binding_path = target / 'references/binding.json'
         binding = json.loads(binding_path.read_text())
         binding['files'] = []  # Actions still point at original source scripts.
         raw = adapter._encoded(binding)
         binding_path.write_bytes(raw)
         status, report = check()
-        self.assertEqual(1, status)  # Entry receipt still pins the original binding bytes.
+        # On supported Python the entry receipt still pins the original binding bytes.
+        self.assertEqual(1, status)
         self.assertNotIn('source_integrity_checked', report)
         receipt_path = target / 'installation.json'
         receipt = json.loads(receipt_path.read_text())
@@ -282,7 +296,8 @@ class ExistingCapabilitiesTests(unittest.TestCase):
                 item['sha256'] = adapter._sha(raw)
         receipt_path.write_bytes(adapter._encoded(receipt))
         status, report = check()
-        self.assertEqual(1, status)  # Original receipt's complete nonempty list is authoritative.
+        # On supported Python the original receipt's complete list is authoritative.
+        self.assertEqual(1, status)
         self.assertFalse(report['runtime_verified'])
         self.assertEqual(original['files'], json.loads((installed / 'installation.json').read_text())['files'])
 

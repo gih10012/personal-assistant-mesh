@@ -4,6 +4,8 @@ jobs:
   unit:
     runs-on: ${{ matrix.runner }}
     strategy:
+      # Collect a result for every supported interpreter even when another fails.
+      fail-fast: false
       matrix:
         include:
           # setup-python has Python 3.8 builds for 24.04, not for 26.04.
