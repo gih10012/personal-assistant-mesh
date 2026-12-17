@@ -67,6 +67,8 @@ API、context、reasoning/input、**declared_cost** 等 metadata；不输出
 endpoint/headers/key/auth。结果标注 `pi_configured_catalog`、
 `live_auth_verified=false`、`inference_verified=false`。目录可见、零价
 自报、认证/真实推理/工具能力分别核验。
+即使原生配置把模型标为可用，目录的 `catalog_evidence.availability` 仍为
+`unknown`；目录读取没有检查实际路由可达性或推理服务。
 
 `Pi.select_model(provider, model_id)` 使用原生 `set_model`，不 prompt、
 不新建/fork session、不覆盖历史。只在本 adapter 未启动工作或收到
