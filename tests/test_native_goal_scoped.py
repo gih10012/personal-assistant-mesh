@@ -14,7 +14,7 @@ import types
 import unittest
 from unittest import mock
 
-from tests.test_legacy_fenced_receiver import _source_base
+from tests.test_legacy_fenced_receiver import _frozen_support, _source_base
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,9 +29,35 @@ def load(name, path, package=False):
     return module
 
 
+def _native_goal_support(root, builder):
+    # Keep the source-only builder's fixed public input distinct from evolving
+    # product modules. The same ancestor contains every exact bound input.
+    revision = '16f5c03af8985b8d7cf91fcf3d11aee4be9b8094'
+    root = root / 'goal-builder-support'
+    package = root / 'assistant_mesh'
+    package.mkdir(parents=True)
+    pins = dict(builder.PINS)
+    pins.update(builder.ISOLATION_PINS)
+    pins.update({'native_goal_scoped.py': builder.SCOPE_SHA256,
+                 'native_goal_launch.py': builder.LAUNCH_SHA256})
+    for name, expected in pins.items():
+        data = subprocess.check_output(
+            ['git', 'show', revision + ':assistant_mesh/' + name], cwd=ROOT)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise AssertionError('frozen native Goal support drift: ' + name)
+        (package / name).write_bytes(data)
+    deploy = root / 'deploy'
+    deploy.mkdir()
+    name = 'build-conversation-final-candidate.py'
+    (deploy / name).write_bytes((ROOT / 'deploy' / name).read_bytes())
+    return root
+
+
 class NativeGoalScopedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if sys.version_info < (3, 10):
+            raise unittest.SkipTest('source-only native Goal builder requires Python 3.10+')
         cls.temporary = tempfile.TemporaryDirectory(prefix='mesh-goal-scoped-source.')
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.root = Path(cls.temporary.name)
@@ -40,17 +66,39 @@ class NativeGoalScopedTests(unittest.TestCase):
         for name, raw in _source_base().items():
             (historical / name).write_bytes(raw)
         entrance = load('_goal_scoped_entrance_builder', ROOT / 'deploy/build-entrance-candidate.py')
-        entrance.build(historical.parent, cls.root / 'entrance', ROOT)
+        entrance.build(historical.parent, cls.root / 'entrance', _frozen_support(cls.root, entrance.MODULES))
         final = load('_goal_scoped_final_builder', ROOT / 'deploy/build-conversation-final-candidate.py')
         base = cls.root / 'entrance'
         report = final.build(base, cls.root / 'final', final.inspect_base(base)['base_manifest_sha256'], ROOT)
         cls.builder = load('_goal_scoped_source_builder', ROOT / 'deploy/build-native-goal-scoped-candidate.py')
         cls.target = cls.root / 'scoped'
-        cls.report = cls.builder.build(cls.root / 'final', cls.target, report['candidate_manifest_sha256'], ROOT)
-        cls.package_name = '_fixture_scoped_goal_candidate'
+        cls.builder_support = _native_goal_support(cls.root, cls.builder)
+        cls.report = cls.builder.build(cls.root / 'final', cls.target, report['candidate_manifest_sha256'],
+                                       cls.builder_support)
+        # The launch fixture also calls this setup. Never let two separately
+        # built candidates share entries in the interpreter's module cache.
+        cls.package_name = '_fixture_scoped_goal_candidate_' + cls.root.name.rsplit('.', 1)[-1]
+        namespace = cls.package_name
+
+        def remove_candidate_modules():
+            for name in tuple(sys.modules):
+                if name == namespace or name.startswith(namespace + '.'):
+                    sys.modules.pop(name, None)
+
+        cls.addClassCleanup(remove_candidate_modules)
         cls.package = load(cls.package_name, cls.target / 'assistant_mesh/__init__.py', True)
         cls.scope = __import__(cls.package_name + '.native_goal_scoped', fromlist=['x'])
         cls.runtime = __import__(cls.package_name + '.native_goal_runtime.codex', fromlist=['x'])
+        # Check the lazy relative dependency in this isolated fixture's package,
+        # not only in the separate interpreter's ordinary package import below.
+        importlib.invalidate_caches()
+        observer_name = cls.package_name + '.native_goal_runtime.native_goal_observer'
+        observer = importlib.import_module(observer_name)
+        observer_path = cls.target / 'assistant_mesh/native_goal_runtime/native_goal_observer.py'
+        if (Path(observer.__spec__.origin) != observer_path
+                or hashlib.sha256(observer_path.read_bytes()).hexdigest()
+                != cls.builder.PINS['native_goal_observer.py']):
+            raise AssertionError('scoped fixture did not import the exact pinned native Goal observer')
         cls.strategy_module = __import__(cls.package_name + '.native_goal_runtime.worker_strategy', fromlist=['x'])
         cls.authority = __import__(cls.package_name + '.native_goal_runtime.authority', fromlist=['x'])
         cls.old_store = __import__(cls.package_name + '.store', fromlist=['x'])
@@ -68,7 +116,7 @@ class NativeGoalScopedTests(unittest.TestCase):
                           'assistant_mesh/worker.py'], self.report['changed_original_files'])
         self.assertFalse(self.report['production_installed'])
         self.assertEqual(12, len(self.report['optional_runtime_modules']))
-        inspected = self.builder.inspect_base(self.root / 'final', ROOT)
+        inspected = self.builder.inspect_base(self.root / 'final', self.builder_support)
         self.assertEqual(self.report['base_manifest_sha256'], inspected['base_manifest_sha256'])
         original = (self.root / 'final/assistant_mesh/worker.py').read_text()
         current = (self.target / 'assistant_mesh/worker.py').read_text()

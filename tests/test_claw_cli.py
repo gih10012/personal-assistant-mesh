@@ -11,6 +11,7 @@ from assistant_mesh import claw_cli
 from assistant_mesh.claw_upload import SkillMediaUploader
 from assistant_mesh.store import Conflict
 from tests import test_entrance as entrance_fixtures
+from tests._trusted_python import trusted_test_python
 
 
 class ClawCliTests(unittest.TestCase):
@@ -159,7 +160,9 @@ class ClawCliTests(unittest.TestCase):
         account.write_text(json.dumps(value)); account.chmod(0o600)
         before = account.read_bytes()
         helper = root / 'ilink_media.py'; helper.write_text('# synthetic source pin, no SDK/network test\n')
-        uploader = SkillMediaUploader(account, helper, hashlib.sha256(helper.read_bytes()).hexdigest(), 'f' * 64)
+        python = trusted_test_python(root)
+        uploader = SkillMediaUploader(account, helper, hashlib.sha256(helper.read_bytes()).hexdigest(),
+                                      'f' * 64, python=python)
         calls = []
         item = {'type': 4, 'file_item': {'media': {'aes_key': 'PRIVATE_UPLOAD_REFERENCE'}}}
         def run(argv, **options):
@@ -168,6 +171,7 @@ class ClawCliTests(unittest.TestCase):
         with mock.patch('assistant_mesh.claw_upload.subprocess.run', side_effect=run):
             self.assertEqual(uploader(b'full bytes', 'file', 'original.bin'), item)
         argv, options = calls[0]
+        self.assertEqual(str(python), argv[0])
         supplied = json.loads(options['input'])
         self.assertEqual(set(supplied['state']), {'baseurl', 'bot_token', 'ilink_user_id'})
         self.assertNotIn('PRIVATE_SYNTHETIC_TOKEN', json.dumps(argv))

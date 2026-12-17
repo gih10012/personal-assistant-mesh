@@ -37,6 +37,24 @@ device operations. If an agent loses quota, keep its checkpoint and resume that
 work on a qualified route. Tell the owner through ClawBot if Root needs a model
 or reasoning change.
 
+2026-12-17 swarm Git workflow. Run independent implementation lanes in
+parallel when the task graph permits. Before editing, each lane confirms
+its authorized repository and exact remote base SHA, then uses its own named
+branch and Git worktree. Never share a writable main checkout between lanes.
+An investigation that changes no files needs no commit.
+
+After the smallest meaningful verification, review the diff for scope and
+public-data safety. Commit only that lane's permitted project source, synthetic
+tests, and non-sensitive documentation; push only its named branch to the
+verified remote. Never publish private logs, settings, access links, signing
+material, personal records, or actual task data. Never force-push. Read back
+the remote head, then report the base, branch, local and remote commit SHAs,
+and verification or the exact blocker. If the authorized connector creates the
+remote commit, verify that its tree and parent match the local reviewed change.
+
+The Leader owns ordering and cross-lane integration. A published branch is
+not a merge into main, a deployment, or final acceptance. Leave those separate.
+
 2026-11-24 Claw routing. Local wechat-personal bot notifications go directly to
 the original iLink transport through its authorized channel endpoint. The host
 can be the Mesh carrier while the operation remains one direct notification.

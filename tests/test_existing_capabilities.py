@@ -15,6 +15,12 @@ from assistant_mesh.networking import Network
 from assistant_mesh.remote import Remote
 from assistant_mesh.resources import Registry
 from assistant_mesh.store import Conflict, Store
+from tests._trusted_python import trusted_test_python
+
+
+# The generated entry verifier, unlike the general Mesh suite, requires Python 3.9.
+_VERIFIER_UNAVAILABLE = {'error': 'existing_skill_binding_unavailable',
+                         'automatic_retry': False, 'runtime_verified': False}
 
 
 class ExistingCapabilitiesTests(unittest.TestCase):
@@ -190,11 +196,12 @@ class ExistingCapabilitiesTests(unittest.TestCase):
         bundle_file, plan_file = self.root / 'bundle.json', self.root / 'entry-plan.json'
         raw = adapter._encoded(bundle)
         adapter._write_new(bundle_file, raw)
+        python = str(trusted_test_python(self.root))
         with mock.patch('sys.stdout', new_callable=io.StringIO) as output:
             result = adapter.main(['entry-plan', '--bundle', str(bundle_file),
                 '--bundle-sha256', adapter._sha(raw), '--installation', str(installed),
                 '--execution-provider', 'cloud', '--destination', str(target),
-                '--python-executable', sys.executable, '--profile-skills', str(profile),
+                '--python-executable', python, '--profile-skills', str(profile),
                 '--output', str(plan_file)])
         self.assertEqual(0, result, output.getvalue())
         plan_sha = json.loads(output.getvalue())['sha256']
@@ -216,11 +223,15 @@ class ExistingCapabilitiesTests(unittest.TestCase):
                                    '--plan-sha256', plan_sha, '--resume-exact'])
         self.assertEqual(0, result, output.getvalue())
         self.assertFalse(json.loads(output.getvalue())['profile_link_created'])
-        actual = subprocess.run([sys.executable, '-B', str(target / 'scripts/verify.py')],
+        actual = subprocess.run([python, '-B', str(target / 'scripts/verify.py')],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
-        self.assertEqual(0, actual.returncode, actual.stderr)
-        self.assertTrue(json.loads(actual.stdout)['source_integrity_checked'])
-        self.assertFalse(json.loads(actual.stdout)['runtime_verified'])
+        report = json.loads(actual.stdout)
+        if sys.version_info >= (3, 9):
+            self.assertEqual(0, actual.returncode, actual.stderr)
+            self.assertTrue(report['source_integrity_checked'])
+            self.assertFalse(report['runtime_verified'])
+        else:
+            self.assertEqual((1, _VERIFIER_UNAVAILABLE), (actual.returncode, report))
         self.assertEqual(snapshot, {name: (installed / name).read_bytes() for name in snapshot})
         self.assertTrue(all(item['arguments']['health'] == 'unavailable'
                             for item in receipt['registration_requests']))
@@ -234,7 +245,8 @@ class ExistingCapabilitiesTests(unittest.TestCase):
         profile = self.root / 'current-profile-skills'
         profile.mkdir(mode=0o700)
         target = self.root / 'mesh-entry'
-        plan = entry.entry_plan(bundle, installed, target, 'cloud', sys.executable, profile)
+        python = str(trusted_test_python(self.root))
+        plan = entry.entry_plan(bundle, installed, target, 'cloud', python, profile)
         path = installed / bundle['files'][0]['path']
         path.write_text('changed after the plan')
         with self.assertRaises(adapter.CapabilityAdaptationError):
@@ -257,23 +269,29 @@ class ExistingCapabilitiesTests(unittest.TestCase):
         profile = self.root / 'current-profile-skills'
         profile.mkdir(mode=0o700)
         target = self.root / 'mesh-entry'
-        plan = entry.entry_plan(bundle, installed, target, 'cloud', sys.executable, profile)
+        python = str(trusted_test_python(self.root))
+        plan = entry.entry_plan(bundle, installed, target, 'cloud', python, profile)
         entry.install_entry(plan)
-        command = [sys.executable, '-B', str(target / 'scripts/verify.py')]
+        command = [python, '-B', str(target / 'scripts/verify.py')]
         def check():
             result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     universal_newlines=True, timeout=10)
             return result.returncode, json.loads(result.stdout)
         status, report = check()
-        self.assertEqual(0, status)
-        self.assertTrue(report['source_integrity_checked'])
+        if sys.version_info >= (3, 9):
+            self.assertEqual(0, status)
+            self.assertTrue(report['source_integrity_checked'])
+        else:
+            # In the legacy matrix rejection is required even with an intact binding.
+            self.assertEqual((1, _VERIFIER_UNAVAILABLE), (status, report))
         binding_path = target / 'references/binding.json'
         binding = json.loads(binding_path.read_text())
         binding['files'] = []  # Actions still point at original source scripts.
         raw = adapter._encoded(binding)
         binding_path.write_bytes(raw)
         status, report = check()
-        self.assertEqual(1, status)  # Entry receipt still pins the original binding bytes.
+        # On supported Python the entry receipt still pins the original binding bytes.
+        self.assertEqual(1, status)
         self.assertNotIn('source_integrity_checked', report)
         receipt_path = target / 'installation.json'
         receipt = json.loads(receipt_path.read_text())
@@ -282,7 +300,8 @@ class ExistingCapabilitiesTests(unittest.TestCase):
                 item['sha256'] = adapter._sha(raw)
         receipt_path.write_bytes(adapter._encoded(receipt))
         status, report = check()
-        self.assertEqual(1, status)  # Original receipt's complete nonempty list is authoritative.
+        # On supported Python the original receipt's complete list is authoritative.
+        self.assertEqual(1, status)
         self.assertFalse(report['runtime_verified'])
         self.assertEqual(original['files'], json.loads((installed / 'installation.json').read_text())['files'])
 

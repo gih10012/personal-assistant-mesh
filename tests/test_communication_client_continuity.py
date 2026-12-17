@@ -26,7 +26,7 @@ from assistant_mesh.communication_node import validate_configs
 from assistant_mesh.networking import digest
 from assistant_mesh.notification_relay import NotificationRelay
 from tests import test_communication_faultdomain as fixtures
-from tests.test_legacy_fenced_receiver import _source_base
+from tests.test_legacy_fenced_receiver import _frozen_support, _source_base
 
 
 def module(path, name):
@@ -370,7 +370,7 @@ class CommunicationClientContinuityTests(unittest.TestCase):
         builder = module(Path(__file__).parents[1] / 'deploy/build-communication-candidate.py',
                          'communication_source_builder')
         candidate = self.root / 'exact-candidate'
-        report = builder.build(base.parent, candidate)
+        report = builder.build(base.parent, candidate, _frozen_support(self.root, builder.MODULES))
         self.assertEqual(38, report['unchanged_original_modules'])
         self.assertEqual(originals['node.py'], (candidate / 'assistant_mesh/node.py').read_bytes())
         self.assertEqual(originals['worker.py'], (candidate / 'assistant_mesh/worker.py').read_bytes())

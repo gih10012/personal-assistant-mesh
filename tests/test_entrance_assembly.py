@@ -39,16 +39,23 @@ class EntranceAssemblyTests(unittest.TestCase):
              patch.object(assembly, 'validate_config', return_value={'policy': owner_policy}), \
              patch.object(assembly, 'build_app', return_value=(provider, server, app)) as build, \
              patch.object(assembly, 'enable_projection') as project, \
-             patch.object(assembly, 'CurrentOAuthGrants') as grants:
+             patch.object(assembly, 'CurrentOAuthGrants') as grants, \
+             patch.object(assembly, 'RemoteSessionNodes') as sessions, \
+             patch.object(assembly, 'attach_lifecycle') as lifecycle:
             self.assertEqual((provider, server, app), assembly.assemble(oauth, runtime))
-            project.assert_not_called(); grants.assert_not_called()
+            project.assert_not_called()
             load.assert_called_once_with(runtime)
-            build.assert_called_once_with({}, backend=backend, conversation_service=service, event_service=None)
+            service_args = dict(backend=backend, conversation_service=service, event_service=None,
+                                writer_activation=None, session_service=None, backup_control=None)
+            build.assert_called_once_with({}, **service_args)
             load.reset_mock(); build.reset_mock()
             assembly.assemble(oauth, runtime, final_projection=True)
             load.assert_called_once_with(runtime)
             project.assert_called_once_with(bridge, enabled=True)
+            build.assert_called_once_with({}, **service_args)
             grants.assert_not_called()
+            sessions.assert_not_called()
+            lifecycle.assert_not_called()
             with self.assertRaises(NotConfigured):
                 assembly.assemble(oauth, runtime, final_projection='1')
 

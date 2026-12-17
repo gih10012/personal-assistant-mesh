@@ -27,6 +27,21 @@ INSTRUCTIONS = (
 )
 
 
+def _discovery_body(result):
+    """Emit a portable owner-bound status or a redacted, read-only diagnostic."""
+    try:
+        body = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        # The SDK's HTTP response must be UTF-8, not just a Python string.
+        body.encode('utf-8')
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        result = {'schema': 1, 'ok': False,
+                  'error': 'session_authority_response_unknown', 'outcome': 'unknown',
+                  'retry_with_new_id': False,
+                  'diagnostic': 'discovery_response_not_serializable'}
+        body = json.dumps(result, ensure_ascii=False)
+    return result, body
+
+
 def dispatch(backend, verifier, token, action, payload):
     """Closed approved projection and one call; no automatic retries."""
     try:
@@ -227,7 +242,11 @@ def create_server(config, *, token_verifier=None, backend=None, conversation_ser
         token = get_access_token()
         result = await asyncio.to_thread(session_nodes.dispatch, session_service, verifier, token, action, arguments)
         meta = scope_challenge(token, result, 'tasks:submit' if action in session_nodes.WRITES else 'tasks:read')
-        return CallToolResult(content=[TextContent(type='text', text=json.dumps(result, ensure_ascii=False))],
+        if action == 'discover' and result['ok']:
+            result, body = _discovery_body(result)
+        else:
+            body = json.dumps(result, ensure_ascii=False)
+        return CallToolResult(content=[TextContent(type='text', text=body)],
                               structured_content=result, is_error=not result['ok'], _meta=meta)
 
     register_tools(server, session_call, ToolAnnotations)

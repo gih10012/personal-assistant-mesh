@@ -17,8 +17,11 @@
     "buildModeSet": [{ "name": "debug" }, { "name": "release" }]
   },
   "modules": [
+    { "name": "portableentry", "srcPath": "./portableentry", "targets": [{
+      "name": "default", "applyToProducts": ["default"]
+    }] },
     { "name": "entry", "srcPath": "./entry", "targets": [{
-      "name": "default", "applyToProducts": ["default", "ownerIme"]
+      "name": "default", "applyToProducts": ["ownerIme"]
     }] },
     { "name": "phoneime", "srcPath": "./phoneime", "targets": [{
       "name": "default", "applyToProducts": ["ownerIme"]

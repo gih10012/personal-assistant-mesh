@@ -89,6 +89,33 @@ def _source_base():
     return files
 
 
+def _frozen_support(root, addon_modules=()):
+    """Assemble exact frozen support beside the test, never in the checkout."""
+    revision = '1ed7ff9129f6608084f58477c33e37164b722423'
+    frozen_state = subprocess.run(
+        ['git', 'show', revision + ':assistant_mesh/channel_state.py'],
+        cwd=str(REPOSITORY), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+    )
+    if frozen_state.returncode:
+        raise AssertionError('exact public channel_state fixture missing; fetch full Git history')
+    if hashlib.sha256(frozen_state.stdout).hexdigest() != (
+            'e1b3642f1c9c8a736474e888e70f845e6b750c98413da2f49d7602eddf857568'):
+        raise AssertionError('exact public channel_state fixture digest changed')
+
+    support = root / 'frozen-receiver-support'
+    (support / 'assistant_mesh').mkdir(parents=True)
+    (support / 'deploy').mkdir()
+    for name in ('build-legacy-fenced-receiver.py', 'legacy-store-carrier.patch',
+                 'legacy-fenced-http-budget.patch'):
+        path = Path('deploy') / name
+        (support / path).write_bytes((REPOSITORY / path).read_bytes())
+    for name in ('channel_authority.py', 'legacy_fenced_receiver.py') + tuple(addon_modules):
+        path = Path('assistant_mesh') / name
+        (support / path).write_bytes((REPOSITORY / path).read_bytes())
+    (support / 'assistant_mesh/channel_state.py').write_bytes(frozen_state.stdout)
+    return support
+
+
 def _builder():
     spec = importlib.util.spec_from_file_location('_fenced_candidate_builder',
         str(REPOSITORY / 'deploy' / 'build-legacy-fenced-receiver.py'))
@@ -124,7 +151,7 @@ class LegacyFencedReceiverTests(unittest.TestCase):
         for name, content in cls.base_files.items():
             (base / 'assistant_mesh' / name).write_bytes(content)
         cls.builder = _builder()
-        cls.report = cls.builder.build(base, destination)
+        cls.report = cls.builder.build(base, destination, _frozen_support(root))
         cls.destination = destination
         cls.alias = '_mesh_exact_fenced_receiver'
         package = types.ModuleType(cls.alias)

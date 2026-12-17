@@ -143,8 +143,10 @@ Build outside its source directory:
 python3 scripts/package_remote_plugin.py --output /PRIVATE/mesh-remote.zip
 ```
 
-The packager uses an exact two-file allowlist, refuses overwrite and inspects
-both manifests in the final archive. Root alone saves/installs it through the
+The packager allows exactly five files: the two root manifests and
+`skills/mesh-assistant/SKILL.md`, `skills/mesh-assistant/agents/openai.yaml`,
+and `skills/mesh-assistant/references/async-followup.md`. It refuses overwrite
+and inspects both manifests in the final archive. Root alone saves/installs it through the
 actual Plugin Creator/account UI, completes existing OAuth and refreshes tools.
 Package creation is not hosting, login, transport or owner acceptance. No public
 directory submission is requested or performed.

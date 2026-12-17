@@ -122,6 +122,10 @@ stores, authenticated management calls and an interrupted apply boundary.
 
 ### Prepare the target SQLite candidate
 
+`CheckpointMismatch.diagnostic` can report the replica's observed head as behind
+(`replica_observed_head_behind_expected`) or ahead (`replica_observed_head_ahead_of_expected`).
+This is guidance only; it changes neither the witness gate nor the required proof.
+
 On the target, use an authenticated Source witness for the sealed journal head.
 Compare it with the target's passive replica witness and save the six matching
 fields from `assistant_mesh.business_checkpoint.compare_checkpoints` as private

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -125,6 +126,21 @@ class NativePartialOverlayBuilderTests(unittest.TestCase):
         self.launcher = self.root / 'old_receiver.py'
         self.launcher.write_text('import types\n_entry = types.SimpleNamespace()\n')
         self.incumbent_store = self.root / 'store.py'; self.incumbent_store.write_bytes((ROOT / 'assistant_mesh/store.py').read_bytes())
+        # Recover the exact public support inputs of the frozen builder, not the
+        # evolving checkout or an incumbent runtime archive.
+        adapter_revision = '7e472b403d5a7c45e07670829b0f31e006d5726f'
+        revisions = {'store.py': '2f101f0b20748f2650f29b234d2608574f1ddc5b',
+                     'native_partial_continuation.py': adapter_revision,
+                     'native_partial_adapter.py': adapter_revision}
+        self.assertEqual(set(self.builder.SUPPORT_PINS), set(revisions))
+        self.support_root = self.root / 'support'
+        support = self.support_root / 'assistant_mesh'
+        support.mkdir(parents=True)
+        for name, revision in revisions.items():
+            source = subprocess.check_output(
+                ['git', 'show', revision + ':assistant_mesh/' + name], cwd=ROOT)
+            self.assertEqual(self.builder.SUPPORT_PINS[name], hashlib.sha256(source).hexdigest(), name)
+            (support / name).write_bytes(source)
 
     @staticmethod
     def sha(path):
@@ -132,7 +148,8 @@ class NativePartialOverlayBuilderTests(unittest.TestCase):
 
     def arguments(self):
         return dict(package_init=self.namespace, init_sha256=self.sha(self.namespace), installed_init=str(self.namespace),
-                    launcher=self.launcher, launcher_sha256=self.sha(self.launcher), installed_launcher=str(self.launcher))
+                    launcher=self.launcher, launcher_sha256=self.sha(self.launcher), installed_launcher=str(self.launcher),
+                    support_root=self.support_root)
 
     def test_receiver_contains_only_additive_modules_and_binds_actual_captured_sources(self):
         snapshot = Path('/var/tmp/amita-business-replica-20261029')
@@ -157,9 +174,35 @@ class NativePartialOverlayBuilderTests(unittest.TestCase):
         self.assertIn("['_entry']", body)
         self.assertIn('install_schema(api.store, PartialContinuationMethods)', body)
         self.assertNotIn('.refresh(', body)
-        methods = load('assistant_mesh._synthetic_native_partial_methods',
-                       self.root / 'new-receiver/assistant_mesh/native_partial_methods.py')
-        self.assertIs(Store, adapter.install_store_type(Store, methods.PartialContinuationMethods))
+        generated = self.root / 'new-receiver/assistant_mesh/native_partial_methods.py'
+        pinned_store = (self.support_root / 'assistant_mesh/store.py').read_bytes()
+        helper = self.builder.method(pinned_store, 'Store', '_assert_continuation_quiescent')
+        self.assertTrue(generated.read_bytes().endswith(
+            ('class PartialContinuationMethods:\n' + helper + '\n').encode('utf8')))
+        methods = load('assistant_mesh._synthetic_native_partial_methods', generated)
+        existing = load('assistant_mesh._synthetic_incumbent_partial_methods', generated)
+
+        # The builder bound the captured Store as an input, not the moving
+        # checkout Store class. Test runtime behavior with controlled classes.
+        class ExactIncumbent(existing.PartialContinuationMethods):
+            transaction = Store.transaction
+
+        class ChangedIncumbent:
+            transaction = Store.transaction
+
+            def _assert_continuation_quiescent(self, db, row):
+                raise RuntimeError('different synthetic helper')
+
+        original = ExactIncumbent._assert_continuation_quiescent
+        self.assertIsNot(methods.PartialContinuationMethods._assert_continuation_quiescent, original)
+        self.assertIs(ExactIncumbent, adapter.install_store_type(ExactIncumbent, methods.PartialContinuationMethods))
+        self.assertIs(original, ExactIncumbent._assert_continuation_quiescent)
+        self.assertNotIn('_assert_continuation_quiescent', vars(ExactIncumbent))
+
+        changed = ChangedIncumbent._assert_continuation_quiescent
+        with self.assertRaisesRegex(TypeError, '^native_partial_existing_quiescence_helper_changed$'):
+            adapter.install_store_type(ChangedIncumbent, methods.PartialContinuationMethods)
+        self.assertIs(changed, ChangedIncumbent._assert_continuation_quiescent)
 
     def test_generated_ready_preserves_original_callback_result_before_wrapping_dispatch(self):
         candidate = self.root / 'ready-overlay'
