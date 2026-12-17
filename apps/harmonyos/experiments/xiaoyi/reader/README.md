@@ -31,3 +31,11 @@ These are staging instructions, not a tested package recipe; they do not
 change either checked-in product. Before writing summaries, verify a separate
 experiment hook receives the committed journal snapshot after its durable
 save succeeds; never publish before save or refresh from stale fallback data.
+
+The optional source materializer now performs this layout from committed Git
+objects: `python3 apps/harmonyos/experiments/xiaoyi/stage.py /path/to/new/project`.
+It uses the original public Entry sources and their existing permissions,
+adds no permission or extension, omits the separate IME module, and adds the
+nonexported host only in the copy. The compact summary is written only after
+the original journal flush; the projection writer catches its own failures.
+This is still an unsigned staging experiment, not an SDK or device result.
