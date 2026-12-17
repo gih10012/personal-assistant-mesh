@@ -15,6 +15,7 @@ from assistant_mesh.networking import Network
 from assistant_mesh.remote import Remote
 from assistant_mesh.resources import Registry
 from assistant_mesh.store import Conflict, Store
+from tests._trusted_python import trusted_test_python
 
 
 # The generated entry verifier, unlike the general Mesh suite, requires Python 3.9.
@@ -195,11 +196,12 @@ class ExistingCapabilitiesTests(unittest.TestCase):
         bundle_file, plan_file = self.root / 'bundle.json', self.root / 'entry-plan.json'
         raw = adapter._encoded(bundle)
         adapter._write_new(bundle_file, raw)
+        python = str(trusted_test_python(self.root))
         with mock.patch('sys.stdout', new_callable=io.StringIO) as output:
             result = adapter.main(['entry-plan', '--bundle', str(bundle_file),
                 '--bundle-sha256', adapter._sha(raw), '--installation', str(installed),
                 '--execution-provider', 'cloud', '--destination', str(target),
-                '--python-executable', sys.executable, '--profile-skills', str(profile),
+                '--python-executable', python, '--profile-skills', str(profile),
                 '--output', str(plan_file)])
         self.assertEqual(0, result, output.getvalue())
         plan_sha = json.loads(output.getvalue())['sha256']
@@ -221,7 +223,7 @@ class ExistingCapabilitiesTests(unittest.TestCase):
                                    '--plan-sha256', plan_sha, '--resume-exact'])
         self.assertEqual(0, result, output.getvalue())
         self.assertFalse(json.loads(output.getvalue())['profile_link_created'])
-        actual = subprocess.run([sys.executable, '-B', str(target / 'scripts/verify.py')],
+        actual = subprocess.run([python, '-B', str(target / 'scripts/verify.py')],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
         report = json.loads(actual.stdout)
         if sys.version_info >= (3, 9):
@@ -243,7 +245,8 @@ class ExistingCapabilitiesTests(unittest.TestCase):
         profile = self.root / 'current-profile-skills'
         profile.mkdir(mode=0o700)
         target = self.root / 'mesh-entry'
-        plan = entry.entry_plan(bundle, installed, target, 'cloud', sys.executable, profile)
+        python = str(trusted_test_python(self.root))
+        plan = entry.entry_plan(bundle, installed, target, 'cloud', python, profile)
         path = installed / bundle['files'][0]['path']
         path.write_text('changed after the plan')
         with self.assertRaises(adapter.CapabilityAdaptationError):
@@ -266,9 +269,10 @@ class ExistingCapabilitiesTests(unittest.TestCase):
         profile = self.root / 'current-profile-skills'
         profile.mkdir(mode=0o700)
         target = self.root / 'mesh-entry'
-        plan = entry.entry_plan(bundle, installed, target, 'cloud', sys.executable, profile)
+        python = str(trusted_test_python(self.root))
+        plan = entry.entry_plan(bundle, installed, target, 'cloud', python, profile)
         entry.install_entry(plan)
-        command = [sys.executable, '-B', str(target / 'scripts/verify.py')]
+        command = [python, '-B', str(target / 'scripts/verify.py')]
         def check():
             result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     universal_newlines=True, timeout=10)

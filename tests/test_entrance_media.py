@@ -5,12 +5,12 @@ import os
 from pathlib import Path
 import py_compile
 import stat
-import sys
 import tempfile
 import unittest
 
 from assistant_mesh.entrance_media import (EntranceMedia, EntranceMediaError,
     SkillMediaDownloader, message_metadata, public_projection)
+from tests._trusted_python import trusted_test_python
 
 
 class EntranceMediaTests(unittest.TestCase):
@@ -198,19 +198,19 @@ def transfer(value): return value
 '''
         (helper / 'ilink.py').write_bytes(ilink)
         (helper / 'ilink_media.py').write_bytes(media)
-        downloader = SkillMediaDownloader(helper / 'ilink_media.py',
-            hashlib.sha256(media).hexdigest(), hashlib.sha256(ilink).hexdigest())
         # The isolated child requires an installed real SDK metadata distribution.
         # Use a private Python launcher to inject ONLY a synthetic version lookup;
         # the transfer component remains exactly the owner-pinned files above.
-        launcher = Path(self.temporary.name) / 'python-launcher'
+        root = Path(self.temporary.name)
+        launcher = root / 'python-launcher'
+        python = trusted_test_python(root)
         injected = "import importlib.metadata; importlib.metadata.version=lambda name: '0.3.0'; "
-        launcher.write_text('#!' + sys.executable + '\nimport os,sys\n'
+        launcher.write_text('#!' + str(python) + '\nimport os,sys\n'
             + 'os.execv(sys.executable, [sys.executable, "-I", "-c", '
             + repr(injected) + ' + sys.argv[3]] + sys.argv[4:])\n')
         launcher.chmod(0o700)
-        downloader.python = str(launcher)
-        self.media.downloader = downloader
+        self.media.downloader = SkillMediaDownloader(helper / 'ilink_media.py',
+            hashlib.sha256(media).hexdigest(), hashlib.sha256(ilink).hexdigest(), python=launcher)
         # A valid timestamp/size .pyc for different source must not bypass the
         # reviewed source pin. Match the exact original mtime and byte count.
         source = helper / 'ilink_media.py'
