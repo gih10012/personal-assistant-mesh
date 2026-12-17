@@ -80,6 +80,35 @@ export interface ChatView {
   reachable: boolean;
 }
 
+// Display only the authority's known receipt states, never arbitrary wire text.
+export function chatReceiptLabel(state: string): string {
+  switch (state) {
+    case 'queued':
+    case 'ready':
+    case 'pending': return '等待处理';
+    case 'active':
+    case 'running':
+    case 'continuing':
+    case 'in_progress': return '正在处理';
+    case 'waiting': return '等待后续处理';
+    case 'waiting_auth': return '等待授权';
+    case 'waiting_backend': return '等待后台服务';
+    case 'waiting_children': return '等待子任务';
+    case 'waiting_remote': return '等待远端任务';
+    case 'paused': return '任务已暂停';
+    case 'needs_review': return '待核对原任务结果';
+    case 'unknown': return '状态未确认';
+    case 'blocked': return '处理受阻';
+    case 'approval_required': return '等待确认';
+    case 'done':
+    case 'completed': return '已完成';
+    case 'failed': return '处理失败';
+    case 'cancelled': return '已取消';
+    case 'sent': return '已发送';
+    default: return '';
+  }
+}
+
 export function initialChatView(): ChatView {
   return { rows: [], approvals: [], queued: 0, attempts: 0, cursor: 0, mode: 'connecting', problem: '', queueDetails: '', reachable: false };
 }

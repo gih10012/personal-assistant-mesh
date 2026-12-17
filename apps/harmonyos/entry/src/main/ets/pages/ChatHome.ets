@@ -1,5 +1,5 @@
 import { CHAT_MAX_FILES, CHAT_MAX_TEXT_BYTES, ChatApproval, ChatAttachment, ChatRow, ChatView,
-  initialChatView } from '../chat/ChatState';
+  chatReceiptLabel, initialChatView } from '../chat/ChatState';
 
 const INK: string = '#172923';
 const SECONDARY: string = '#536760';
@@ -53,26 +53,6 @@ export struct ChatHome {
     return '已连接 · 与 Claw 共用对话';
   }
 
-  private progress(state: string): string {
-    switch (state) {
-      case 'queued':
-      case 'ready':
-      case 'pending': return '等待处理';
-      case 'active':
-      case 'running':
-      case 'in_progress': return '正在处理';
-      case 'waiting':
-      case 'blocked':
-      case 'approval_required': return '等待确认';
-      case 'done':
-      case 'completed': return '已完成';
-      case 'failed': return '处理失败';
-      case 'cancelled': return '已取消';
-      case 'sent': return '已发送';
-      default: return '';
-    }
-  }
-
   private fileSize(bytes: number): string {
     return bytes < 1024 ? bytes + ' B' : bytes < 1024 * 1024 ?
       (bytes / 1024).toFixed(1) + ' KB' : (bytes / (1024 * 1024)).toFixed(1) + ' MB';
@@ -114,8 +94,8 @@ export struct ChatHome {
           Text(this.timestamp(row.created_at_ms)).fontSize(11).fontColor(SECONDARY)
           if (row.sending) {
             Text(row.role === 'user' ? '待发送' : '生成中').fontSize(11).fontColor(ACCENT)
-          } else if (this.progress(row.progress) !== '') {
-            Text(this.progress(row.progress)).fontSize(11).fontColor(ACCENT)
+          } else if (chatReceiptLabel(row.progress) !== '') {
+            Text(chatReceiptLabel(row.progress)).fontSize(11).fontColor(ACCENT)
           }
         }
       }.alignItems(HorizontalAlign.Start).constraintSize({ maxWidth: '91%' })
