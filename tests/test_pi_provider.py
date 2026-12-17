@@ -159,7 +159,7 @@ class PiProviderTests(unittest.TestCase):
         raw = dict(self.model, baseUrl='https://private.invalid/key',
                    headers={'Authorization': 'Bearer SECRET'}, apiKey='SECRET', auth={'key': 'SECRET'},
                    contextWindow=16000, maxTokens=2048, reasoning=True, input=['text', 'image'],
-                   cost={'input': 0, 'output': 0, 'arbitrary': 'SECRET'})
+                   cost={'input': 0, 'output': 0, 'arbitrary': 'SECRET'}, available=True)
         original = copy.deepcopy(raw)
         agent = self.facade([{'models': [raw]}])
         catalog = agent.models()
@@ -169,6 +169,8 @@ class PiProviderTests(unittest.TestCase):
         self.assertNotIn('SECRET', json.dumps(catalog))
         self.assertNotIn('private.invalid', json.dumps(catalog))
         self.assertEqual({'input': 0, 'output': 0}, catalog['models'][0]['declared_cost'])
+        self.assertEqual('unknown', catalog['models'][0]['catalog_evidence']['availability'])
+        self.assertNotIn('available', catalog['models'][0])
         self.assertEqual(original, raw)
         agent.rpc.assert_called_once_with('get_available_models')
 

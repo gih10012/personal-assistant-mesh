@@ -79,6 +79,7 @@ def _model_metadata(model):
         'tool_round_trip': 'unknown',
         'privacy': 'unknown',
         'freshness': 'unknown',
+        'availability': 'unknown',
     }
     return value
 
