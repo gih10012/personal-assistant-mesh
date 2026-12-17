@@ -17,12 +17,25 @@ APP = ROOT / 'apps' / 'harmonyos'
 class HarmonyNodeTests(unittest.TestCase):
     def test_stage_project_declares_no_phone_wide_or_system_agent_permissions(self):
         app = json.loads((APP / 'AppScope/app.json5').read_text())['app']
-        module = json.loads((APP / 'entry/src/main/module.json5').read_text())['module']
         profile = json.loads((APP / 'build-profile.json5').read_text())
+        def selected(product):
+            return [(item['name'], item['srcPath']) for item in profile['modules']
+                    if any(product in target['applyToProducts'] for target in item['targets'])]
+        default = selected('default')
+        self.assertEqual([('portableentry', './portableentry')], default)
+        self.assertEqual([('entry', './entry'), ('phoneime', './phoneime')], selected('ownerIme'))
+        module_root = APP / default[0][1] / 'src/main'
+        module = json.loads((module_root / 'module.json5').read_text())['module']
+        self.assertEqual(default[0][0], module['name'])
+        self.assertEqual('entry', module['type'])
+        self.assertEqual('EntryAbility', module['mainElement'])
+        self.assertEqual(['EntryAbility'], [ability['name'] for ability in module['abilities']])
+        self.assertNotIn('backgroundModes', module)
+        self.assertNotIn('backgroundModes', module['abilities'][0])
         self.assertEqual('org.personalassistant.mesh', app['bundleName'])
         self.assertEqual(['ohos.permission.INTERNET'], [item['name'] for item in module['requestPermissions']])
         self.assertEqual([], profile['app']['signingConfigs'])
-        product = profile['app']['products'][0]
+        product, = [item for item in profile['app']['products'] if item['name'] == 'default']
         self.assertEqual('26.0.0', product['compileSdkVersion'])
         self.assertEqual('26.0.0', product['targetSdkVersion'])
         self.assertEqual('5.0.0(12)', product['compatibleSdkVersion'])
@@ -32,9 +45,9 @@ class HarmonyNodeTests(unittest.TestCase):
         self.assertEqual('singleton', module['abilities'][0]['launchType'])
         self.assertEqual('$media:app_icon', module['abilities'][0]['startWindowIcon'])
         self.assertEqual('$color:start_window_background', module['abilities'][0]['startWindowBackground'])
-        colors = json.loads((APP / 'entry/src/main/resources/base/element/color.json').read_text())['color']
+        colors = json.loads((module_root / 'resources/base/element/color.json').read_text())['color']
         self.assertEqual('start_window_background', colors[0]['name'])
-        self.assertTrue((APP / 'entry/src/main/ets/entryability/EntryAbility.ets').is_file())
+        self.assertTrue((module_root / 'ets/entryability/EntryAbility.ets').is_file())
 
     def test_platform_adapter_has_no_retry_or_persisted_credentials_or_uri(self):
         source = (APP / 'entry/src/main/ets/platform/NativeServices.ets').read_text()
