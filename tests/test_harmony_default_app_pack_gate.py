@@ -44,8 +44,17 @@ def app(*, module='portableentry', stem='declared-file', distro='portableentry',
 class HarmonyDefaultAppPackGateTest(unittest.TestCase):
     def test_pinned_complete_default_pack_or_closed_result(self):
         good = app()
+        empty_pac = ('pac.json', '{"dataProcess":[],"specialAPIs":[]}')
         cases = [
             ('valid', good, True, True),
+            ('empty SDK PAC', app(extra=[empty_pac]), True, True),
+            ('nonempty PAC', app(extra=[('pac.json', '{"dataProcess":[1],"specialAPIs":[]}')]), True, False),
+            ('unknown PAC key', app(extra=[('pac.json',
+                '{"dataProcess":[],"specialAPIs":[],"other":[]}')]), True, False),
+            ('duplicate PAC key', app(extra=[('pac.json',
+                '{"dataProcess":[],"specialAPIs":[],"dataProcess":[]}')]), True, False),
+            ('unknown outer metadata with PAC', app(extra=[empty_pac, ('other.json', '{}')]), True, False),
+            ('extra HAP with PAC', app(extra=[empty_pac, ('hidden.hap', b'not a HAP')]), True, False),
             ('wrong digest', good, False, False),
             ('truncated outer zip', good[:-10], True, False),
             ('extra hap', app(extra=[('hidden.hap', b'not a HAP')]), True, False),

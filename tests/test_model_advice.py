@@ -130,6 +130,31 @@ class ModelAdviceTests(unittest.TestCase):
         self.assertTrue(projected['records_truncated'])
         self.assertIn('unprojected', projected['decision_sha256_scope'])
 
+    def test_route_evidence_report_preserves_decision_and_redacts_private_details(self):
+        route = dict(verified=True, evidence_ref='PRIVATE_REFERENCE', observed_at=NOW - 9,
+                     expires_at=NOW + 9, available=False, error='PRIVATE_ERROR')
+        for name, evidence in (
+                ('missing', None), ('expired', dict(route, expires_at=NOW, available=True)),
+                ('future', dict(route, observed_at=NOW + 1, available=True)),
+                ('unavailable', route), ('unusable', dict(route, available=None))):
+            item = copy.deepcopy(self.evidence['candidates'][0])
+            item['candidate_id'] = name
+            item['availability'] = evidence
+            self.evidence['candidates'].append(item)
+        self.write()
+        expected = model_advice(self.config, now=NOW)
+        with patch('assistant_mesh.model_advice.time.time', return_value=NOW), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(0, main(['--evidence-file', str(self.path), '--route-evidence']))
+        report = json.loads(out.getvalue())
+        self.assertEqual(expected, report['decision'])
+        self.assertEqual('a', report['decision']['recommendation'])
+        self.assertFalse(report['decision']['live_dispatch_authorized'])
+        self.assertEqual({
+            'missing': 'not_observed', 'expired': 'expired', 'future': 'future_observation',
+            'unavailable': 'explicitly_unavailable', 'unusable': 'unusable',
+        }, {row['candidate_id']: row['state'] for row in report['route_availability']})
+        self.assertNotIn('PRIVATE_', json.dumps(report))
+
     def test_cli_uses_same_advice_no_credentials_client_or_config_changes(self):
         before = self.path.read_bytes()
         with patch('assistant_mesh.model_advice.time.time', return_value=NOW), patch('sys.stdout', new_callable=io.StringIO) as out:
