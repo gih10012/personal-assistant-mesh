@@ -179,6 +179,17 @@ class PiProviderTests(unittest.TestCase):
         self.assertEqual(original, raw)
         agent.rpc.assert_called_once_with('get_available_models')
 
+    def test_catalog_omits_integers_outside_cross_client_exact_range(self):
+        limit = (1 << 53) - 1
+        raw = dict(self.model, contextWindow=limit + 1, maxTokens=limit,
+                   cost={'input': limit + 1, 'output': 0})
+        model = self.facade([{'models': [raw]}]).models()['models'][0]
+        self.assertNotIn('contextWindow', model)
+        self.assertEqual(limit, model['maxTokens'])
+        self.assertEqual({'output': 0}, model['declared_cost'])
+        self.assertEqual('declared', model['catalog_evidence']['price'])
+        self.assertEqual('unknown', model['catalog_evidence']['effective_cost'])
+
     def test_malformed_catalog_is_a_fixed_safe_error(self):
         for reply in ({}, {'models': 'SECRET'}, {'models': [{'apiKey': 'SECRET'}]}):
             with self.subTest(reply=reply):

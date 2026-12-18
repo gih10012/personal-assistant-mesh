@@ -21,6 +21,9 @@ from .codex import CodexError
 from .model_provider_policy import validate_provider_cost
 
 
+_MAX_SAFE_CATALOG_INT = (1 << 53) - 1
+
+
 def _identity(value):
     return (isinstance(value, str) and 0 < len(value) <= 512
             and not value.startswith('-') and not any(ord(c) < 32 for c in value))
@@ -63,7 +66,7 @@ def _model_metadata(model):
         value['reasoning'] = model['reasoning']
     for key in ('contextWindow', 'maxTokens'):
         number = model.get(key)
-        if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+        if isinstance(number, int) and not isinstance(number, bool) and 0 < number <= _MAX_SAFE_CATALOG_INT:
             value[key] = number
     if isinstance(model.get('input'), list):
         value['input'] = [kind for kind in model['input'] if kind in ('text', 'image')]
@@ -71,7 +74,8 @@ def _model_metadata(model):
         value['declared_cost'] = {key: number for key, number in model['cost'].items()
             if key in ('input', 'output', 'cacheRead', 'cacheWrite')
             and isinstance(number, (int, float)) and not isinstance(number, bool)
-            and (isinstance(number, int) or math.isfinite(number)) and number >= 0}
+            and (number <= _MAX_SAFE_CATALOG_INT if isinstance(number, int)
+                 else math.isfinite(number)) and number >= 0}
     # This is a configured candidate list, not a capability/authorization probe.
     # Keep the two declared inputs distinct from all positive runtime evidence.
     value['catalog_evidence'] = {
