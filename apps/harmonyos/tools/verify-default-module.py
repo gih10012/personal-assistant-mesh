@@ -36,12 +36,12 @@ def unique_object(pairs):
     return value
 
 
-def verify(blob):
+def verify(blob, module_name='entry'):
     document = json.loads(blob.decode('utf-8'), object_pairs_hook=unique_object, parse_constant=reject)
     app = document['app']
     module = document['module']
     if (app['bundleName'] != 'org.personalassistant.mesh'
-            or module['name'] != 'entry' or module['type'] != 'entry'
+            or module['name'] != module_name or module['type'] != 'entry'
             or not isinstance(module['abilities'], list) or not module['abilities']
             or any(not isinstance(ability, dict) for ability in module['abilities'])):
         reject()
