@@ -120,9 +120,15 @@ def verify(path, pin):
                     and distro['moduleName'] == DEFAULT_MODULE
                     and package.get('moduleName', DEFAULT_MODULE) == DEFAULT_MODULE)
             hap = stem + '.hap'
-            # A whole-pack statement needs exact outer inventory, not just a
-            # good visible HAP. Unknown ancillary members also fail closed.
-            require(set(index) == {'pack.info', hap})
+            # The commercial SDK may add its empty PAC record. Unknown
+            # ancillary members and nonempty PAC information still fail closed.
+            expected = {'pack.info', hap}
+            actual = set(index)
+            require(actual in (expected, expected | {'pac.json'}))
+            if 'pac.json' in actual:
+                pac = json.loads(read_member(archive, index['pac.json'], 4096).decode('utf-8'),
+                                 object_pairs_hook=gate.unique_object, parse_constant=gate.reject)
+                require(pac == {'dataProcess': [], 'specialAPIs': []})
             compiled = read_member(archive, index[hap], HAP_MAX)
         count = zip_index(compiled, 10000)
         with zipfile.ZipFile(io.BytesIO(compiled)) as archive:
