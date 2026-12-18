@@ -120,6 +120,18 @@ class ModelAdviceTests(unittest.TestCase):
         self.assertNotIn(str(self.path), json.dumps(reference))
         self.assertEqual('unavailable', reference['discovery_status'])
 
+    def test_held_advice_summary_preserves_frontier_priority_under_truncation(self):
+        shortlist = ['z', 'y', 'x', 'w', 'v', 'u', 't', 's', 'a']
+        original = dict(records=[dict(candidate_id=id_) for id_ in reversed(shortlist)] +
+                        [dict(candidate_id='0')], owner_scenario_frontier_candidate_ids=shortlist,
+                        recommendation=None, status='hold_original_operation', decision_sha256='fixture')
+        projected = advice_summary(original)
+        self.assertEqual(shortlist[:8], [row['candidate_id'] for row in projected['records']])
+        self.assertTrue(projected['records_truncated'])
+        self.assertIsNone(projected['recommendation'])
+        self.assertEqual('fixture', projected['decision_sha256'])
+        self.assertEqual('a', original['records'][0]['candidate_id'])
+
     def test_summary_is_bounded_and_does_not_claim_complete_hash_of_projection(self):
         output = dict(records=[dict(candidate_id=str(i)) for i in range(20)],
                       owner_scenario_frontier_candidate_ids=['19'], recommendation='19')

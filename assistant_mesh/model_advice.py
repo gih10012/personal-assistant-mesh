@@ -108,8 +108,10 @@ def advice_summary(advice):
     summary = {key: advice[key] for key in keys if key in advice}
     records = advice.get('records', [])
     shortlist = advice.get('owner_scenario_frontier_candidate_ids', [])
-    ordered = sorted(records, key=lambda row: (row['candidate_id'] not in shortlist,
-                     row['candidate_id'] != advice.get('recommendation'), row['candidate_id']))
+    rank = {identity: index for index, identity in enumerate(shortlist)}
+    ordered = sorted(records, key=lambda row: (
+        row['candidate_id'] != advice.get('recommendation'),
+        rank.get(row['candidate_id'], len(rank)), row['candidate_id']))
     summary.update(records=ordered[:8], records_total=len(records), records_truncated=len(records) > 8,
                    decision_sha256_scope=advice.get('decision_sha256_scope',
                        'complete unprojected advice; summary is not the hashed decision'))
