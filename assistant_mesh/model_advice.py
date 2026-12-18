@@ -8,7 +8,7 @@ import json
 import hashlib
 import time
 
-from .model_frontier import advise_models
+from .model_frontier import _number, _text, advise_models
 from .provider_runtime import _owner_bytes, _unique_object
 
 
@@ -17,7 +17,24 @@ REQUIREMENTS = frozenset(('max_incremental_spend_usd', 'min_intelligence_score',
     'required_capabilities', 'prefer', 'data_scope', 'operation_state'))
 
 
-def model_advice(config, requirements=None, now=None):
+def _availability_notice(evidence, now):
+    if evidence is None:
+        return 'not_observed'
+    if (not isinstance(evidence, dict) or evidence.get('verified') is not True
+            or not _text(evidence.get('evidence_ref'))
+            or not _number(evidence.get('observed_at'))
+            or not _number(evidence.get('expires_at'))
+            or evidence['observed_at'] >= evidence['expires_at']
+            or type(evidence.get('available')) is not bool):
+        return 'unusable'
+    if evidence['observed_at'] > now:
+        return 'future_observation'
+    if now >= evidence['expires_at']:
+        return 'expired'
+    return 'explicitly_unavailable' if evidence['available'] is False else 'unusable'
+
+
+def model_advice(config, requirements=None, now=None, *, _route_notices=None):
     """Read bounded owner evidence; return fixed failures without private text.
 
     ``operation_state`` is an advisory claim, not an authority observation.
@@ -68,6 +85,13 @@ def model_advice(config, requirements=None, now=None):
             advice['decision_sha256_scope'] = 'model_frontier decision only; refresh metadata excluded'
             advice['advice_sha256'] = hashlib.sha256(json.dumps(advice, ensure_ascii=False,
                 sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf8')).hexdigest()
+        if _route_notices is not None:
+            blocked = {row['candidate_id'] for row in advice['records']
+                       if 'route_not_currently_available' in row['reasons']}
+            _route_notices.extend(
+                {'candidate_id': candidate['candidate_id'],
+                 'state': _availability_notice(candidate.get('availability'), advice['observed_at'])}
+                for candidate in value['candidates'] if candidate['candidate_id'] in blocked)
         return advice
     except Exception:
         # Missing/stale/unusable evidence never blocks Shell or opens a model
@@ -106,9 +130,12 @@ def main(argv=None):
     parser.add_argument('--evidence-file')
     parser.add_argument('--refresh-dir')
     parser.add_argument('--requirements-file')
+    parser.add_argument('--route-evidence', action='store_true',
+                        help='Wrap unchanged advice with read-only route availability notices')
     args = parser.parse_args(argv)
     if args.evidence_file is None and args.refresh_dir is None:
         parser.error('one of --evidence-file or --refresh-dir is required')
+    notices = [] if args.route_evidence else None
     try:
         requirements = None
         if args.requirements_file:
@@ -119,12 +146,13 @@ def main(argv=None):
             config['model_advice_file'] = args.evidence_file
         if args.refresh_dir is not None:
             config['model_refresh_dir'] = args.refresh_dir
-        output = model_advice(config, requirements)
+        output = model_advice(config, requirements, _route_notices=notices)
     except Exception:
         output = dict(status='invalid_requirements', recommendation=None,
                       native_features_restricted=False, live_dispatch_authorized=False,
                       operation_replayed=False, automatic_fallback_started=False)
-    print(json.dumps(output, ensure_ascii=False, allow_nan=False))
+    report = output if notices is None else {'decision': output, 'route_availability': notices}
+    print(json.dumps(report, ensure_ascii=False, allow_nan=False))
     return 1 if output['status'] in ('invalid_requirements', 'evidence_unavailable_or_invalid') else 0
 
 
