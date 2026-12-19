@@ -14,8 +14,8 @@
 
 | 编号和原任务 | 负责人 | 仓库 · 基线 · 分支 / 工作树 | 开始 / 最近更新 | 状态 | 结果或验收条件 | 下一步或恢复条件 |
 |---|---|---|---|---|---|---|
-| 1219-M · PAM-007 | 本地 Codex | Mesh · 9d62f63 · `docs/amita-swarm-handoff-20261219` | 12-19 21:05 / 12-19 22:22 | 进行中，补录 | 统一接手指引、目标和 43 项任务索引 | 合入并告知 Dot，保持暂停 |
-| 1219-W · PAM-008 | 本地 Codex | Workspace · 3b0347f · `docs/swarm-workspace-20261219` | 12-19 21:02 / 12-19 22:22 | 进行中，补录 | 修正过期开发说明，标出真实宿主缺口 | 仅合入文档 |
+| 1219-M · PAM-007 | 本地 Codex | Mesh · 9d62f63 · `docs/amita-swarm-handoff-20261219` | 12-19 21:05 / 12-19 22:26 | 待合并 | [Mesh #12](https://github.com/gih10012/personal-assistant-mesh/pull/12) · `97d8021` · 任务图及登记簿链接已核对 | 核对 CI 和合并结果 |
+| 1219-W · PAM-008 | 本地 Codex | Workspace · 3b0347f · `docs/swarm-workspace-20261219` | 12-19 21:02 / 12-19 22:26 | 待合并 | [Workspace #18](https://github.com/gih10012/personal-assistant-workspace/pull/18) · `3e82d36` · 仅文档 | 核对主干回读 |
 | WS-INTEGRATE · PAM-008 | 原 Astra 协调，网内 Leader 负责产品 | Workspace · 恢复时读 main · 尚未建树 | 未开始 / 12-19 22:22 | 等本人恢复 | 登录后可按 ID 读取真实任务和获准计划、文档，失权清空 | 先核对同源入口、单项目授权和已有后端 |
 | PAM-005 · 平板 | 设备接入负责人 | Mesh · 沿用原操作 · 无新树 | 原记录 / 12-19 22:22 | 等原回执 | 独立成员可见，手机身份不变 | 有新证据再核对，禁止重新提交 |
 
