@@ -12,6 +12,9 @@ from pathlib import Path
 from . import operation_isolation as isolation
 
 _UNSPECIFIED = object()
+PHONE_WORKSPACE_WAIT = 'waiting_remote'
+PHONE_WORKSPACE_HANDOFF_TASK_KEY = 'amita.phone.workspace.task:'
+PHONE_WORKSPACE_HANDOFF_KEY = 'amita.phone.workspace.handoff:'
 
 
 class Conflict(ValueError):
@@ -20,6 +23,8 @@ class Conflict(ValueError):
 
 class Store:
     _operation_isolation_version = 1
+    _phone_workspace_wait_version = 1
+    _phone_screen_probe_wait_version = 1
 
     def __init__(self, path, clock=time.time, recover_inflight=True, notification_policy=None, node_id=None):
         # Only this extra managed notification route is configured here.
@@ -196,24 +201,30 @@ class Store:
         if not isinstance(capabilities, list) or not all(isinstance(x, str) for x in capabilities):
             raise ValueError('invalid_capabilities')
         with self.transaction() as db:
-            db.execute('INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?)',
-                       (node, json.dumps(capabilities), float(score), self.clock(), json.dumps(details or {})))
-            leader = db.execute('SELECT * FROM leader').fetchone()
-            if leader['node'] == node and leader['deadline'] > self.clock():
-                db.execute('UPDATE leader SET deadline=?', (self.clock() + 90,))
-            return dict(db.execute('SELECT * FROM leader').fetchone())
+            return self._heartbeat_in_db(db, node, capabilities, score, details)
+
+    def _heartbeat_in_db(self, db, node, capabilities, score=0, details=None):
+        db.execute('INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?)',
+                   (node, json.dumps(capabilities), float(score), self.clock(), json.dumps(details or {})))
+        leader = db.execute('SELECT * FROM leader').fetchone()
+        if leader['node'] == node and leader['deadline'] > self.clock():
+            db.execute('UPDATE leader SET deadline=?', (self.clock() + 90,))
+        return dict(db.execute('SELECT * FROM leader').fetchone())
 
     def elect(self):
         with self.transaction() as db:
-            now = self.clock()
-            current = dict(db.execute('SELECT * FROM leader').fetchone())
-            if current['deadline'] > now:
-                return current
-            nodes = db.execute('SELECT * FROM nodes WHERE seen>? ORDER BY score DESC,id', (now - 60,)).fetchall()
-            candidates = [n for n in nodes if 'leader' in json.loads(n['capabilities'])]
-            node = candidates[0]['id'] if candidates else None
-            db.execute('UPDATE leader SET node=?,epoch=epoch+1,deadline=?', (node, now + 90 if node else 0))
-            return dict(db.execute('SELECT * FROM leader').fetchone())
+            return self._elect_in_db(db)
+
+    def _elect_in_db(self, db):
+        now = self.clock()
+        current = dict(db.execute('SELECT * FROM leader').fetchone())
+        if current['deadline'] > now:
+            return current
+        nodes = db.execute('SELECT * FROM nodes WHERE seen>? ORDER BY score DESC,id', (now - 60,)).fetchall()
+        candidates = [n for n in nodes if 'leader' in json.loads(n['capabilities'])]
+        node = candidates[0]['id'] if candidates else None
+        db.execute('UPDATE leader SET node=?,epoch=epoch+1,deadline=?', (node, now + 90 if node else 0))
+        return dict(db.execute('SELECT * FROM leader').fetchone())
 
     def create_task(self, text, required=None, parent_id=None, task_id=None, context=None):
         with self.transaction() as db:
@@ -225,6 +236,10 @@ class Store:
         Internal composition only: identity/permissions belong to the caller.
         Do not open a nested transaction or commit this connection here.
         """
+        return self._insert_task_in_db(db, text, required, parent_id, task_id, context, clock=self.clock)
+
+    @staticmethod
+    def _task_content(text, required, context):
         if not isinstance(text, str) or not text.strip() or len(text.encode('utf8')) > 65536:
             raise ValueError('invalid_task_input')
         required = required or ['leader']
@@ -241,6 +256,11 @@ class Store:
             if not objective or len(objective) > 4000:
                 raise ValueError('invalid_goal_objective')
             context.setdefault('goal', {'objective': objective, 'status': 'active'})
+        return required, context
+
+    @classmethod
+    def _insert_task_in_db(cls, db, text, required, parent_id, task_id, context, *, clock):
+        required, context = cls._task_content(text, required, context)
         task_id = task_id or uuid.uuid4().hex
         previous = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
         if previous:
@@ -250,9 +270,9 @@ class Store:
             return task_id
         if parent_id and not db.execute('SELECT 1 FROM tasks WHERE id=?', (parent_id,)).fetchone():
             raise ValueError('parent_not_found')
-        scope = self.session_scope(context)
+        scope = cls.session_scope(context)
         db.execute('INSERT INTO tasks(id,parent_id,input,required,status,created,context,scope) VALUES(?,?,?,?,?,?,?,?)',
-                   (task_id, parent_id, text, json.dumps(required), 'pending', self.clock(), json.dumps(context), scope))
+                   (task_id, parent_id, text, json.dumps(required), 'pending', clock(), json.dumps(context), scope))
         return task_id
 
     def ingest(self, messages, cursor, owner, bot):
@@ -540,6 +560,12 @@ class Store:
             # Coordination state cannot prove that native work settled.
             # Only an explicit worker checkpoint after runtime teardown can
             # clear this guard; waiting for children is not such evidence.
+        handoff = getattr(self, '_phone_workspace_handoff', None)
+        if status == 'completed' and handoff and handoff.park_finished_worker(db, row, next_checkpoint, now):
+            return {'ok': True}
+        probe = getattr(self, '_phone_screen_probe', None)
+        if status == 'completed' and probe and probe.handoff.park_finished_worker(db, row, next_checkpoint, now):
+            return {'ok': True}
         hook = getattr(self, '_conversation_final_in_db', None)
         if hook is not None:
             hook(db, row, node, epoch, checkpoint, result, status)
@@ -796,6 +822,32 @@ class Store:
             return receipt
 
     def _control_task(self, db, task_id, command):
+        return self._control_task_in_db(db, task_id, command, self.clock)
+
+    @staticmethod
+    def _phone_workspace_handoff_operation(db, task_id):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phone_workspace_handoffs'").fetchone():
+            row = db.execute('SELECT operation_id FROM phone_workspace_handoffs WHERE task_id=? AND active=1 LIMIT 1', (task_id,)).fetchone()
+            if row is not None:
+                return row['operation_id']
+        return Store._meta(db, PHONE_WORKSPACE_HANDOFF_TASK_KEY + task_id)
+
+    @staticmethod
+    def _phone_screen_probe_handoff_operation(db, task_id):
+        # The existing replicated request JSON is the durable source of truth;
+        # no process-local index or renewed worker lease owns this wait.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phone_screen_probes'").fetchone():
+            row = db.execute('''SELECT operation_id FROM phone_screen_probes
+                WHERE json_extract(request,'$.mode')='durable'
+                AND json_extract(request,'$.task_id')=?
+                AND json_extract(request,'$.cancelled_at') IS NULL
+                AND json_extract(request,'$.settled_at') IS NULL LIMIT 1''', (task_id,)).fetchone()
+            if row is not None:
+                return row['operation_id']
+        return None
+
+    @staticmethod
+    def _control_task_in_db(db, task_id, command, clock):
         """One control transition for owner chat and operator API.
 
         Pausing fences ledger mutations immediately; the worker stops its native
@@ -819,12 +871,19 @@ class Store:
             # or skip an already active dependency/wake interval.
             return {'id': task_id, 'status': row['status']}
         status, deadline = 'pending', None
-        if row['status'] == 'paused' and row['paused_status'] == 'waiting_children':
+        if ((Store._phone_workspace_handoff_operation(db, task_id) is not None
+                or Store._phone_screen_probe_handoff_operation(db, task_id) is not None)
+                and (row['status'] == PHONE_WORKSPACE_WAIT
+                     or row['status'] == 'paused' and row['paused_status'] == PHONE_WORKSPACE_WAIT)):
+            if row['status'] == PHONE_WORKSPACE_WAIT:
+                return {'id': task_id, 'status': PHONE_WORKSPACE_WAIT}
+            status = PHONE_WORKSPACE_WAIT
+        elif row['status'] == 'paused' and row['paused_status'] == 'waiting_children':
             active = db.execute("SELECT 1 FROM tasks WHERE parent_id=? AND status NOT IN ('completed','failed','needs_review') LIMIT 1", (task_id,)).fetchone()
             if active:
                 status = 'waiting_children'
         elif row['status'] == 'paused' and row['paused_status'] == 'continuing':
-            if row['paused_deadline'] and row['paused_deadline'] > self.clock():
+            if row['paused_deadline'] and row['paused_deadline'] > clock():
                 status, deadline = 'continuing', row['paused_deadline']
         db.execute('UPDATE tasks SET status=?,node=NULL,epoch=epoch+1,deadline=?,paused_status=NULL,paused_deadline=NULL WHERE id=?', (status, deadline, task_id))
         return {'id': task_id, 'status': status}

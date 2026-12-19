@@ -9,33 +9,23 @@ import { NodeCredential, NodeCredentialStore } from '../security/NodeCredentialS
 import { CHAT_CHUNK_BYTES, CHAT_MAX_FILE_BYTES, CHAT_MAX_FILES, CHAT_MAX_LOCAL_MESSAGES, CHAT_MAX_TEXT_BYTES,
   ChatApproval, ChatAttachment, ChatEvents, ChatJournal, ChatPending, ChatView, chatRows, mergeChatEvents } from './ChatState';
 import { PhoneChatStore } from './PhoneChatStore';
+import { ChatRequest, PhoneChatOutbox } from './PhoneChatOutbox';
 
 const PROBE_COUNT: number = 3;
 const PROBE_BUDGET_MS: number = 10000;
 const SHARED_RECHECK_MS: number = 10000;
 
-interface ChatRequest { session_id: string; }
 interface AttachmentRequest extends ChatRequest { attachment_id: string; offset: number; }
 interface DecisionRequest extends ChatRequest { interaction_id: string; decision: string; }
 interface OwnerPushRequest extends ChatRequest { token: string; }
 interface OwnerPushReply { format: string; enabled: boolean; bound: boolean; }
 interface EventsRequest extends ChatRequest { after: number; limit: number; }
-interface MessageRequest extends ChatRequest {
-  event_id: string;
-  created_at_ms: number;
-  text: string;
-  attachment_ids: string[];
-  branch_id?: string;
-}
-interface UploadRequest extends AttachmentRequest { name: string; mime: string; total: number; base64: string; }
-
 interface ChatAvailability { mode: string; available: boolean; }
-interface ChatMessageReceipt { event_id: string; task_id: string; mode: string; }
 interface ChatDecisionReceipt { interaction_id: string; decision: string; }
-interface ChatUploadReceipt { attachment_id: string; next_offset: number; complete: boolean; }
 interface ChatDownloadChunk { attachment_id: string; base64: string; next_offset: number; total: number; }
 
 export class PhoneChatClient {
+  private context: common.UIAbilityContext;
   private store: PhoneChatStore;
   private journal: ChatJournal;
   private config: () => WorkConfig | null;
@@ -55,10 +45,10 @@ export class PhoneChatClient {
   private nextSync: number = 0;
   private nextPush: number = 0;
   private pushBusy: boolean = false;
-  private uploadOffsets: Map<string, number> = new Map();
 
   constructor(context: common.UIAbilityContext, nodeId: string, config: () => WorkConfig | null,
     notify: (view: ChatView) => void) {
+    this.context = context;
     this.store = new PhoneChatStore(context);
     this.journal = this.store.load(nodeId);
     this.config = config;
@@ -182,7 +172,6 @@ export class PhoneChatClient {
       await this.syncEvents(expected);
       const pending: ChatPending | undefined = this.journal.queue.find((event: ChatPending): boolean => event.accepted !== true);
       if (pending !== undefined) {
-        for (const attachment of pending.attachments) { await this.upload(attachment, expected); }
         await this.send(pending, expected);
         await this.syncEvents(expected);
       }
@@ -264,7 +253,7 @@ export class PhoneChatClient {
     this.assertForeground(expected);
     if (this.journal.branch_id === '') {
       const next: ChatJournal = this.copyJournal();
-      next.branch_id = 'phone-branch-' + util.generateRandomUUID();
+      next.branch_id = 'phone-branch-' + this.journal.node_id;
       this.save(next);
     }
     this.mode = 'independent';
@@ -285,47 +274,18 @@ export class PhoneChatClient {
   }
 
   private async send(event: ChatPending, expected: number): Promise<void> {
-    // Pin the first attempted route before POST. Reconciliation through the
-    // original event ID takes precedence over any subsequent mode change.
-    if (event.branch_id === undefined) {
-      const next: ChatJournal = this.copyJournal();
-      const original: ChatPending = next.queue.find((item: ChatPending): boolean => item.event_id === event.event_id) as ChatPending;
-      original.branch_id = this.mode === 'independent' ? this.journal.branch_id : '';
-      this.save(next);
-      event = original;
-    }
-    const attachmentIds: string[] = event.attachments.map((attachment: ChatAttachment): string => attachment.attachment_id);
-    const payload: MessageRequest = { session_id: this.sessionId(), event_id: event.event_id,
-      created_at_ms: event.created_at_ms, text: event.text, attachment_ids: attachmentIds };
-    if (event.branch_id) { payload.branch_id = event.branch_id; }
-    const raw: string = await this.exchange('mesh_chat_send', payload, 8000, expected);
-    const receipt: ChatMessageReceipt = JSON.parse(raw) as ChatMessageReceipt;
-    if (receipt.event_id !== event.event_id || typeof receipt.task_id !== 'string' || receipt.task_id.length === 0) {
-      throw new Error('chat_send_unconfirmed');
-    }
+    const outbox = await PhoneChatOutbox.open(this.context, this.store);
+    try {
+      await outbox.deliver(this.journal.node_id, this.sessionId(), event,
+        async (): Promise<string> => this.mode === 'independent' ? this.journal.branch_id : '',
+        (action: string, args: ChatRequest, timeout: number): Promise<string> => this.exchange(action, args, timeout, expected));
+    } finally { await outbox.close(); }
+    this.assertForeground(expected);
     const next: ChatJournal = this.copyJournal();
     const original: ChatPending | undefined = next.queue.find((item: ChatPending): boolean => item.event_id === event.event_id);
     if (original !== undefined) {
       original.accepted = true;
       this.save(next);
-    }
-  }
-
-  private async upload(attachment: ChatAttachment, expected: number): Promise<void> {
-    let offset: number = this.uploadOffsets.get(attachment.attachment_id) || 0;
-    while (offset < attachment.bytes) {
-      const size: number = Math.min(CHAT_CHUNK_BYTES, attachment.bytes - offset);
-      const bytes: Uint8Array = this.store.readAttachment(attachment, offset, size);
-      const payload: UploadRequest = { session_id: this.sessionId(), attachment_id: attachment.attachment_id,
-        name: attachment.name, mime: attachment.mime, offset: offset, total: attachment.bytes,
-        base64: this.base64.encodeToStringSync(bytes) };
-      const raw: string = await this.exchange('mesh_chat_upload', payload, 8000, expected);
-      const receipt: ChatUploadReceipt = JSON.parse(raw) as ChatUploadReceipt;
-      if (receipt.attachment_id !== attachment.attachment_id || !Number.isSafeInteger(receipt.next_offset) ||
-          receipt.next_offset < offset + size || receipt.next_offset > attachment.bytes ||
-          receipt.complete !== (receipt.next_offset === attachment.bytes)) { throw new Error('chat_upload_unconfirmed'); }
-      offset = receipt.next_offset;
-      this.uploadOffsets.set(attachment.attachment_id, offset);
     }
   }
 

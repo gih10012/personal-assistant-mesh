@@ -89,3 +89,13 @@ class OwnerPhonePushTest(unittest.TestCase):
             self.assertEqual('https://push-api.cloud.huawei.com/v3/123456/messages:send', req.full_url)
             self.assertEqual('0', req.get_header('Push-type'))
             self.assertEqual({'token': ['only-phone']}, json.loads(req.data)['target'])
+            self.assertEqual('MARKETING', json.loads(req.data)['payload']['notification']['category'])
+
+    def test_http_success_with_invalid_notification_is_not_acceptance(self):
+        with patch('assistant_mesh.phone_push.build_opener') as server:
+            for code, expected in [('80100003', 'rejected'), ('89999999', 'unknown')]:
+                response = io.BytesIO(json.dumps({'code': code, 'msg': 'private detail'}).encode())
+                response.code = 200
+                server.return_value.open.return_value = response
+                self.assertEqual((expected, {'http_status': 200, 'provider_code': code}),
+                                 send_alert('123456', 'jwt', 'only-phone', 'notice', False))

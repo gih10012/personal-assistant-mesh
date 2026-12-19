@@ -99,6 +99,8 @@ def activate_ledger(plan, source, target, source_key, target_key, replica, templ
     if (digest(dependencies) != committed['external_dependencies_manifest_sha256']
             or digest(retained_effects) != committed['retained_effects_sha256']):
         raise ValueError('business_writer_external_evidence_changed')
+    from .business_writer_inventory import validate_binding_documents
+    validate_binding_documents(dependencies, retained_effects, proposal)
     path = ledger_path(directory, proposal)
     _validate_destination(path)
     checkpoint = source['body']['evidence']['checkpoint']
@@ -126,15 +128,19 @@ def activate_ledger(plan, source, target, source_key, target_key, replica, templ
     return dict(proof, database=str(path))
 
 
+def _inspect_activation(db, path, *, historical=False):
+    if not historical and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (SEAL_STATE,)).fetchone():
+        raise ValueError('business_writer_sealed')
+    row = db.execute('SELECT proof FROM ' + ACTIVATION + ' WHERE singleton=1').fetchone()
+    if row is None:
+        raise ValueError('business_writer_activation_proof_missing')
+    return dict(json.loads(row['proof']), database=str(path))
+
+
 def inspect_activation(path):
     path = Path(path).absolute()
     with _read_snapshot(path) as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (SEAL_STATE,)).fetchone():
-            raise ValueError('business_writer_sealed')
-        row = db.execute('SELECT proof FROM ' + ACTIVATION + ' WHERE singleton=1').fetchone()
-        if row is None:
-            raise ValueError('business_writer_activation_proof_missing')
-        return dict(json.loads(row['proof']), database=str(path))
+        return _inspect_activation(db, path)
 
 
 class ActivatedLedger(Store):
@@ -144,6 +150,24 @@ class ActivatedLedger(Store):
         if inspect_activation(path) != proof:
             raise ValueError('business_writer_activation_proof_conflict')
         super().__init__(path, recover_inflight=False)
+
+    @staticmethod
+    def commit_reserved_task_pause(activation, transfer, reservation, task_id, *, local_holder,
+                                   voters, command_member, owner_token_file, timeout=15, original_source=None):
+        """Apply the reserved task pause without running the normal Store constructor."""
+        from .business_writer_commit import commit_task_pause
+        return commit_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder,
+                                 voters=voters, command_member=command_member,
+                                 owner_token_file=owner_token_file, timeout=timeout, original_source=original_source)
+
+    @staticmethod
+    def prevent_reserved_task_pause(activation, transfer, reservation, task_id, *, local_holder, original_source,
+                                    voters, command_member, owner_token_file, timeout=15):
+        """Write terminal nonexecution evidence on the original activated source."""
+        from .business_writer_commit import prevent_task_pause
+        return prevent_task_pause(activation, transfer, reservation, task_id, local_holder=local_holder,
+                                  original_source=original_source, voters=voters, command_member=command_member,
+                                  owner_token_file=owner_token_file, timeout=timeout)
 
 
 hook_store_type(ActivatedLedger)

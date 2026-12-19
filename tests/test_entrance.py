@@ -1,5 +1,6 @@
 """New entrance on exact incumbent 3198 Store, real SQLite, synthetic IO only."""
 import base64
+from contextlib import nullcontext
 import gzip
 import hashlib
 import importlib.util
@@ -92,6 +93,32 @@ class EntranceTests(unittest.TestCase):
         self.assertEqual(before, self.rows('tasks')[0])
         self.assertEqual([], self.rows('outbox'))
 
+    def test_native_resume_gets_the_current_message_without_the_role_or_ledger_dump(self):
+        self.receive(self.message(text='只看这条新消息'))
+        task = self.store.claim('entry')
+        original = task['input']
+        task['memories'] = [{'text': '旧记忆不应作为新输入'}]
+        task['children'] = [{'result': '旧任务不应作为新输入'}]
+        task['sessions'] = {'codex': {'harness': 'codex', 'node': 'entry',
+                            'state': {'thread_id': THREAD, 'codex_auth_home': '/private/auth'}}}
+        cfg = {'node_id': 'entry', 'entrance': POLICY, 'capabilities': [self.policy['capability']],
+               'codex': {'auth_home': '/private/auth', 'strict_auth_home': True,
+                         'workspace': str(self.root), 'model': 'gpt-6-luna'}}
+        client = mock.Mock()
+        client.request.side_effect = lambda route, _body: {'task': task} if route == '/v1/claim' else {'ok': True}
+        worker = EntranceWorker(cfg, client=client)
+        worker.harness = 'codex'
+        agent = mock.Mock(auth_home='/private/auth', managed=None, native_lifecycle=None)
+        agent.start.return_value = {'thread_id': THREAD, 'turn_id': 'original-next-turn'}
+        agent.goal.return_value = None
+        agent.finish.return_value = 'synthetic reply'
+        with mock.patch.object(worker, 'open_backend', return_value=nullcontext(agent)), \
+                mock.patch.object(worker, 'tick'), mock.patch('assistant_mesh.sessions.save'):
+            self.assertTrue(worker.run_once())
+        agent.start.assert_called_once_with('[微信 · 原始时间 2026-10-16T22:50:00.000Z]\n只看这条新消息',
+                                            task['sessions']['codex']['state'])
+        self.assertEqual(original, task['input'])
+
     def test_duplicate_original_input_and_old_outbox_are_never_backfilled_or_recovered(self):
         identity = self.receive()
         self.store.enqueue('old-unknown', 'original text')
@@ -145,6 +172,28 @@ class EntranceTests(unittest.TestCase):
             'observed_latest_message_id': newer}, identity='current-reply')
         self.assertEqual(1, len(self.rows('outbox')))
 
+    def test_previous_day_backlog_is_history_when_todays_input_arrives(self):
+        today = dict(self.message('today', '看今天的新问题'), create_time_ms=int(self.now * 1000))
+        old = dict(self.message('yesterday', '昨天的问题'), create_time_ms=str(int(self.now * 1000) - 86400000))
+        self.store.ingest([today, old, old], 'original-cursor', 'owner', 'bot')
+        self.assertEqual({message_identity(today), message_identity(old)}, {row['id'] for row in self.rows('inbox')})
+        self.assertEqual(['entrance-' + message_identity(today)], [row['id'] for row in self.rows('tasks')])
+        archived = next(row for row in self.rows('entrance_events') if row['event_id'] == message_identity(old))
+        self.assertEqual('history', archived['kind'])
+        self.assertIsNone(archived['task_id'])
+        meta = json.loads(archived['metadata'])
+        self.assertEqual(old['create_time_ms'], meta['original_time']['raw'])
+        self.assertEqual([], self.rows('outbox'))
+        history = self.action(self.store.claim('entry'), 'history', {})
+        self.assertEqual(message_identity(today), history['latest_inbound_event_id'])
+
+    def test_late_same_day_input_keeps_platform_message_order(self):
+        later = self.receive(dict(self.message('later'), create_time_ms=int(self.now * 1000)))
+        self.receive(dict(self.message('earlier'), create_time_ms=int(self.now * 1000) - 1000))
+        self.assertEqual(2, len(self.rows('tasks')))
+        with self.store.transaction() as db:
+            self.assertEqual(later, self.store._entrance_current(db)['latest_inbound_event_id'])
+
     def test_handoff_is_explicit_same_original_id_verified_pending_not_execution(self):
         event_id = self.receive()
         task = self.store.claim('entry')
@@ -172,9 +221,40 @@ class EntranceTests(unittest.TestCase):
         self.action(notice, 'silent', {'reason': 'old result is unrelated to the new greeting'})
         self.finish(notice)
         self.assertEqual(1, len(self.rows('entrance_events')))
+
+    def test_handoff_keeps_the_project_and_validated_rating_under_original_identity(self):
+        original = self.receive()
+        task = self.store.claim('entry')
+        rating = dict(difficulty='D3', risk='medium', priority=5, rationale='Multi-stage deployment',
+                      route_id='advanced-persistent')
+        request = dict(input='finish the deployment', project_id='workspace', governance=rating)
+        for value in (dict(request, governance=dict(rating, priority=True)),
+                      dict(request, session_scope='legacy'), dict(request, project_id='\n')):
+            with self.assertRaises(ValueError):
+                self.action(task, 'handoff', value)
+        self.assertEqual(1, len(self.rows('tasks')))
+        accepted = self.action(task, 'handoff', request)
+        self.assertEqual(original, accepted['handoff']['id'])
+        self.assertEqual(accepted, self.action(task, 'handoff', request))
+        claimed = self.store.claim('leader')
+        self.assertEqual('workspace', claimed['context']['project_id'])
+        self.assertEqual(rating, claimed['context']['governance'])
         self.assertEqual([], self.rows('outbox'))
         self.store.enqueue('authorized-direct', 'Leader direct owner communication')
         self.assertEqual('authorized-direct', self.rows('outbox')[0]['id'])
+
+    def test_explicit_media_goes_to_channel_once_without_internal_notice(self):
+        store_class = entrance_store_class(Store, POLICY, self.media)
+        store = store_class(self.root / 'current.sqlite', clock=lambda: self.now)
+        items = [{'type': 2, 'image_item': {'media': {'aes_key': 'fixture-only'}}}]
+        for _ in range(2):
+            self.assertEqual('explicit-image', store.enqueue_media('explicit-image', items))
+        self.assertEqual('pending', store.send_status('explicit-image')['status'])
+        with store.transaction() as db:
+            self.assertEqual(1, db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM entrance_events').fetchone()[0])
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM tasks').fetchone()[0])
+        self.assertEqual(items, json.loads(store.next_send()['media_items']))
 
     def test_media_materializes_shared_adapter_bytes_without_exposing_raw_reference(self):
         identity = self.receive(self.message('image', items=[{'type': 2, 'image_item': {

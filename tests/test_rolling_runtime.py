@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from assistant_mesh.rolling_runtime import (LinuxProcess, RuntimeStore, Supervisor, request,
                                             read_status, validate_spec)
@@ -99,6 +100,36 @@ class RollingRuntimeStoreTests(unittest.TestCase):
         self.store.activate('rollback-original', old[0])
         self.assertTrue(self.call(old, 'admit', {'claim': 'accepted'})['admitted'])
 
+    def test_unknown_claim_resolution_keeps_original_receipt_and_owner_drain(self):
+        runner = self.runner('original')
+        self.store.activate('activate-original', runner[0])
+        claim = 'c1-1796903000-' + 'a' * 32
+        self.assertTrue(self.call(runner, 'admit', {'claim': claim})['admitted'])
+        self.store.drain('owner-drain', runner[0])
+        self.call(runner, 'unknown')
+        receipt = {'claim_id': claim, 'task_id': 'original-task', 'task_epoch': 7, 'recorded_at': 1796903000}
+        payload = {'claim': claim, 'phase': 'assignment_fenced', 'receipt': receipt}
+        with self.assertRaisesRegex(ValueError, 'reconciliation_invalid'):
+            self.call(runner, 'claim_reconciled', dict(payload, phase='empty'))
+        self.assertEqual(claim, self.call(runner, 'claim_reconciled', payload)['claim_reconciled'])
+        self.assertFalse(self.call(runner, 'claim_reconciled', payload)['busy'])
+        self.assertEqual('stopped', self.call(runner, 'quiescent')['state'])
+        with self.store.transaction() as db:
+            record = db.execute("SELECT request FROM operations WHERE kind='claim_reconciliation'").fetchone()
+        self.assertEqual(dict(payload, runner=runner[0]), json.loads(record['request']))
+
+    def test_closed_admission_releases_wait_and_records_historical_assignment_as_unknown(self):
+        runner = self.runner('original')
+        self.store.activate('activate-original', runner[0])
+        claim = 'c1-1796903000-' + 'b' * 32
+        self.call(runner, 'admit', {'claim': claim})
+        self.call(runner, 'unknown')
+        payload = {'claim': claim, 'phase': 'admission_closed',
+                   'receipt': {'claim_id': claim, 'task_id': None, 'task_epoch': 0, 'recorded_at': 1796903121}}
+        self.assertEqual('unknown', self.call(runner, 'claim_reconciled', payload)['historical_assignment'])
+        self.assertEqual('unknown', self.call(runner, 'claim_reconciled', payload)['historical_assignment'])
+        self.assertTrue(self.call(runner, 'admit', {'claim': 'next-original'})['admitted'])
+
     def test_only_idle_current_owner_is_readmitted_after_cooperative_reconnect(self):
         owner = self.runner('owner', autorestart=True)
         self.store.activate('activate-owner', owner[0])
@@ -115,6 +146,8 @@ class RollingRuntimeStoreTests(unittest.TestCase):
             ("UPDATE runners SET heartbeat=0 WHERE id=?", (owner[0],)),
             ("UPDATE runners SET birth=NULL WHERE id=?", (owner[0],)),
             ("UPDATE runners SET state='standby' WHERE id=?", (other[0],)),
+            ("UPDATE runners SET state='standby',note='rollback_standby',work=? WHERE id=?",
+             (json.dumps({'phase': 'unknown'}), other[0])),
             ("UPDATE runners SET state='active' WHERE id=?", (other[0],)),
             ("UPDATE runners SET state='retained',pid=NULL,birth=NULL WHERE id=?", (other[0],)),
             ("UPDATE runners SET state='queued' WHERE id=?", (other[0],)),
@@ -124,17 +157,43 @@ class RollingRuntimeStoreTests(unittest.TestCase):
             with self.subTest(sql=sql), self.store.transaction() as db:
                 db.execute("UPDATE runners SET state='standby',work=NULL,note='rollback_standby',heartbeat=?,birth=? WHERE id=?",
                            (time.time(), LinuxProcess.identity(os.getpid()), owner[0]))
-                db.execute("UPDATE runners SET state='stopped' WHERE id=?", (other[0],))
+                db.execute("UPDATE runners SET state='stopped',note=NULL,work=NULL WHERE id=?", (other[0],))
                 db.execute('UPDATE recovery SET enabled=1')
                 db.execute(sql, args)
                 supervisor._recover(db, time.time())
                 self.assertEqual('standby', self.store._runner(db, owner[0])['state'])
         with self.store.transaction() as db:
             db.execute('UPDATE recovery SET enabled=1')
+            db.execute("UPDATE runners SET state='standby',note='rollback_standby' WHERE id=?", (other[0],))
             supervisor._recover(db, time.time())
             self.assertEqual('active', self.store._runner(db, owner[0])['state'])
+            self.assertEqual('standby', self.store._runner(db, other[0])['state'])
             self.assertEqual(2, db.execute('SELECT COUNT(*) FROM runners').fetchone()[0])
         self.assertTrue(self.call(owner, 'admit', {'claim': 'first-after-reconnect'})['admitted'])
+
+    def test_reconnected_idle_owner_preserves_fenced_old_claims(self):
+        owner = self.runner('active', autorestart=True)
+        self.store.activate('activate', owner[0])
+        old = self.runner('retained')
+        supervisor = Supervisor(self.temporary.name)
+        with self.store.transaction() as db:
+            db.execute("UPDATE runners SET state='standby',note='rollback_standby' WHERE id=?", (owner[0],))
+            for work in ({'phase': 'unknown', 'task': {'id': 't', 'epoch': 1}},
+                         {'phase': 'claiming', 'claim': 'a' * 32},
+                         {'phase': 'unknown', 'claim': 'invalid'}):
+                db.execute("UPDATE runners SET state='retained',note='heartbeat_stale_process_retained',work=? WHERE id=?",
+                           (json.dumps(work), old[0]))
+                supervisor._recover(db, time.time())
+                self.assertEqual('standby', self.store._runner(db, owner[0])['state'])
+            for claim in ('a' * 32, 'c1-1796903000-' + 'b' * 32):
+                work = json.dumps({'phase': 'unknown', 'claim': claim})
+                db.execute("UPDATE runners SET state='standby',note='rollback_standby' WHERE id=?", (owner[0],))
+                db.execute('UPDATE runners SET work=? WHERE id=?', (work, old[0]))
+                supervisor._recover(db, time.time())
+                self.assertEqual('active', self.store._runner(db, owner[0])['state'])
+                self.assertEqual(work, self.store._runner(db, old[0])['work'])
+        self.assertFalse(self.call(old, 'admit', {'claim': 'new'})['admitted'])
+        self.assertTrue(self.call(owner, 'admit', {'claim': 'next'})['admitted'])
 
     def test_automatic_recovery_transfers_owner_before_clearing_pending(self):
         old = self.runner('source', autorestart=True)
@@ -170,6 +229,9 @@ class _Session:
             return {'admitted': True}
         if action == 'checkpoint' or (action == 'bind' and body['task'] is None):
             self.busy = False
+        if action == 'claim_reconciled':
+            self.busy = False
+            return {'claim_reconciled': body['claim'], 'state': 'active', 'busy': False}
         return {'state': 'active', 'busy': self.busy}
 
 
@@ -264,21 +326,24 @@ class RollingWorkerBoundaryTests(unittest.TestCase):
         self.assertTrue(gate.unknown)
         self.assertFalse(any(action == 'checkpoint' for action, _ in session.actions))
 
-    def test_lost_claim_reads_the_original_id_and_only_releases_proven_empty_poll(self):
+    def test_lost_claim_reads_the_original_id_until_empty_or_fenced(self):
         from assistant_mesh.worker_claim_receipts import CLAIM, FORMAT, RECEIPT
 
         class Authority:
             def __init__(self, assigned):
                 self.assigned, self.calls = assigned, []
+                self.phase = 'unconfirmed' if assigned else 'empty'
 
             def request(self, route, body):
                 self.calls.append((route, body['claim_id']))
                 if route == CLAIM:
                     raise OSError('lost original response')
-                return {'format': FORMAT, 'replayed': True, 'task': None,
+                self.asserted_read = body['reconcile']
+                return {'format': FORMAT, 'replayed': True, 'task': None, 'claim_id': body['claim_id'],
+                        'phase': self.phase,
                         'receipt': {'claim_id': body['claim_id'],
                                     'task_id': 'original' if self.assigned else None,
-                                    'task_epoch': 1 if self.assigned else None}}
+                                    'task_epoch': 1 if self.assigned else None, 'recorded_at': 1796903000}}
 
         for assigned in (False, True):
             session, authority = _Session(), Authority(assigned)
@@ -290,6 +355,46 @@ class RollingWorkerBoundaryTests(unittest.TestCase):
             self.assertEqual(assigned, gate.unknown)
             self.assertIsNone(gate.task)
             self.assertEqual(assigned, session.busy)
+            self.assertTrue(authority.asserted_read)
+            if assigned:
+                authority.phase = 'assignment_fenced'
+                gate.next_claim_read = 0
+                gate.reconcile_claim()
+                self.assertEqual([(CLAIM, identity), (RECEIPT, identity), (RECEIPT, identity)], authority.calls)
+                self.assertFalse(gate.unknown)
+                self.assertFalse(session.busy)
+                self.assertIsNone(gate.task)
+
+    def test_worker_closes_expired_absent_claim_without_resubmitting_it(self):
+        from assistant_mesh.worker_claim_receipts import CLAIM, CLOSE, FORMAT, NEW_ID_WINDOW, RECEIPT
+
+        calls = []
+
+        def request(route, body):
+            claim = body['claim_id']
+            calls.append((route, claim))
+            if route == CLAIM:
+                raise OSError('disconnected before acknowledgement')
+            closed = route == CLOSE
+            return {'format': FORMAT, 'claim_id': claim, 'task': None, 'replayed': closed,
+                    'phase': 'admission_closed' if closed else 'unconfirmed',
+                    'receipt': {'claim_id': claim, 'task_id': None, 'task_epoch': 0,
+                                'recorded_at': 1796904000} if closed else None}
+
+        session = _Session()
+        gate = ClaimGate(type('Authority', (), {'request': staticmethod(request)})(), session, durable_claims=True)
+        issued = 1796903000
+        with patch('assistant_mesh.rolling_worker.time.time', return_value=issued), self.assertRaises(OSError):
+            gate.request('/v1/claim', {})
+        claim = calls[0][1]
+        self.assertEqual([(CLAIM, claim), (RECEIPT, claim)], calls)
+        self.assertTrue(gate.unknown)
+        gate.next_claim_read = 0
+        with patch('assistant_mesh.rolling_worker.time.time', return_value=issued + NEW_ID_WINDOW + 1):
+            gate.reconcile_claim()
+        self.assertEqual([(CLAIM, claim), (RECEIPT, claim), (RECEIPT, claim), (CLOSE, claim)], calls)
+        self.assertFalse(gate.unknown)
+        self.assertIsNone(gate.task)
 
     def test_lost_safe_control_checkpoint_ack_only_retries_same_local_metadata(self):
         session, authority = _Session(), _Authority(self.task())
@@ -334,6 +439,35 @@ class Worker:
     def run_once(self):
         self.client.request('/v1/claim',{})
 run_worker(Worker)
+'''
+
+QUIESCENT_TIMEOUT_CHILD = r'''
+import sys
+from assistant_mesh import rolling_worker
+
+original_request = rolling_worker.request
+commit_before_timeout = sys.argv[2] == 'committed'
+quiescent_attempts = 0
+observed_after_timeout = False
+
+def drop_quiescent_reply(socket_path, action, body, runner, token):
+    global quiescent_attempts, observed_after_timeout
+    args = (socket_path, action, body, runner, token)
+    if action == 'quiescent':
+        quiescent_attempts += 1
+        if quiescent_attempts == 1:
+            if commit_before_timeout:
+                original_request(*args)
+            raise TimeoutError('isolated quiescent reply timeout')
+        assert observed_after_timeout and not commit_before_timeout
+    result = original_request(*args)
+    if action == 'heartbeat' and quiescent_attempts:
+        observed_after_timeout = True
+    return result
+
+rolling_worker.request = drop_quiescent_reply
+''' + CHILD + r'''
+Path(sys.argv[3]).write_text(str(quiescent_attempts))
 '''
 
 
@@ -401,7 +535,9 @@ class RollingRuntimeProcessTests(unittest.TestCase):
         return request(self.socket, 'activate', {'operation': operation, 'runner': runner})
 
     def test_real_cli_standby_roll_rollback_and_parent_restart_keep_control_durable(self):
-        old, old_marker = self.stage('old')
+        old_marker = self.root / 'old.marker'
+        old, _ = self.stage('old', [sys.executable, '-c', QUIESCENT_TIMEOUT_CHILD,
+                                    str(old_marker), 'uncommitted', str(self.root / 'old.exit')])
         self.wait(lambda: self.row(old)['state'] == 'standby')
         self.assertFalse(old_marker.exists())  # Factory/account/model path not entered.
         self.activate(old, 'activate-old')
@@ -444,6 +580,18 @@ class RollingRuntimeProcessTests(unittest.TestCase):
             stderr=subprocess.PIPE, universal_newlines=True, timeout=5)
         self.assertEqual(0, cli.returncode, cli.stderr)
         self.assertEqual('not_checked', json.loads(cli.stdout)['model_availability'])
+
+    def test_standby_observes_committed_owner_drain_after_quiescent_timeout(self):
+        marker = self.root / 'drained.marker'
+        exited = self.root / 'drained.exit'
+        runner, _ = self.stage('drained', [sys.executable, '-c', QUIESCENT_TIMEOUT_CHILD,
+                                          str(marker), 'committed', str(exited)])
+        self.wait(lambda: self.row(runner)['state'] == 'standby')
+        request(self.socket, 'drain', {'operation': 'owner-drain', 'runner': runner})
+        self.wait(exited.exists)
+        self.assertEqual('1', exited.read_text())
+        self.assertEqual('stopped', self.row(runner)['state'])
+        self.assertFalse(marker.exists())
 
     def test_failed_standby_and_duplicate_stage_do_not_disrupt_active_runner(self):
         old, marker = self.stage('old')

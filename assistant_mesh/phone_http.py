@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 from .cloud_http import make_http_handler
 from .phone_authority import PhoneAuthority
+from . import phone_maintenance_observation
 from .phone_updates import MANIFEST, ARTIFACT, _origin
 from .server import ThreadingHTTPServer
 
@@ -80,22 +81,32 @@ def start(api, config_path, *, origin, port, relays=(), updates=None,
           trusted_proxy_peers=('127.0.0.1',)):
     """Call last in the incumbent ready hook. The owner controls lifecycle.
 
-    Port is explicit; binding is always loopback. Incumbent dispatch remains in
-    place with one private full-result reader. No production API is proxied.
+    Port is explicit and binding is loopback. Worker and operator requests go
+    through the incumbent private API dispatch.
     """
     if hasattr(api, 'phone_authority') or type(port) is not int or not 1024 <= port <= 65535:
         raise ValueError('invalid_phone_listener_installation')
     service = PhoneAuthority(api, config_path, relays=relays, updates=updates)
     previous = api.dispatch
     from .phone_push import ROUTE as PUSH_ROUTE
-    from .phone_workspace import OBSERVATION as WORKSPACE_OBSERVATION, VERIFIER as WORKSPACE_VERIFIER
+    from .phone_workspace import ASSIGNMENT, ASSIGNMENT_STATUS, OBSERVATION, VERIFIER as WORKSPACE_VERIFIER
+    from .phone_workspace_handoff import HANDOFF, CANCEL as HANDOFF_CANCEL
+    workspace_routes = {OBSERVATION: service.workspace.observe, ASSIGNMENT: service.workspace.assign,
+                        ASSIGNMENT_STATUS: service.workspace.assignment_status, HANDOFF: service.workspace_handoff.assign,
+                        HANDOFF_CANCEL: service.workspace_handoff.cancel}
 
     def dispatch(method, path, payload, peer):
-        if path.split('?', 1)[0] == WORKSPACE_OBSERVATION:
-            if method != 'POST' or path != WORKSPACE_OBSERVATION or peer.get('role') != 'worker':
-                raise PermissionError('phone_workspace_observation_not_authorized')
+        if path.split('?', 1)[0] == phone_maintenance_observation.ROUTE:
+            if method != 'POST' or path != phone_maintenance_observation.ROUTE or peer.get('role') != 'operator':
+                raise PermissionError('phone_maintenance_observation_operator_required')
+            return phone_maintenance_observation.observe(service, payload)
+        if path.split('?', 1)[0] in workspace_routes:
+            role = peer.get('role')
+            if (method != 'POST' or path not in workspace_routes
+                    or (role != 'worker' and not (role == 'operator' and path in (HANDOFF_CANCEL, ASSIGNMENT_STATUS)))):
+                raise PermissionError('phone_workspace_route_not_authorized')
             from .phone_screen_share_reader import _actor
-            return service.workspace.observe(_actor(peer), payload)
+            return workspace_routes[path](_actor(peer), payload)
         if path.split('?', 1)[0] in (PUSH_ROUTE, PUSH_ROUTE + '/status'):
             return service.owner_push.dispatch(method, path, payload, peer)
         if path.split('?', 1)[0] == '/v1/phone/result':
@@ -114,6 +125,8 @@ def start(api, config_path, *, origin, port, relays=(), updates=None,
         install_dispatch(api, service, origin)
         from .phone_screen_share_reader import install_dispatch as install_screen_reader
         install_screen_reader(api, service)
+        from .phone_screen_probe import install_dispatch as install_screen_probe
+        install_screen_probe(api, service)
         api.resources.trusted_verifiers = frozenset(api.resources.trusted_verifiers) | {WORKSPACE_VERIFIER}
         from .worker_claim_receipts import install_dispatch as install_claims
         install_claims(api)

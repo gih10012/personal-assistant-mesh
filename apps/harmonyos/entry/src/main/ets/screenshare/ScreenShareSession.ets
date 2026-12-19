@@ -148,7 +148,7 @@ export class ScreenShareSession {
       // Both callbacks are provided before NativeScreenShare starts capture.
       this.native.start({ maxWidth: 640, maxHeight: 640, maxBytes: 42000 },
         (state: NativeScreenShareState): void => { this.captureState(state, generation); },
-        (frame: NativeScreenShareFrame): void => { this.frame(frame, generation); });
+        (frame: NativeScreenShareFrame): void => { this.frame(frame, generation); }, context.filesDir);
     } catch (error) {
       this.value.nativeCode = this.sdkCode(error as BusinessError);
       this.stop('screen_share_start_failed');

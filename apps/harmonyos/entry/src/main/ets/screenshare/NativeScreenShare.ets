@@ -23,7 +23,7 @@ export class NativeScreenShare {
   private pendingFrame: NativeScreenShareFrame | undefined = undefined;
 
   start(options: NativeScreenShareOptions, onState: (state: NativeScreenShareState) => void,
-    onFrame: (frame: NativeScreenShareFrame) => void): void {
+    onFrame: (frame: NativeScreenShareFrame) => void, filesDir: string): void {
     if (this.running || (NativeScreenShare.owner !== undefined && NativeScreenShare.owner !== this)) {
       throw new Error('screen_share_already_started');
     }
@@ -60,7 +60,7 @@ export class NativeScreenShare {
         if (generation !== this.generation || !this.running) { return; }
         if (!this.started) { this.pendingFrame = frame; return; }
         onFrame(frame);
-      });
+      }, filesDir);
     } catch (error) {
       this.running = false; this.started = false; this.pendingFrame = undefined; this.generation++;
       if ((error as Error).message === 'screen_share_already_started') {

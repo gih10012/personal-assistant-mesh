@@ -4,9 +4,11 @@ import tempfile
 import unittest
 
 from assistant_mesh.business_checkpoint import (
-    CheckpointMismatch, CheckpointPosition, compare_checkpoints, replica_checkpoint, source_checkpoint,
+    CheckpointMismatch, CheckpointPosition, _read_snapshot, compare_checkpoints, replica_checkpoint, source_checkpoint,
 )
 from assistant_mesh.business_journal import CORE, Journal, canonical, cell
+from assistant_mesh.business_recovery import prepare_recovery
+from assistant_mesh.business_recovery_template import export_template
 from assistant_mesh.business_replica import Replica
 from assistant_mesh.store import Store
 
@@ -20,6 +22,7 @@ class BusinessCheckpointTests(unittest.TestCase):
             with store.transaction() as db:
                 db.execute('CREATE TABLE typed_partitions(part TEXT NOT NULL COLLATE NOCASE, '
                            'identity BLOB NOT NULL, body BLOB, PRIMARY KEY(part,identity))')
+                db.execute('CREATE INDEX typed_partitions_by_identity ON typed_partitions(identity)')
                 db.executemany('INSERT INTO typed_partitions VALUES(?,?,?)', (
                     ('X', b'1', blob), ('x', '1', 'body'), ('X', 1.25, 2.5), ('x', 1, None),
                     ('deleted', 1, b'tombstone'),
@@ -63,6 +66,19 @@ class BusinessCheckpointTests(unittest.TestCase):
         self.assertEqual(1, dict(passive.table_counts)['meta'])
         self.assertTrue(any(row['tombstone'] for row in replica.query(authority, expected.incarnation,
                                                                      'typed_partitions', tombstones=True)['rows']))
+
+        root = Path(store.path).parent
+        template = root / 'schema.sqlite3'
+        receipt = export_template(store.path, template)
+        self.assertEqual(expected.manifest_sha256, receipt['manifest_sha256'])
+        self.assertEqual(expected.generation, receipt['generation'])
+        with _read_snapshot(template) as db:
+            self.assertEqual(0, db.execute('SELECT COUNT(*) FROM typed_partitions').fetchone()[0])
+            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='typed_partitions_by_identity'").fetchone())
+        with self.assertRaises(FileExistsError):
+            export_template(store.path, template)
+        candidate = prepare_recovery(replica.path, template, root / 'candidate.sqlite3', evidence)
+        self.assertEqual(receipt['schema_sql_sha256'], candidate['schema_sql_sha256'])
 
         fresh = journal.snapshot_begin(owner)
         page = journal.snapshot_page(owner, fresh['snapshot_id'], 0, limit=1)

@@ -223,7 +223,11 @@ class PhoneControl:
         if (len(raw) != blob['bytes'] or hashlib.sha256(raw).hexdigest() != blob['sha256']
                 or not isinstance(body, dict)):
             raise ValueError('phone_control_json_blob_required')
-        if launch_workload(body):
+        from .phone_screen_probe import probe_selection, probe_workload, validate_selection as validate_probe
+        if probe_workload(body) or probe_selection(selection):
+            validate_probe(node, selection, body, db=db, registry=self.registry, actor=actor,
+                           task_id=task_id, task_epoch=task_epoch)
+        elif launch_workload(body):
             stream_policy(body)
             scope = {'task_id': task_id, 'task_epoch': task_epoch, 'purpose': LAUNCH_COMMAND, 'target': body['target']}
             if (not adapter.get('screen_share_launch_enabled') or selection.get('action') != 'action'

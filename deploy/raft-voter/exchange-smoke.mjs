@@ -8,9 +8,12 @@ import { FileStore, sqliteStore } from './storage-node.mjs';
 import { loadNodeVoter, pins } from './loader-node.mjs';
 import { VoterDriver, flusher, pollExchanges } from './driver.mjs';
 import { authenticatedForward, handle, transport } from './http.mjs';
+import { decode64, message, MSG_HEARTBEAT } from './codec.mjs';
 
 process.umask(0o077);
-const Voter = await loadNodeVoter(process.argv[2]), dir = mkdtempSync(join(tmpdir(), 'amita-raft-exchange-'));
+const Voter = await loadNodeVoter(process.argv[2] ?? process.env.AMITA_RAFT_ARTIFACT);
+const dir = mkdtempSync(join(tmpdir(), 'amita-raft-exchange-'));
+const voteOnly = process.argv[3] === '--vote-only' || process.env.AMITA_RAFT_VOTE_ONLY === '1';
 let now = Date.now(), calls = 0, replayed = false, restarted = false, lost = null;
 const cutoff = now + 60 * 60 * 1000;
 const originalFetch = globalThis.fetch, drivers = new Map(), flush = new Map();
@@ -58,7 +61,7 @@ globalThis.fetch = async (url, options) => {
 const poll = id => pollExchanges(drivers.get(id), transport(config(id)));
 async function round() {
   now += 5000;
-  for (const id of [1, 3]) await drivers.get(id).tick({ alarmWrite: id === 3 });
+  for (const id of voteOnly ? [1] : [1, 3]) await drivers.get(id).tick({ alarmWrite: id === 3 });
   await poll(1); await flush.get(1)(); await flush.get(3)();
   if (replayed && !restarted) {
     // The returned packet was accepted durably. Its ACK must survive a crash
@@ -95,17 +98,35 @@ try {
     leader = null;
   }
   assert.ok(restarted && leader, 'holder and edge must elect through a retried exchange');
+  if (voteOnly) assert.equal(leader, 1, 'hosted witness must vote for the surviving holder');
+  const offlineQueue = async () => (await drivers.get(leader).outbound()).filter(packet => packet.to === 2);
+  const packetType = packet => message(decode64(packet.wire)).type;
+  const initialTerm = drivers.get(leader).status().term, offlineTicks = 320;
+  await round();
+  const originalOfflinePackets = await offlineQueue();
+  assert.ok(originalOfflinePackets.some(packet => packetType(packet) !== MSG_HEARTBEAT), 'election and replication traffic must remain queued');
+  assert.equal(packetType(originalOfflinePackets.at(-1)), MSG_HEARTBEAT, 'the disabled member must have a queued heartbeat');
+  for (let i = 0; i < offlineTicks; i++) await round();
+  assert.deepEqual(await offlineQueue(), originalOfflinePackets, 'repeated heartbeats must retain the original signed packets and sequences');
+  const durableLeader = await drivers.get(leader).store.read();
+  assert.equal(durableLeader.next[2], originalOfflinePackets.at(-1).sequence, 'coalescing must not consume peer sequences');
+  for (const id of [1, 3]) {
+    assert.equal(drivers.get(id).status().term, initialTerm);
+    assert.equal(drivers.get(id).status().hold, null);
+  }
   const operation = 'original-exchange-majority', digest = 'a'.repeat(64);
   await drivers.get(leader).propose({ format: 'amita-quorum-digest/1', operation_id: operation, digest });
   for (let i = 0; i < 80 && [1, 3].some(id => !drivers.get(id).status().receipts[operation]); i++) await round();
   for (const id of [1, 3]) assert.equal(drivers.get(id).status().receipts[operation]?.digest, digest);
+  assert.deepEqual((await offlineQueue()).slice(0, originalOfflinePackets.length), originalOfflinePackets);
   assert.equal(drivers.get(2).status().receipts[operation], undefined); assert.equal(invalidEgress, false);
   now = cutoff;
   const callsBeforeCutoff = calls;
   await assert.rejects(forward(empty), /qualification_expired/);
   for (const id of [1, 3]) {
     const driver = drivers.get(id);
-    assert.equal((await driver.tick()).enabled, false);
+    const observed = voteOnly && id === 3 ? await driver.inspect() : await driver.tick();
+    assert.equal(observed.enabled, false);
     await assert.rejects(driver.enable(true), /qualification_expired/);
     await flush.get(id)();
   }
@@ -115,8 +136,9 @@ try {
   assert.equal(drivers.get(3).status().receipts[operation].digest, digest);
   console.log(JSON.stringify({ format: 'amita-raft-exchange-smoke/1', status: 'passed',
     wasm_sha256: pins.files['wasm/amita_raft_portability_bg.wasm'], leader, exchanges: calls,
+    disabled_peer_ticks: offlineTicks, retained_offline_packets: originalOfflinePackets.length,
     durable_receipt_members: [1, 3], response_loss_retried: replayed, holder_restarted: restarted,
-    stopped_at_deadline: true, transport: 'in-memory HTTP', cloudflare_runtime_tested: false, business_fencing: false }));
+    stopped_at_deadline: true, hosted_vote_only: voteOnly, transport: 'in-memory HTTP', cloudflare_runtime_tested: false, business_fencing: false }));
 } finally {
   globalThis.fetch = originalFetch;
   for (const driver of drivers.values()) await driver.close();

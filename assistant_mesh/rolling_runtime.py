@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import socketserver
@@ -26,6 +27,7 @@ import time
 PROTOCOL = 1
 MAX_MESSAGE = 256 * 1024
 LIVE_STATES = ('starting', 'standby', 'active', 'draining', 'retained')
+_DURABLE_CLAIM = re.compile(r'(?:c1-[1-9][0-9]{9,13}-[0-9a-f]{32}|c2-[1-9][0-9]{9,13}-[0-9a-f]{32}-[0-9a-f]{64})')
 
 
 def _json(value):
@@ -44,6 +46,45 @@ def _error(error):
     if code.startswith('runtime_') and len(code) <= 100 and all(c.islower() or c == '_' for c in code):
         return code
     return 'runtime_request_rejected'
+
+
+def _record_claim_reconciliation(db, runner, work, payload):
+    if not isinstance(payload, dict) or set(payload) != {'claim', 'phase', 'receipt'}:
+        raise ValueError('runtime_claim_reconciliation_invalid')
+    claim, phase, receipt = (payload[key] for key in ('claim', 'phase', 'receipt'))
+    if (not isinstance(claim, str) or _DURABLE_CLAIM.fullmatch(claim) is None
+            or phase not in ('empty', 'assignment_fenced', 'admission_closed')
+            or not isinstance(receipt, dict) or set(receipt) != {'claim_id', 'task_id', 'task_epoch', 'recorded_at'}
+            or receipt['claim_id'] != claim
+            or type(receipt['recorded_at']) not in (float, int) or not 0 < receipt['recorded_at'] < 10 ** 14):
+        raise ValueError('runtime_claim_reconciliation_invalid')
+    if phase in ('empty', 'admission_closed'):
+        expected = None if phase == 'empty' else 0
+        if (receipt['task_id'] is not None or type(receipt['task_epoch']) is not type(expected)
+                or receipt['task_epoch'] != expected):
+            raise ValueError('runtime_claim_reconciliation_invalid')
+    else:
+        _name(receipt['task_id'])
+        if type(receipt['task_epoch']) is not int or receipt['task_epoch'] < 1:
+            raise ValueError('runtime_claim_reconciliation_invalid')
+
+    operation = 'claim-resolution:' + claim
+    encoded = _json(dict(payload, runner=runner))
+    result = {'claim_reconciled': claim}
+    if phase == 'admission_closed':
+        result['historical_assignment'] = 'unknown'
+    previous = db.execute('SELECT kind,request FROM operations WHERE id=?', (operation,)).fetchone()
+    if previous is not None:
+        if previous['kind'] != 'claim_reconciliation' or previous['request'] != encoded:
+            raise ValueError('runtime_claim_reconciliation_conflict')
+        return result
+    if work not in ({'phase': 'unknown', 'claim': claim}, {'phase': 'claiming', 'claim': claim}):
+        raise ValueError('runtime_claim_mismatch')
+    db.execute('INSERT INTO operations VALUES(?,?,?,?,?)',
+               (operation, 'claim_reconciliation', encoded, _json(result), time.time()))
+    db.execute("UPDATE runners SET work=NULL,note=CASE WHEN note='receipt_reconciliation_required' "
+               "THEN NULL ELSE note END WHERE id=?", (runner,))
+    return result
 
 
 def private_directory(path):
@@ -306,6 +347,9 @@ class RuntimeStore:
                     db.execute('''UPDATE runners SET pid=?,birth=?,ready=1,
                         state='standby',heartbeat=? WHERE id=?''', (peer_pid, identity, time.time(), runner))
             else:
+                if action == 'heartbeat' and row['ready'] and row['state'] == 'stopped':
+                    # The original runner may have lost its cooperative exit reply.
+                    return {'state': 'stopped', 'busy': row['work'] is not None, 'protocol': PROTOCOL}
                 if not row['ready'] or row['state'] not in LIVE_STATES:
                     raise ValueError('runtime_runner_not_registered')
                 db.execute('UPDATE runners SET heartbeat=? WHERE id=?', (time.time(), runner))
@@ -339,8 +383,12 @@ class RuntimeStore:
                 elif action == 'unknown':
                     if work:
                         work['phase'] = 'unknown'
-                        db.execute('UPDATE runners SET work=?,note=? WHERE id=?',
+                        db.execute("UPDATE runners SET work=?,note=CASE WHEN note='owner_drain' THEN note ELSE ? END WHERE id=?",
                             (_json(work), 'receipt_reconciliation_required', runner))
+                elif action == 'claim_reconciled':
+                    result = _record_claim_reconciliation(db, runner, work, payload)
+                    return dict(result, state=row['state'],
+                                busy=self._runner(db, runner)['work'] is not None, protocol=PROTOCOL)
                 elif action == 'checkpoint':
                     task = payload.get('task')
                     if (payload.get('safe') is True and isinstance(task, dict)
@@ -580,6 +628,27 @@ class Supervisor:
             db.execute("UPDATE runners SET state='active',note='automatic_rollback' WHERE id=?", (previous['id'],))
             RuntimeStore._record_active(db, previous)
 
+    @staticmethod
+    def _retained_claim_only(row, now):
+        """A retained peer cannot admit a claim or bind a new task.
+
+        Only an already active source that returned idle may use this
+        exception. Never launch a replacement or clear the old receipt.
+        """
+        if (row['state'] != 'retained' or not row['ready']
+                or row['note'] != 'heartbeat_stale_process_retained'
+                or not row['heartbeat'] or row['heartbeat'] <= now - 10
+                or not row['work'] or not LinuxProcess.alive(row['pid'], row['birth'])):
+            return False
+        try:
+            work = json.loads(row['work'])
+        except (ValueError, TypeError):
+            return False
+        return (isinstance(work, dict) and set(work) == {'phase', 'claim'}
+                and work['phase'] == 'unknown' and isinstance(work['claim'], str)
+                and (re.fullmatch(r'[0-9a-f]{32}', work['claim']) is not None
+                     or _DURABLE_CLAIM.fullmatch(work['claim']) is not None))
+
     def _recover(self, db, now):
         for recovery in db.execute('SELECT * FROM recovery WHERE enabled=1').fetchall():
             rows = db.execute('SELECT * FROM runners WHERE component=? ORDER BY created',
@@ -613,15 +682,17 @@ class Supervisor:
                     continue  # Starting, stale or unknown launch: do not duplicate.
                 db.execute('UPDATE recovery SET pending=NULL,next_attempt=NULL WHERE component=?', (recovery['component'],))
             source = self.store._runner(db, recovery['source'])
-            # A retained idle owner can reconnect and cooperatively become a
-            # standby. Re-admit only that owner, never a staged/old standby or
-            # an owner drain. Other possibly live/unknown launches still fence
-            # admission; heartbeat timeout alone cannot prove their death.
+            # A retained idle owner may reconnect and release its work under
+            # the supervisor lock. Already quiescent rollback standbys do not
+            # hold claim admission. Keep unknown bound work and staged launches fenced.
             if (source['state'] == 'standby' and source['note'] == 'rollback_standby'
                     and source['ready'] and source['work'] is None
                     and LinuxProcess.alive(source['pid'], source['birth'])
                     and source['heartbeat'] is not None and source['heartbeat'] > now - 10
                     and all(row['id'] == source['id'] or row['state'] == 'stopped'
+                        or self._retained_claim_only(row, now)
+                        or (row['state'] == 'standby' and row['note'] == 'rollback_standby'
+                            and row['ready'] and row['work'] is None)
                         or (row['state'] != 'queued' and (row['death_confirmed']
                             or LinuxProcess.observe(row['pid'], row['birth']) == 'dead'))
                         for row in rows)):

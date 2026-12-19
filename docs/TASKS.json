@@ -2,9 +2,50 @@
   "schema": 1,
   "project": "personal-assistant-mesh",
   "goal_status": "active",
-  "updated_at": "2026-11-11",
+  "updated_at": "2026-12-14",
   "plan": "docs/PLAN.md",
   "effective_owner_goal": "docs/GOAL.md",
+  "owner_direction_20261214": {
+    "goal": "docs/GOAL.md#2026-12-14-可达子网模型资源与鸿蒙多端",
+    "status": "in_progress",
+    "native_goal_created_at": 1795086591,
+    "original_dependencies_preserved": true,
+    "work": [
+      {"task_ids":["PAM-003","PAM-007"],"target":"东京原领取回执恢复、滚动发布和生产写入权接管"},
+      {"task_ids":["PAM-002","PAM-003","PAM-005"],"target":"按认证可达性组成子网，支持局部协作、异构中继、离线增量重汇合"},
+      {"task_ids":["PAM-004","PAM-007e","PAM-010"],"target":"本地和云端模型平级，根据智力、真实成本、负载与可达性选择或等待"},
+      {"task_ids":["PAM-005","PAM-006","PAM-009"],"target":"独立平板身份、手机和 Claw 共享上下文、跟随活跃设备提醒、后台执行和升级"},
+      {"task_ids":["PAM-006","PAM-008"],"target":"鸿蒙原生简洁 UI，平板对话加工作台，手机对话优先，文档文件与设备详情按需展开"},
+      {"task_ids":["PAM-002","PAM-005","PAM-006"],"target":"星闪和系统接续作为可选通信能力，接通会话任务、文件和设备操作，四端集中验收"}
+    ],
+    "acceptance": "手机、平板、电脑与公网节点按实际可达性工作。场景覆盖断网、断路切换、后台、单端提醒、额度不足和恢复合并。仅实际执行且可读回的能力算通过。"
+  },
+  "owner_direction_20261212_model_routing": {
+    "goal": "docs/GOAL.md#2026-12-12-模型分工与持续执行",
+    "task_ids": ["PAM-004", "PAM-007", "PAM-010"],
+    "policy": "owner-governance-20261212-aa-v3",
+    "current_state": "两端 Leader 与 Claw 已滚动部署。两节点从各自的受管目录匹配 AA 具体档位。东京在任 Leader 已完成选型，原生轮次确认 D3 实际为 GPT-6.3 Astra/xhigh。D1 用 Luna/max，D2 用 6.2 Sol/high，长任务按需显式选择 advanced-persistent。",
+    "follow_up": "把近期授权、额度和实际调用证据接入建议。Persistent 预选已确认，待真正需要持续执行的任务提供轮次证据。沿原任务和回执接续。",
+    "native_goal_created_at": 1795086591
+  },
+  "owner_direction_20261211_codex_environments": {
+    "goal": "docs/GOAL.md#2026-12-11-全节点-codex-环境与通用记忆",
+    "status": "东京与笔记本已启用独立 AMITA 原生配置，实测双向合并各自新增的通用偏好。两个工作区均已读回插件、Skill、记忆使用与生成开关。",
+    "scope": "所有能够运行 AMITA Codex Worker 的节点。独立维护 AMITA 配置、原生会话、记忆、Skill、插件和 MCP。",
+    "follow_up": "按节点与真实角色继续核对原生记忆和插件的使用情况。可迁移的能力按需要分发，桌面能力留在已授权的设备。",
+    "acceptance": "至少两个节点同步同一个选定条目，各自的 AMITA 记忆、Skill 和插件实用可查。普通 Codex 状态与设备绑定能力通过原入口核对。",
+    "task_ids": ["PAM-003", "PAM-005", "PAM-006", "PAM-010"],
+    "native_goal_created_at": 1795086591
+  },
+  "owner_direction_20261209": {
+    "goal": "docs/GOAL.md#2026-12-09-总体路线与节点管理",
+    "phase_order": "未指定新阶段排序。以下沿原任务并列记录目标、下一步和验收条件。",
+    "task_ids": [
+      "PAM-002", "PAM-003", "PAM-004d", "PAM-005", "PAM-006", "PAM-006d", "PAM-006e",
+      "PAM-007", "PAM-007e", "PAM-008", "PAM-009", "PAM-009d", "PAM-010"
+    ],
+    "native_goal_created_at": 1795086591
+  },
   "latest_owner_status": "Phone0.3 covered-installed on retail7.0.0.111; original membership retained, app-owned loopback HDC authenticated and real shell identity read. Laptop maintenance-role worker active with effective capability; old retained unknowns preserved. Screenshot/input/unplugged execution/background/real cognition/LiveView/native wireless upgrade remain separately pending.",
   "phone_v03_delivery_20261111": {
     "document": "docs/PHONE-STATUS-2026-11-11.md",
@@ -2210,6 +2251,13 @@
     },
     {
       "id": "PAM-002",
+      "owner_direction_20261209": {
+        "next_action": "盘点同一节点可用的公网直连、VPS 转接、Wi‑Fi、BLE 和适用 USB 路径，复用 Agent 可直接使用的系统工具与现有观测接口。",
+        "acceptance": [
+          "同一成员可同时公布多个已认证路径，记录可达性、时延、吞吐、稳定性和观测时间，区分发现线索与真实可用。",
+          "网络互联、模型推理出口和原终端服务分别记录。近缘通信可与原蓝牙 HID 并行。"
+        ]
+      },
       "title": "实际网络出口与中层能力盘点",
       "state": "in_progress",
       "owner": "root+mesh-leader",
@@ -2339,6 +2387,13 @@
     },
     {
       "id": "PAM-003",
+      "owner_direction_20261209": {
+        "next_action": "将节点被动退网的发现、角色切换和副本接续接上原生产流程，分别验证 Leader、业务写入与 OAuth 的接管。",
+        "acceptance": [
+          "模拟当前承载节点失联时，按原任务和回执恢复服务，用实际写入权和入口证据验收。保留原任务、历史和未知结果。",
+          "副本追平、Leader 有租约和实际生产写入接管分别记录。Claw 的独占接管由 PAM-009d 核对。"
+        ]
+      },
       "title": "去中心化故障恢复与重汇合",
       "state": "implementation_in_progress",
       "owner": "root",
@@ -2561,6 +2616,13 @@
         },
         {
           "id": "PAM-004d",
+          "owner_direction_20261209": {
+            "next_action": "把现有公网与近缘原型接入统一节点发现、链路观测和正式业务路由，按实测和任务需求自主选择或组合链路。",
+            "acceptance": [
+              "实际设备操作可经近缘执行。近缘和公网可同时承载不同流量，切换后按原节点、任务、操作和回执查账，已执行动作不会再做。",
+              "选路依据可以查询。现有链路过慢时可以建议更合适的连接，例如请本人插 USB 继续同一文件传输。"
+            ]
+          },
           "title": "统一能力入口和真实多候选出口调度",
           "state": "implementation_in_progress",
           "owner": "root+egress_path_impl+mesh-leader",
@@ -2643,6 +2705,17 @@
     },
     {
       "id": "PAM-005",
+      "owner_direction_20261209": {
+        "guide": "docs/PORTABLE-ENROLLMENT.md",
+        "next_action": "优先复用已经登记的设备。按总目标增加便携入网与救援模式，统一节点管理与能力转正；鸿蒙是适用节点之一。",
+        "acceptance": [
+          "可用自然语言查找指定范围内的设备，区分已登记节点、候选、连接和权限证据。候选无法可靠区分时请本人选择。本人或负责的获授权 Agent 明确决定后才登记入网。",
+          "以已有系统授权、配对、SSH 或轻量连接接入；权限不足时换合法路径或请本人完成精确授权。无需目标设备运行 Worker。Shell 已通即可同步适配 Computer Use 和巩固链路；无桌面设备的 Computer Use 为不适用。",
+          "真实验证替代路径后再释放原 USB 等连接。在线临时节点无闲置期限。被动失联默认主动探测两小时，到期停止主动探测，保留成员并等设备主动回来。确认是原设备时沿用原身份重连，修复重装后的系统授权与凭据。",
+          "验证暂停、恢复、排空、主动退网、撤销跨链路访问及沿原身份转正。转正后按设备条件配置 Worker、能力发现、能力公告和自维护。保留历史、回执和未知结果。",
+          "鸿蒙分别验收设备工具直调与 A2A 本地 Agent。独立开源内核连接文件、Shell、Computer Use 和原生 Codex 或 Pi；集中从桌面或其他应用验收无线升级、后台接单、系统权限、回执和近缘连通。"
+        ]
+      },
       "title": "AI 个性化异构节点入网",
       "state": "implementation_in_progress",
       "owner": "mesh-leader",
@@ -2655,6 +2728,12 @@
     },
     {
       "id": "PAM-006",
+      "owner_direction_20261209": {
+        "next_action": "将直接办理、Leader 交接和异步回传统一用于所有入口，按真实入口能力逐个验收。",
+        "acceptance": [
+          "每个入口有一项直接办理和一项长任务往返。长任务确认 Leader 和执行路线，保存原交接回执和跟进，入口本轮结束后仍能回到原会话答复。"
+        ]
+      },
       "title": "ChatGPT/Codex/Codex Cloud 多入口与节点",
       "state": "implementation_in_progress",
       "owner": "root",
@@ -2802,6 +2881,12 @@
         },
         {
           "id": "PAM-006d",
+          "owner_direction_20261209": {
+            "next_action": "复用现有 ChatGPT 内部插件和账号绑定，验证普通新会话使用自然语言从宿主主动连 Mesh、交办任务并回看原结果。",
+            "acceptance": [
+              "实际 ChatGPT 请求不依赖本人电脑。Work 的事件续接、普通 Chat 支持的回查或定时能力分别验证。ChatGPT 主动接入优先，AMITA 主动调用 ChatGPT 会话留待后续。"
+            ]
+          },
           "title": "主账号Chat原生Mesh工具与推理能力",
           "state": "implementation_in_progress",
           "owner": "root+mesh-leader",
@@ -2813,6 +2898,12 @@
         },
         {
           "id": "PAM-006e",
+          "owner_direction_20261209": {
+            "next_action": "让已获授权的官方 Codex Cloud 环境或会话主动连接 Mesh，并复用原会话的进展和回执。",
+            "acceptance": [
+              "真实宿主完成发现、连接和双向沟通；退出后的原任务和回执可查。主动调用 Cloud 会话留待后续。"
+            ]
+          },
           "title": "OpenAI官方Codex Cloud临时节点",
           "state": "implementation_in_progress",
           "owner": "root+mesh-leader",
@@ -2826,6 +2917,12 @@
     },
     {
       "id": "PAM-007",
+      "owner_direction_20261209": {
+        "next_action": "记录难度、队列状态和原执行检查点，由 Leader 协调集中验收，并让入口负责异步回传。实现流程优先复用现有工具和 Agent 文档指引。",
+        "acceptance": [
+          "能通过指引完成的能力可只交付文档或 Skill。运行记录保存实际执行、授权和回执证据。日常只做针对性单测和自我 debug，集中实测由 Leader 协调。"
+        ]
+      },
       "title": "Leader 持续计划与前沿自升级",
       "state": "in_progress",
       "owner": "root",
@@ -3035,6 +3132,12 @@
         },
         {
           "id": "PAM-007e",
+          "owner_direction_20261209": {
+            "next_action": "根据 AA、真实工作结果、当前账号能力、实际额度和成本自主更新模型及推理等级；维护计算和接续所需的真实证据。",
+            "acceptance": [
+              "任务难度与实际模型及推理强度可追溯。没有合格模型的复杂任务保存检查点；配额恢复后按原任务续作。"
+            ]
+          },
           "title": "实际前沿周期检查与模型自主选型",
           "state": "actual_cost_adviser_source_validated_live_leader_and_schedule_pending",
           "owner": "mesh-leader",
@@ -3053,6 +3156,12 @@
     },
     {
       "id": "PAM-008",
+      "owner_direction_20261209": {
+        "next_action": "让真实 Leader 主导独立公开工作空间仓库。可先交付只读任务面板，再接 Agent 编辑。",
+        "acceptance": [
+          "同一份任务记录展示任务树、依赖、Agent 活动、原生模型档位、计划、附属文档、结果和等待原因。UI 与 Agent 共用授权 API，原 43 项按原 ID 对应，真实数据保留在私有副本。"
+        ]
+      },
       "title": "将 Live/通话/面板等上层项目交给 Mesh",
       "state": "deferred_to_mesh",
       "owner": "mesh-leader",
@@ -3066,6 +3175,12 @@
     },
     {
       "id": "PAM-009",
+      "owner_direction_20261209": {
+        "next_action": "集中验收新微信来信的自然回复、小事直接调用设备能力，以及长任务完成后回到原微信会话。",
+        "acceptance": [
+          "使用实际消息时间，过期普通消息留历史，实质进展才回复。独立本机 codex-official 经本机 iLink，AMITA 管理过程经 Claw 入口。按原 ID 分别记录提交、接收及送达证据。"
+        ]
+      },
       "title": "ClawBot沟通能力多节点承载与安全接管",
       "state": "continuous_entrance_deployed_first_native_role_turn_verified_owner_media_handoff_and_partition_ha_pending",
       "owner": "root+mesh-leader",
@@ -3168,6 +3283,12 @@
         },
         {
           "id": "PAM-009d",
+          "owner_direction_20261209": {
+            "next_action": "在故障接管后以原 Claw 身份继续处理当前消息与在途回执，核对旧承载权已结束。",
+            "acceptance": [
+              "实际渠道交接和回汇保留原事件、发送 ID 和未知状态。新节点可按已登记的电脑原生微信能力刷新上下文。"
+            ]
+          },
           "title": "真实受控交接和故障回汇",
           "state": "planned",
           "owner": "root+mesh-leader",
@@ -3181,6 +3302,12 @@
     },
     {
       "id": "PAM-010",
+      "owner_direction_20261209": {
+        "next_action": "按难度、实际工具能力、账号额度、隐私与成本判断模型路线，OpenAI 故障时继续运行可独立工作的调度、通信和回执。",
+        "acceptance": [
+          "使用合格且已授权的替代模型；只有 Codex 自身严重故障时才选救援框架。高级任务缺少合格路由就保存原任务等待，额度恢复沿原检查点继续。"
+        ]
+      },
       "title": "Codex/Pi任意可接入模型能力",
       "state": "provider_source_candidates_actual_inference_pending",
       "owner": "root+mesh-leader",

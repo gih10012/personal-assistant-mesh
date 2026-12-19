@@ -15,11 +15,14 @@ import { UpdateDB } from '../update/UpdateDB';
 import { NativeUpgrade } from '../upgrade/NativeUpgrade';
 import { SelfHdcPanel } from '../selfhdc/SelfHdcPanel';
 import { ScreenSharePanel } from '../screenshare/ScreenSharePanel';
+import { NearbyPanel } from '../near/NearbyPanel';
 
 // Local owner controls, separate from the real Accessibility service lifecycle.
 @Component
 export struct PhoneFeatures {
   @Prop memberReady: boolean = false;
+  @Prop nodeId: string = '';
+  @Prop meshId: string = '';
   @StorageLink('meshForeground') @Watch('visibilityChanged') foreground: boolean = false;
   @State controlEnabled: boolean = false;
   @State captureEnabled: boolean = false;
@@ -230,6 +233,8 @@ export struct PhoneFeatures {
   build() {
     Column({ space: 12 }) {
       ScreenSharePanel({ foreground: this.foreground })
+      Divider()
+      NearbyPanel({ foreground: this.foreground, nodeId: this.nodeId, meshId: this.meshId })
       Divider()
       SelfHdcPanel({ foreground: this.foreground })
       Divider()

@@ -14,7 +14,7 @@ import urllib.error
 
 from .retry import BoundedBackoff
 from .rolling_runtime import request
-from .worker_claim_receipts import CLAIM, FORMAT as CLAIM_FORMAT, RECEIPT, confirm
+from .worker_claim_receipts import CLAIM, CLOSE, FORMAT as CLAIM_FORMAT, NEW_ID_WINDOW, RECEIPT, confirm, parse_claim
 
 
 TERMINAL = ('completed', 'failed', 'needs_review', 'waiting_children',
@@ -30,18 +30,40 @@ class RunnerSession:
         self.connected = False
         self.stop = threading.Event()
         self.lock = threading.Lock()
+        self.quiescence_generation = 0
 
     def call(self, action, body=None):
+        with self.lock:
+            generation = self.quiescence_generation
         try:
             result = request(self.socket_path, action, body, self.runner, self.token)
         except (OSError, ValueError):
-            self.connected = False
+            self._observe(action, generation, None)
             raise
-        with self.lock:
-            self.connected = True
-            self.state = result.get('state', self.state)
-            self.busy = result.get('busy', self.busy)
+        self._observe(action, generation, result)
         return result
+
+    def _observe(self, action, generation, result):
+        with self.lock:
+            if action == 'quiescent':
+                # An in-flight heartbeat can predate the transition. Observe
+                # it again before resuming from an uncertain control reply.
+                self.quiescence_generation += 1
+            elif generation != self.quiescence_generation:
+                return
+            self.connected = result is not None
+            if result is not None:
+                self.state = result.get('state', self.state)
+                self.busy = result.get('busy', self.busy)
+
+    def quiesce_if_idle(self):
+        with self.lock:
+            if not self.connected or self.state not in ('draining', 'retained') or self.busy:
+                return
+        try:
+            self.call('quiescent')
+        except (OSError, ValueError):
+            pass  # A new heartbeat will show whether the transition committed.
 
     def start(self):
         self.call('ready')
@@ -115,6 +137,22 @@ class ClaimGate:
         self.task, self.final_update = None, None
         self.unknown = False
         self.pending_checkpoint = None
+        self.unsettled_claim = None
+        self.observed_assignment = None
+        self.claim_backoff = BoundedBackoff(2, 30)
+        self.next_claim_read = 0
+
+    @classmethod
+    def for_worker(cls, worker, session):
+        config = getattr(worker, 'config', {})
+        client = worker.client
+        if 'activated_worker' in config:
+            if callable(getattr(worker, 'open_backend', None)):
+                from .business_writer_worker_native import install_single_turn
+                install_single_turn(worker)
+            from .business_writer_worker_client import ActivatedWorkerClient
+            client = ActivatedWorkerClient(config, client)
+        return cls(client, session, durable_claims=config.get('durable_worker_claims') is True)
 
     def __getattr__(self, name):
         return getattr(self.original, name)
@@ -126,23 +164,57 @@ class ClaimGate:
         except (OSError, ValueError):
             pass
 
-    def _observe_failed_claim(self, claim):
-        """Read the same authority ID. A lost claim is never executed here."""
+    def reconcile_claim(self):
+        """Retire a claim-only hold from its original read-back, without handing off work."""
+        claim = self.unsettled_claim
+        if claim is None or time.monotonic() < self.next_claim_read:
+            return
+        self.next_claim_read = time.monotonic() + self.claim_backoff.failed()
         try:
-            observed = self.original.request(RECEIPT, {'claim_id': claim})
-            receipt = observed.get('receipt')
-            if (observed.get('format') != CLAIM_FORMAT or observed.get('replayed') is not True
-                    or not isinstance(receipt, dict) or receipt.get('claim_id') != claim):
-                return False
-            task_id, epoch = receipt.get('task_id'), receipt.get('task_epoch')
-            if task_id is None and epoch is None:
-                self.session.call('bind', {'claim': claim, 'task': None})
-                return True
-            if isinstance(task_id, str) and type(epoch) is int and epoch > 0:
-                self.session.call('bind', {'claim': claim, 'task': {'id': task_id, 'epoch': epoch}})
+            observed = self.original.request(RECEIPT, {'claim_id': claim, 'reconcile': True})
+            if not self._claim_status(observed, claim):
+                return
+            issued, _ = parse_claim(claim)
+            if (observed['phase'] == 'unconfirmed' and observed['receipt'] is None
+                    and self.observed_assignment is None and time.time() > issued + NEW_ID_WINDOW):
+                observed = self.original.request(CLOSE, {'claim_id': claim})
+                if not self._claim_status(observed, claim):
+                    return
+            phase, receipt = observed['phase'], observed['receipt']
+            if (phase not in ('empty', 'assignment_fenced', 'admission_closed') or receipt is None
+                    or (self.observed_assignment is not None and phase != 'assignment_fenced')):
+                return
+            response = self.session.call('claim_reconciled', {'claim': claim, 'phase': phase, 'receipt': receipt})
+            if response.get('claim_reconciled') == claim:
+                self.unsettled_claim = None
+                self.observed_assignment = None
+                self.unknown = False
+                self.next_claim_read = 0
+                self.claim_backoff.reset()
         except (OSError, ValueError, AttributeError, urllib.error.URLError):
             pass
-        return False
+
+    def _claim_status(self, observed, claim):
+        if (not isinstance(observed, dict) or observed.get('format') != CLAIM_FORMAT
+                or observed.get('claim_id') != claim or observed.get('task') is not None
+                or observed.get('phase') not in ('unconfirmed', 'empty', 'assignment_fenced', 'admission_closed')
+                or not {'receipt', 'task'} <= set(observed)):
+            return False
+        receipt = observed['receipt']
+        if receipt is None:
+            return observed.get('replayed') is False and observed['phase'] == 'unconfirmed'
+        if (not isinstance(receipt, dict) or set(receipt) != {'claim_id', 'task_id', 'task_epoch', 'recorded_at'}
+                or receipt['claim_id'] != claim or observed.get('replayed') is not True):
+            return False
+        if receipt['task_id'] is not None:
+            if (not isinstance(receipt['task_id'], str) or not receipt['task_id']
+                    or type(receipt['task_epoch']) is not int or receipt['task_epoch'] < 1):
+                return False
+            assignment = (receipt['task_id'], receipt['task_epoch'])
+            if self.observed_assignment is not None and self.observed_assignment != assignment:
+                return False
+            self.observed_assignment = assignment
+        return True
 
     def request(self, route, body=None):
         if route == '/v1/claim':
@@ -166,11 +238,21 @@ class ClaimGate:
                 identity = {k: task[k] for k in ('id', 'epoch')} if task else None
                 self.session.call('bind', {'claim': claim, 'task': identity})
             except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
-                if not self.durable_claims or not self._observe_failed_claim(claim):
-                    self._unknown()
+                self._unknown()
+                if self.durable_claims:
+                    self.unsettled_claim = claim
+                    self.reconcile_claim()
                 raise
             self.task, self.final_update = copy.deepcopy(task), None
             return result
+        if (route in ('/v1/session', '/v1/steering', '/v1/agent/action')
+                and getattr(self.original, 'guarded_sessions', False) is True):
+            try:
+                return self.original.request(route, body)
+            except (OSError, ValueError):
+                if self.original.pending is not None:
+                    self._unknown()
+                raise
         if route != '/v1/task/update' or not self.task or body.get('id') != self.task['id']:
             return self.original.request(route, body)
         try:
@@ -218,23 +300,22 @@ def run_worker(factory, session=None):
     session.start()
     try:
         while not session.wait_active():
-            if session.state in ('draining', 'retained') and not session.busy:
-                session.call('quiescent')
+            session.quiesce_if_idle()
             if session.state == 'stopped' or session.stop.is_set():
                 return 0
         worker = factory()
-        gate = ClaimGate(worker.client, session,
-                         durable_claims=getattr(worker, 'config', {}).get('durable_worker_claims') is True)
+        gate = ClaimGate.for_worker(worker, session)
         worker.client = gate
         while not worker.stop.is_set():
+            if session.connected and gate.unsettled_claim is not None:
+                gate.reconcile_claim()
             if gate.pending_checkpoint is not None:
                 try:
                     gate.flush_checkpoint()
                 except (OSError, ValueError):
                     worker.stop.wait(0.2)
                     continue
-            if session.connected and session.state in ('draining', 'retained') and not session.busy:
-                session.call('quiescent')
+            session.quiesce_if_idle()
             if session.connected and session.state == 'stopped':
                 return 0
             if not session.connected or session.state != 'active' or gate.unknown or session.busy:

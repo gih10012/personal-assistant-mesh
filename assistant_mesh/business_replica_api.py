@@ -49,6 +49,14 @@ def attach(api, config):
             if peer.get('role') != 'operator':
                 raise PermissionError('business_replication_refresh_not_authorized')
             return journal.refresh() if action == 'refresh' else journal.suspend()
+        if action == 'refresh-empty-tables':
+            if peer.get('role') != 'operator':
+                raise PermissionError('business_replication_refresh_not_authorized')
+            if set(payload) == {'prior'}:
+                return journal.refresh_empty_tables(payload['prior'])
+            raise ValueError('business_replication_request_invalid')
+        if action == 'empty-table-upgrade' and set(payload) == {'prior'}:
+            return journal.empty_table_upgrade(payload['prior'])
         if action == 'export' and {'after', 'incarnation', 'generation'} <= set(payload) <= {'after', 'incarnation', 'generation', 'limit', 'max_bytes'}:
             return journal.export(payload['after'], payload['incarnation'], payload['generation'],
                                   payload.get('limit', 100), payload.get('max_bytes', MAX_BYTES))

@@ -5,6 +5,7 @@ import unittest
 from unittest import mock
 
 from assistant_mesh.codex import Codex, CodexError
+from assistant_mesh.rolling_worker import safe_boundary
 
 
 class NativeGoalLifecycleTests(unittest.TestCase):
@@ -349,6 +350,22 @@ class NativeGoalLifecycleTests(unittest.TestCase):
         self.assertTrue(state['settled'])
         self.assertTrue(state['runtime_closed'])
         self.assertEqual(self.thread, state['thread_id'])
+
+    def test_sealed_plain_turn_can_release_the_rolling_worker(self):
+        agent = self.runtime(requested=False)
+        self.begin(agent)
+        agent._native_cleanup_forced = agent._reader_forced_close = False
+        agent.deferred = [self.completed(agent.turn_id)]
+        agent.finish(timeout=1)
+        task = {'checkpoint': {'thread_id': self.thread, 'goal': None,
+                               'side_effect_started': False}}
+        final = {'status': 'completed'}
+        unsealed = copy.deepcopy(agent.native_lifecycle)
+        task['checkpoint']['native_lifecycle'] = unsealed
+        self.assertFalse(safe_boundary(task, final))
+
+        task['checkpoint']['native_lifecycle'] = agent.seal_native_lifecycle(plain=True)
+        self.assertTrue(safe_boundary(task, final))
 
     def test_seal_late_work_goal_or_request_never_executes_tool_and_retains_unknown(self):
         late = [self.started('late-turn'), self.event('item/started', turnId='late-turn', item={}),

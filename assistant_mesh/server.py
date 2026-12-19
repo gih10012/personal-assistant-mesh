@@ -26,6 +26,17 @@ class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
 class API:
     def __init__(self, config):
         self.config = config
+        self.activated_ledger_guard = None
+        if 'activated_ledger_guard' in config:
+            from .business_writer_http import ActivatedLedgerGuards
+            self.peers = [(read_secret(peer['token_file']), peer) for peer in config['peers']]
+            if len({secret for secret, _ in self.peers}) != len(self.peers):
+                raise ValueError('ambiguous_activated_ledger_credential')
+            self.activated_ledger_guard = ActivatedLedgerGuards(config)
+            if 'activated_ledger_replica' in config:
+                from .business_writer_replica import ActivatedReplica
+                self.activated_ledger_replica = ActivatedReplica(config)
+            return
         from .channel_authority import validate_config as validate_carrier_config, validate_peer as validate_carrier_peer
         carrier_config = validate_carrier_config(config['channel_carrier']) if 'channel_carrier' in config else None
         if carrier_config is not None and (not config.get('node_id') or not config.get('ilink_account')):
@@ -59,6 +70,8 @@ class API:
                     # Ambiguous role/source/subject mappings are never resolved
                     # by peer order. Reject before opening the business ledger.
                     raise ValueError('ambiguous_ingress_credential')
+        from .business_writer_http import reject_unfenced_database
+        reject_unfenced_database(config['database'])
         self.store = Store(config['database'],
                            notification_policy=config.get('notification_policy'),
                            node_id=config.get('node_id'))
@@ -127,6 +140,12 @@ class API:
         return next((p for secret, p in self.peers if hmac.compare_digest(secret, supplied)), None)
 
     def dispatch(self, method, path, payload, peer):
+        guard = getattr(self, 'activated_ledger_guard', None)
+        if guard is not None:
+            replica = getattr(self, 'activated_ledger_replica', None)
+            if replica is not None and replica.handles(path, peer):
+                return replica.dispatch(method, path, payload, peer)
+            return guard.dispatch(method, path, payload, peer)
         role, node = peer.get('role'), peer.get('node')
         from .native_partial_continuation import dispatch as partial_dispatch
         partial = partial_dispatch(self, method, path, payload, peer)
@@ -222,8 +241,12 @@ class API:
         if method == 'POST' and path == '/v1/task/update' and worker:
             return self.store.update_task(payload['id'], node, payload['epoch'], payload.get('checkpoint'), payload.get('result'), payload.get('status'))
         if method == 'POST' and path == '/v1/tasks' and role == 'operator':
+            if 'operation_id' in payload:
+                raise ValueError('business_writer_activated_guard_required')
             return {'id': self.store.create_task(payload['input'], payload.get('required'), payload.get('parent_id'), payload.get('id'), payload.get('context'))}
         if method == 'POST' and path == '/v1/task/control' and role == 'operator':
+            if 'operation_id' in payload:
+                raise ValueError('business_writer_activated_guard_required')
             return self.store.control_task(payload['id'], payload['command'])
         if method == 'POST' and path == '/v1/agent/action' and worker:
             grants = peer.get('capabilities', [])
@@ -249,6 +272,8 @@ class API:
         if method == 'POST' and path == '/v1/notify/status' and role == 'operator':
             return self.store.send_status(payload['request_id'])
         if method == 'POST' and path == '/v1/task/status' and role in ('operator', 'viewer'):
+            if 'operation_id' in payload:
+                raise ValueError('business_writer_activated_guard_required')
             return self.store.task_status(payload['id'])
         if method == 'POST' and path == '/v1/tasks/retry-waiting' and role == 'operator':
             return self.store.retry_waiting()
@@ -315,8 +340,8 @@ class API:
         if path == '/v1/mesh/device-query':
             if method != 'POST' or query:
                 raise PermissionError('device_query_original_route_required')
-            from .device_query import inspect_device
-            return inspect_device(self.config.get('node_id'), payload, peer)
+            from .device_query import device_query_rpc
+            return device_query_rpc(self.network, payload, peer)
         if method == 'GET' and member and path == '/v1/mesh/hello':
             return self.network.hello()
         if method == 'GET' and member and path == '/v1/mesh/links':
@@ -561,11 +586,15 @@ def serve(config, ready=None):
     server.daemon_threads = True
     channel, supervisor = None, None
     try:
-        channel, supervisor = _start_channel(api, config)
+        if api.activated_ledger_guard is None:
+            channel, supervisor = _start_channel(api, config)
         if ready:
             ready(server, api, channel)
         server.serve_forever(poll_interval=0.5)
     finally:
+        replica = getattr(api, 'activated_ledger_replica', None)
+        if replica is not None:
+            replica.close()
         if supervisor is not None:
             # Bounded local cleanup is not remote iLink quiescence proof.
             supervisor.stop()

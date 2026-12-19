@@ -49,6 +49,16 @@ and binds it through the original phone session. The notification permission
 dialog opens only when Huawei has assigned a token and notification permission
 is missing. There is no per-message confirmation.
 
+On December 12 the enrolled phone had bound its token to the original Tokyo
+receiver. Push Kit v3 needs `payload.notification.category`. Use the default
+`MARKETING` category for this project without a self-classification grant.
+Huawei returned HTTP 200 with business code `80100003` on the old request.
+Preserve that original unknown receipt without replay. A subsequent model
+status notice received `80000000` and a provider request ID. This confirms
+provider acceptance only. WorkScheduler callback evidence is separate.
+See [Huawei's notification example](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/push-send-alert/)
+and [response codes](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-references/push-scenariozed-api-response/).
+
 An existing operator or authenticated `owner.notify` worker submits
 `POST /v1/phone/push` with `request_id` and `text` (up to 512 UTF-8 bytes).
 `POST /v1/phone/push/status` accepts the same `request_id` under the same sender
@@ -62,6 +72,24 @@ their own identities and behavior. [Huawei notification API](https://developer.h
 python3 -m assistant_mesh.cli --config /PRIVATE/worker.json notify-phone --request-id ORIGINAL_ID --text 'AMITA update'
 python3 -m assistant_mesh.cli --config /PRIVATE/worker.json notify-phone-status --request-id ORIGINAL_ID
 ```
+
+## Observe the system maintenance callback
+
+During a real WorkScheduler callback, the phone can post
+`mesh_phone_maintenance_observe` at its existing `/phone/node` endpoint.
+It uses the original `phone:node` credential and member session, with
+the exact callback UUID, start/end times, the installed native version code,
+active signed data version, and a bounded outcome. It sends after recording
+the local result. An identical retry returns the same observation. A delayed
+observation cannot replace a newer one.
+
+Use the private operator `POST /v1/phone/maintenance/observation` with
+`{"node_id":"ORIGINAL_PHONE_NODE"}` to read the latest receipt. The authority
+timestamps its receipt independently and labels it an authenticated device
+report. The call records no task or execution capability and does not renew
+presence or authorize scheduled work. The evidence describes that callback,
+with real OS scheduling and device adoption confirmed during handset acceptance.
+[Huawei bundle information API](https://developer.huawei.com/consumer/en/doc/harmonyos-references/js-apis-bundlemanager-bundleinfo/)
 
 ## App-owned agent workspace
 
@@ -86,6 +114,69 @@ Observe, reserve, accept, start, and settle all use the original task and
 operation identity. Removing the owner binding stops admission. A missing
 write result remains on the original operation for reconciliation. The kernel
 source is pinned to `e889325` in [harmony-agent-kernel](https://github.com/gih10012/harmony-agent-kernel).
+
+With the signed 0.7.10 client, HarmonyOS WorkScheduler can accept app-owned
+workspace assignments during a bounded background callback. The receiver
+derives the `:workspace-scheduled-v1` session from the original node
+credential. It advertises only the existing workspace capability for up to
+30 seconds and withdraws it after the callback. Foreground presence and the
+original owner, task, authorization and operation IDs are retained. The two
+execution paths use separate on-device journals with a shared process-safe
+workspace lock. Reconciliation uses the original saved operation and receipt.
+
+An authenticated maintenance receipt can report a confirmed original
+workspace receipt or an unconfirmed original outcome. A scheduled callback
+may be delayed by HarmonyOS. This execution window covers app-owned reads
+and atomic writes. GUI control and system permissions use their own paths.
+The current client schedules maintenance every four hours. To queue a new
+workspace assignment across that wait, the authority needs a durable fence
+for its original task and operation, and a way to establish its exact grant
+when that phone reconnects. A running turn's short task, pool and grant
+leases cannot by themselves cover that wait.
+
+## Handset acceptance for background operation
+
+After the same-signature upgrade and one initialization, leave the phone on
+Home or another app. Record the authenticated callback's native version, data
+version and original run ID. Match a newly assigned workspace task to its own
+original settlement. A maintenance receipt alone does not establish that
+specific task executed. For shared chat, reconcile the same original source
+event and conversation on both entrances.
+
+In 0.7.10 the screen receiver requires AMITA in the foreground for a new
+capture. An active capture can remain eligible after switching apps only
+while its OS-approved background ticket and original scope are valid. A test
+that starts capture in AMITA cannot verify background startup. Huawei's
+ordinary screen-capture API prompts for system consent, and its documented
+`CUSTOM_SCREEN_RECORDING` permission is limited to PC/2in1 and TV.
+[Huawei screen capture](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/avscreencapture-c-basic-process/)
+[Huawei restricted permissions](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/restricted-permissions/)
+
+For cold background capture, test one original owner-authorized operation in
+a bounded scheduler window. The Source must tie the window to that operation
+and the original GUI session. Recheck the existing grant and lease in
+pull, accept and start. Claim the one execution before calling the native API
+and report the actual authorization and release callbacks. Use the original
+attempt record after process death. Run this on the original handset with a
+different app visible to establish what system permission UI actually appears.
+
+The authenticated original Worker can queue an assignment while the phone is
+offline with `POST /v1/phone/workspace/assignment`. Send `operation_id`,
+`task_id`, `task_epoch` and the same `selection` object as the observation
+request, including the existing exact grant. The receiver saves the request in
+its original Store. Up to 32 requests can wait for the bound phone. The grant
+bounds how long an assignment can wait. The original task and Leader generation
+must still be current when the phone pulls. The phone can pull from its primary
+workspace session or a WorkScheduler window. A pull supplies the live
+observation and uses the existing pool and allocation checks to reserve the
+original operation. HarmonyOS determines when the scheduled window opens.
+
+The original Worker can read the saved request state with
+`POST /v1/phone/workspace/assignment/status` and `{"operation_id":"ORIGINAL_OP"}`.
+Retry submission with the same payload and operation ID. Once reserved, the
+operation follows the existing allocation and result protocol, including
+reconciliation of an unknown outcome. An expired allocation retains its
+original operation ID. Both assignment routes are private receiver RPCs.
 
 ## Real enrollment window
 

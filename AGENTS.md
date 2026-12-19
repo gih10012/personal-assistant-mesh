@@ -27,11 +27,13 @@ original operation when verified physical owner input conflicts. Offer continue
 or stop in Live View and show the operating capsule there. Keep all task and
 operation identities, the existing no-new-spend scope and the school pause.
 
-2026-11-24 owner policy for parallel agent work. Split independent work into
+2026-12-12 owner policy for parallel agent work. Split independent work into
 separate agents and worktrees. Set both model and reasoning effort explicitly by
 task difficulty and actual access. Start bounded implementation and review with
-GPT-6.2 Sol/high. Prefer GPT-6.1 Sol/max for deep repository investigation and
-GPT-6.2 Astra/xhigh for distributed ownership or complex recovery. Reassess from
+GPT-6.2 Sol/high. Prefer GPT-6.3 Astra/high for demanding investigation and
+GPT-6.3 Astra/xhigh for distributed ownership or complex recovery. Reserve max
+for deeper analysis. Use persistent for long tasks that benefit from sustained
+execution when supported by the actual account and runtime. Reassess from
 AA and real outcomes. Keep one owner for shared production, account actions and
 device operations. If an agent loses quota, keep its checkpoint and resume that
 work on a qualified route. Tell the owner through ClawBot if Root needs a model
@@ -72,7 +74,7 @@ Ordinary Codex sessions and non-Mesh development tooling keep their own
 configuration. Keep account credentials in their original runtime.
 
 
-Current owner decision, 2026-11-19. Follow docs/PLAN.md for the phone entrance release. Explicitly select BOTH model and reasoning effort by task difficulty when creating development subagents. Use GPT-6.2 Sol/high for bounded implementation, GPT-6.1 Sol/max for deep repository investigation and GPT-6.2 Astra/xhigh for difficult distributed ownership and recovery. These preferences supersede the October fixed development-team profile. If Root needs the owner to change Root's own model or effort, contact the owner through ClawBot.
+Follow docs/PLAN.md for the phone entrance release and the current parallel agent policy above for model selection.
 
 Current owner-approved contract: 2026-11-11 phone-control research correction,
 on top of the 2026-11-08 phone autonomy additions and

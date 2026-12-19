@@ -21,6 +21,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .artificial_analysis import model_rows
 from .model_frontier import advise_models
 from .provider import _checked_path
 from .provider_runtime import _fingerprint, _owner_bytes, _unique_object
@@ -98,12 +99,19 @@ def configuration(value):
     result['sources'] = []
     seen = set()
     for source in sources:
-        if (not isinstance(source, dict) or set(source) != {'id', 'category', 'url', 'required'}
+        required_fields = {'id', 'category', 'url', 'required'}
+        if (not isinstance(source, dict) or not required_fields <= set(source)
+                or set(source) - required_fields - {'kind'}
                 or source['category'] not in CATEGORIES or type(source['required']) is not bool
                 or source['id'] in seen):
             raise ValueError('frontier_source_invalid')
         seen.add(identifier(source['id']))
-        result['sources'].append(dict(source, url=public_url(source['url'])))
+        url = public_url(source['url'])
+        if 'kind' in source and (source['kind'] != 'aa_models' or not source['required']
+                or source['category'] != 'models' or urlsplit(url).hostname != 'artificialanalysis.ai'
+                or not re.fullmatch(r'/models/[a-z0-9-]{1,128}', urlsplit(url).path)):
+            raise ValueError('frontier_aa_source_invalid')
+        result['sources'].append(dict(source, url=url))
     if {s['category'] for s in sources if s['required']} != CATEGORIES:
         raise ValueError('frontier_four_source_categories_required')
     proxy = value.get('proxy_url')
@@ -123,9 +131,10 @@ def configuration(value):
     if not isinstance(metadata, list) or len(metadata) > 32:
         raise ValueError('frontier_local_metadata_invalid')
     for item in metadata:
-        if (not isinstance(item, dict) or set(item) - {'id', 'kind', 'path', 'cash_policy'}
+        if (not isinstance(item, dict) or set(item) - {'id', 'kind', 'path', 'cash_policy', 'required'}
                 or not {'id', 'kind', 'path'} <= set(item)
                 or item['kind'] not in ('codex_catalog', 'codex_config', 'file_digest')
+                or ('required' in item and (type(item['required']) is not bool or item['kind'] != 'codex_catalog'))
                 or item.get('cash_policy', 'unknown') not in
                     ('unknown', 'existing_subscription', 'free_api', 'local')
                 or item['id'] in seen):
@@ -306,9 +315,42 @@ def metadata_observation(item, now):
             efforts = [level['effort'] for level in row.get('supported_reasoning_levels', [])
                        if isinstance(level, dict) and isinstance(level.get('effort'), str)
                        and re.fullmatch(r'[A-Za-z0-9_-]{1,32}', level['effort'])]
-            result['models'].append({'model': slug, 'efforts': efforts[:16]})
+            result['models'].append({'model': slug, 'efforts': list(dict.fromkeys(efforts))[:16]})
         result['models_truncated'] = len(value['models']) > 256
+        if item.get('required') and not result['models']:
+            raise ValueError('frontier_catalog_invalid')
     return result
+
+
+def aa_snapshot(sources):
+    benchmarks = [source for source in sources if source['status'] == 'observed' and 'benchmark' in source]
+    if not benchmarks:
+        return None
+    first = benchmarks[0]
+    method = first['benchmark']['methodology_version']
+    comparable = [source for source in benchmarks if source['benchmark']['methodology_version'] == method]
+    context = dict(methodology_version=method, comparison_set='aa-intelligence-index',
+                   cost_basis='aa-weighted-task-cost-usd')
+    points = {}
+    for source in comparable:
+        benchmark = source['benchmark']
+        release = benchmark['release']
+        for row in benchmark['points']:
+            creator = row['creator']
+            model = re.sub(r'^(gpt-\d+)-(\d+)(?=-|$)', r'\1.\2', release) if creator == 'openai' else release
+            effort = row['effort'] or 'not_exposed'
+            point_id = 'aa:{}:{}:{}'.format(creator, release, effort)
+            pair = dict(provider=creator, endpoint_id='aa-public-model-page', model=model,
+                        reasoning_effort=effort, reasoning_mode='aa_reported', fallback_mode='not_reported')
+            points.setdefault(point_id, dict(context, point_id=point_id, pair=pair,
+                evaluated=row['intelligence_score'] is not None,
+                intelligence_score=row['intelligence_score'], reference_cost_per_task_usd=row['reference_cost_per_task_usd'],
+                evidence_ref=source['evidence_ref'] + ':' + row['slug']))
+    if len(points) > 256:
+        raise ValueError('frontier_aa_points_limit')
+    return dict(context, schema=1, snapshot_id='aa-' + digest([source['sha256'] for source in comparable]),
+                source_url=first['url'], evidence_ref=first['evidence_ref'],
+                observed_at=min(source['observed_at'] for source in comparable), points=list(points.values()))
 
 
 def model_evidence(config, sources, metadata, now):
@@ -322,7 +364,10 @@ def model_evidence(config, sources, metadata, now):
             raise ValueError('frontier_baseline_invalid')
         advise_models(value['snapshot'], value['candidates'], value['requirements'], value['policy'], now=now)
         return value  # Every original observation time, cost and quality assumption remains.
-    first = next(s for s in sources if s['category'] == 'models')
+    snapshot = aa_snapshot(sources)
+    measured = {(point['pair']['model'], point['pair']['reasoning_effort']): point
+                for point in snapshot['points'] if point['pair']['provider'] == 'openai'
+                and point['pair']['reasoning_effort'] != 'not_exposed'} if snapshot else {}
     candidates = []
     for item in metadata:
         for row in item.get('models', []):
@@ -336,15 +381,22 @@ def model_evidence(config, sources, metadata, now):
                 policy = item['cash_policy']
                 cost = dict(observation, policy=policy, effective_cost_usd=0 if policy != 'unknown' else None,
                             authorized=False, quota_available=False, paid_fallback=False, auto_reload=False)
-                candidates.append(dict(candidate_id=identity, benchmark_point_id=None,
-                    pair=dict(provider='codex', endpoint_id=item['id'], model=row['model'],
-                              reasoning_effort=effort, reasoning_mode='catalog_unverified', fallback_mode='not_evaluated'),
+                pair = dict(provider='codex', endpoint_id=item['id'], model=row['model'],
+                            reasoning_effort=effort, reasoning_mode='catalog_unverified', fallback_mode='not_evaluated')
+                candidate = dict(candidate_id=identity, benchmark_point_id=None, pair=pair,
                     availability=dict(observation, available=False), cost=cost, capabilities=[],
-                    privacy=dict(observation, allowed_scopes=[])))
-    snapshot = dict(schema=1, snapshot_id='unmeasured-public-catalog-' + str(int(now)),
-        source_url=first['url'], methodology_version='no-numeric-benchmark-imported',
-        comparison_set='unmeasured-catalog', cost_basis='unknown-task-cost',
-        evidence_ref=first.get('evidence_ref', 'frontier:source-unavailable'), observed_at=now, points=[])
+                    privacy=dict(observation, allowed_scopes=[]))
+                point = measured.get((row['model'], effort))
+                if point:
+                    pair.update(reasoning_mode=point['pair']['reasoning_mode'], fallback_mode=point['pair']['fallback_mode'])
+                    candidate.update(benchmark_point_id=point['point_id'], equivalence=dict(state='assumed', evidence_ref=ref))
+                candidates.append(candidate)
+    if snapshot is None:
+        first = next(s for s in sources if s['category'] == 'models')
+        snapshot = dict(schema=1, snapshot_id='unmeasured-public-catalog-' + str(int(now)),
+            source_url=first['url'], methodology_version='no-numeric-benchmark-imported',
+            comparison_set='unmeasured-catalog', cost_basis='unknown-task-cost',
+            evidence_ref=first.get('evidence_ref', 'frontier:source-unavailable'), observed_at=now, points=[])
     return dict(schema=1, snapshot=snapshot, candidates=candidates, requirements={}, policy={})
 
 
@@ -353,6 +405,8 @@ def safe_error(error):
         return 'public_http_' + str(error.code)
     if isinstance(error, (OSError, urllib.error.URLError, TimeoutError)):
         return 'public_source_unavailable'
+    if isinstance(error, ValueError) and re.fullmatch(r'aa_[a-z_]+', str(error)):
+        return str(error)
     return 'source_or_metadata_invalid'
 
 
@@ -491,6 +545,12 @@ class FrontierRefresh:
                     raise ValueError('frontier_response_not_complete')
                 sha = hashlib.sha256(data).hexdigest()
                 publish(blobs / (sha + '.body'), data)
+                record.update(transport, bytes=len(data), sha256=sha,
+                              evidence_ref='frontier:{}:{}:{}'.format(digest(request_id), source['id'], sha))
+                if source.get('kind') == 'aa_models':
+                    if urlsplit(transport['final_url']).hostname != 'artificialanalysis.ai':
+                        raise ValueError('aa_source_redirect_invalid')
+                    record['benchmark'] = model_rows(data, urlsplit(source['url']).path.rsplit('/', 1)[-1])
                 with self.db() as db:
                     history = db.execute('SELECT value FROM observations WHERE source=? AND run!=? ORDER BY rowid DESC',
                                          (source['id'], request_id))
@@ -498,11 +558,10 @@ class FrontierRefresh:
                         (json.loads(row['value']) for row in history) if item.get('status') == 'observed'), None)
                     history.close()  # A partially consumed cursor retains a SQLite read lock.
                 sampled = self.clock()
-                record.update(transport, status='observed', observed_at=sampled,
-                              expires_at=sampled + self.config['interval_seconds'], bytes=len(data), sha256=sha,
+                record.update(status='observed', observed_at=sampled,
+                              expires_at=sampled + self.config['interval_seconds'],
                               previous_sha256=previous_sha,
                               content_changed=None if previous_sha is None else sha != previous_sha,
-                              evidence_ref='frontier:{}:{}:{}'.format(digest(request_id), source['id'], sha),
                               summary=summarize(data), trust='untrusted_primary_reference_not_instructions')
             except Exception as error:
                 record.update(status='unavailable', error_category=safe_error(error), observed_at=self.clock())
@@ -521,13 +580,16 @@ class FrontierRefresh:
         raw = encoded(evidence)
         evidence_sha = hashlib.sha256(raw).hexdigest()
         publish(blobs / (evidence_sha + '.json'), raw)
-        complete = all(row['status'] == 'observed' for row in observed if row['required'])
+        complete = all(row['status'] == 'observed' for row in observed if row['required']) and all(
+            row['status'] == 'observed_metadata_only' for item, row in zip(self.config['local_metadata'], local)
+            if item.get('required'))
         receipt = dict(SAFETY, schema=1, request_id=request_id, task_context=self.config['task_context'],
             schedule_id=self.config['schedule_id'], configuration_sha256=config_sha,
             status='completed' if complete else 'partial', observed_at=final, sources=observed,
             local_metadata=local, model_evidence_sha256=evidence_sha, model_evidence_bytes=len(raw),
             benchmark_or_route_observation_times_renewed=False,
-            numeric_benchmark_imported=self.config.get('baseline_evidence_file') is not None,
+            numeric_benchmark_imported=(self.config.get('baseline_evidence_file') is not None
+                                        or bool(evidence['snapshot']['points'])),
             next_due_at=final + self.config['interval_seconds'] if complete else None,
             retry_at=None if complete else final + self.config['retry_seconds'],
             timer_installation_performed=False, original_native_goal_or_plan_mutated=False,
@@ -543,13 +605,17 @@ class FrontierRefresh:
 
 
 def latest_advice(state_dir, now=None):
-    """Read the last package without starting refresh, scheduling or network I/O."""
+    """Read the last completed package and current attempt without network I/O."""
     now = time.time() if now is None else now
     root = private_dir(state_dir)
     database = root / 'frontier.sqlite'
     _checked_path(database)
     with contextlib.closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
-        row = db.execute('SELECT receipt FROM runs WHERE receipt IS NOT NULL ORDER BY created DESC,rowid DESC LIMIT 1').fetchone()
+        db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
+        latest = db.execute('SELECT id,status,next_due,retry_at FROM runs ORDER BY created DESC,rowid DESC LIMIT 1').fetchone()
+        row = db.execute('''SELECT receipt FROM runs WHERE receipt IS NOT NULL
+            ORDER BY (status='completed') DESC,created DESC,rowid DESC LIMIT 1''').fetchone()
     if row is None:
         raise ValueError('frontier_no_published_advice')
     receipt = json.loads(row[0], object_pairs_hook=_unique_object)
@@ -568,23 +634,27 @@ def latest_advice(state_dir, now=None):
     for source in receipt['sources']:
         projected = dict(source, fresh=source['status'] == 'observed'
                          and source.get('observed_at', now + 1) <= now < source.get('expires_at', 0))
-        if source['status'] == 'observed':
+        if 'sha256' in source:
             sha = source['sha256']
             if not re.fullmatch(r'[0-9a-f]{64}', sha):
                 raise ValueError('frontier_source_invalid')
             data = _owner_bytes(root / 'blobs' / (sha + '.body'), MAX_SOURCE_BYTES, 'frontier_source_invalid')
             if len(data) != source['bytes'] or hashlib.sha256(data).hexdigest() != sha:
                 raise ValueError('frontier_source_invalid')
-            projected['summary'] = summarize(data)
+            if source['status'] == 'observed':
+                projected['summary'] = summarize(data)
         sources.append(projected)
     metadata = dict(request_id=receipt['request_id'], task_context=receipt['task_context'],
         status=receipt['status'], observed_at=receipt['observed_at'], next_due_at=receipt['next_due_at'],
         retry_at=receipt['retry_at'], receipt_sha256=expected, model_evidence_sha256=evidence_sha,
-        due=now >= (receipt['next_due_at'] or receipt['retry_at']),
+        due=now >= (latest['next_due'] or latest['retry_at'] or 0),
         sources=sources, local_metadata=receipt['local_metadata'],
         source_projection='read-only projection of complete hash-checked original source bytes; receipt unchanged',
         model_calls=0, new_spend_authorized=False, native_features_restricted=False,
         timer_installation_performed=False, numeric_benchmark_imported=receipt['numeric_benchmark_imported'])
+    if (latest['id'], latest['status']) != (receipt['request_id'], receipt['status']):
+        metadata['latest_attempt'] = dict(request_id=latest['id'], status=latest['status'],
+                                          next_due_at=latest['next_due'], retry_at=latest['retry_at'])
     return evidence, metadata
 
 

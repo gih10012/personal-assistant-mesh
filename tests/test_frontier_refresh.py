@@ -193,6 +193,88 @@ class FrontierRefreshTests(unittest.TestCase):
         self.assertIn('effective_cost_or_authority_unknown', advice['records'][0]['reasons'])
         self.assertIsNone(advice['recommendation'])
 
+    def aa_runtime(self):
+        release = 'gpt-6-3-astra'
+        self.config['sources'].append(dict(id='aa-model', category='models', kind='aa_models',
+                                          url='https://artificialanalysis.ai/models/' + release, required=True))
+        catalog = self.root / 'native-catalog.json'
+        efforts = ['high', 'xhigh', 'max', 'persistent', 'ultra']
+        catalog.write_text(json.dumps({'models': [{'slug': model, 'supported_reasoning_levels': [
+            {'effort': effort} for effort in efforts]} for model in ('gpt-6.3-astra', 'gpt-6.3-astra-preview')]}))
+        self.config['local_metadata'] = [dict(id='native-route', kind='codex_catalog', path=str(catalog), required=True)]
+        rows = [dict(slug=release + '-' + effort, creator={'slug': 'openai'}, release={'slug': release},
+                     effort={'slug': effort}, intelligenceIndex=50 + index,
+                     intelligenceIndexCostPerTask={'cost': {'total': 0.5 + index}})
+                for index, effort in enumerate(efforts[:-1])]
+        flight = '4a:' + json.dumps(['$', '$L3', None, dict(initialModels=rows, defaultModels=[])]) + '\n'
+        frames = [json.dumps([1, chunk]) for chunk in (flight[:100], flight[100:])]
+        body = ['<p>Artificial Analysis Intelligence Index v9.0.1</p>']
+        body.extend('<script>self.__next_f.push({})</script>'.format(frame) for frame in frames)
+        payload = [''.join(body).encode()]
+
+        def fetch(source, config):
+            if source['id'] == 'aa-model':
+                self.calls.append(source['id'])
+                return payload[0], {'http_status': 200, 'final_url': source['url'], 'content_type': 'text/html'}
+            return self.fetch(source, config)
+
+        return FrontierRefresh(self.config, fetch=fetch, clock=lambda: self.now[0]), payload, catalog
+
+    def test_aa_model_chart_joins_only_matching_native_variants(self):
+        runtime, _, _ = self.aa_runtime()
+        receipt = runtime.run_due()
+        self.assertEqual('completed', receipt['status'])
+        self.assertTrue(receipt['numeric_benchmark_imported'])
+        advice = model_advice({'model_refresh_dir': self.config['state_dir']}, now=NOW)
+        self.assertIsNone(advice['recommendation'])
+        measured = {row['pair']['reasoning_effort']: row for row in advice['records'] if 'intelligence_score' in row}
+        self.assertEqual(dict(high=50, xhigh=51, max=52, persistent=53),
+                         {effort: row['intelligence_score'] for effort, row in measured.items()})
+        self.assertEqual(4, len({row['benchmark_point_id'] for row in measured.values()}))
+        for row in measured.values():
+            self.assertEqual('gpt-6.3-astra', row['pair']['model'])
+            self.assertEqual('assumed_same_variant_route', row['quality_equivalence'])
+            self.assertIn(receipt['sources'][-1]['sha256'], row['benchmark_evidence_ref'])
+            self.assertIn('route_not_currently_available', row['reasons'])
+        for row in advice['records']:
+            if row['pair']['model'].endswith('-preview') or row['pair']['reasoning_effort'] == 'ultra':
+                self.assertIsNone(row['benchmark_point_id'])
+
+    def test_aa_parse_and_required_catalog_failures_keep_last_completed_package(self):
+        runtime, payload, catalog = self.aa_runtime()
+        success = runtime.run_due()
+        self.now[0] = success['next_due_at']
+        original, payload[0] = payload[0], b'<title>Upstream could not load chart data</title>'
+        failure = runtime.run_due()
+        self.assertEqual('partial', failure['status'])
+        failed_source = failure['sources'][-1]
+        self.assertEqual('aa_index_version_unavailable', failed_source['error_category'])
+        self.assertTrue((self.root / 'state' / 'blobs' / (failed_source['sha256'] + '.body')).exists())
+        evidence, readback = latest_advice(self.config['state_dir'], now=self.now[0])
+        self.assertEqual(success['receipt_sha256'], readback['receipt_sha256'])
+        self.assertEqual(failure['request_id'], readback['latest_attempt']['request_id'])
+        self.assertEqual(NOW, evidence['snapshot']['observed_at'])
+
+        self.now[0] = failure['retry_at']
+        payload[0] = original
+        catalog_text = catalog.read_text()
+        catalog.unlink()
+        no_catalog = runtime.run_due()
+        self.assertEqual(failure['request_id'], no_catalog['request_id'])
+        self.assertEqual('partial', no_catalog['status'])
+        self.assertEqual('unavailable', no_catalog['local_metadata'][0]['status'])
+        _, readback = latest_advice(self.config['state_dir'], now=self.now[0])
+        self.assertEqual(success['receipt_sha256'], readback['receipt_sha256'])
+
+        self.now[0] = no_catalog['retry_at']
+        catalog.write_text(catalog_text)
+        recovered = runtime.run_due()
+        self.assertEqual(failure['request_id'], recovered['request_id'])
+        self.assertEqual('completed', recovered['status'])
+        _, readback = latest_advice(self.config['state_dir'], now=self.now[0])
+        self.assertEqual(recovered['receipt_sha256'], readback['receipt_sha256'])
+        self.assertEqual(3, self.calls.count('aa-model'))
+
     def test_owned_nonsecret_config_reads_only_model_scalars_never_executes_wrapper(self):
         path = self.root / 'config.toml'
         path.write_text('model = "changing-model"\nmodel_reasoning_effort = "new-effort"\n'

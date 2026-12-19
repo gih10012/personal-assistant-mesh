@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for AMITA preference revisions
+
+[Timer]
+OnActiveSec=20s
+OnUnitInactiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

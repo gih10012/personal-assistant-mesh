@@ -4,8 +4,9 @@ import { isAbsolute } from 'node:path';
 import { need } from './codec.mjs';
 import { VoterDriver, flusher, pollExchanges } from './driver.mjs';
 import { FileStore, sqliteStore } from './storage-node.mjs';
-import { loadNodeVoter } from './loader-node.mjs';
-import { handle, transport } from './http.mjs';
+import { loadNodeVoter, loadSnapshotCandidate } from './loader-node.mjs';
+import { handle } from './http.mjs';
+import { nodeTransport } from './transport-node.mjs';
 
 process.umask(0o077);
 const configPath = process.argv[2]; need(configPath && isAbsolute(configPath), 'private_config_argument');
@@ -17,12 +18,21 @@ need(local.listen && (local.listen.socket && isAbsolute(local.listen.socket) ||
   local.listen.host === '127.0.0.1' && Number.isInteger(local.listen.port) && local.listen.port > 1023 && local.listen.port < 65536),
 'loopback_or_private_uds_only');
 if (local.listen.socket) need(!existsSync(local.listen.socket), 'original_socket_exists_do_not_replace');
+const send = nodeTransport(local.voter, local.tls_race_hosts);
+const snapshots = Object.hasOwn(local, 'snapshot_artifact_directory');
+need(!snapshots || !Object.hasOwn(local, 'artifact_directory'), 'single_voter_artifact_selection');
+need(local.snapshot_compaction_enabled === undefined || (typeof local.snapshot_compaction_enabled === 'boolean' &&
+  (!local.snapshot_compaction_enabled || snapshots)), 'snapshot_compaction_configuration');
+const Voter = snapshots ?
+  await loadSnapshotCandidate(local.snapshot_artifact_directory) : await loadNodeVoter(local.artifact_directory);
 const store = local.storage === 'sqlite' ? await sqliteStore(local.state_directory) : new FileStore(local.state_directory);
-const driver = new VoterDriver({ Voter: await loadNodeVoter(local.artifact_directory), store, config: local.voter });
+const driver = new VoterDriver({ Voter, store, config: local.voter, allowCompaction: local.snapshot_compaction_enabled });
 await driver.start();
-const send = transport(driver.config), flush = flusher(driver, send);
+const flush = flusher(driver, send);
 let timer = null, stopping = false;
-const laterFlush = () => { void flush().catch(error => console.error(String(error))); };
+const laterFlush = () => {
+  if (!driver.dead) void flush().catch(error => console.error(String(error)));
+};
 const server = http.createServer(async (incoming, outgoing) => {
   try {
     let length = 0; const chunks = [];
@@ -42,13 +52,13 @@ const options = local.listen.socket ? { path: local.listen.socket } : { host: '1
 await new Promise((resolve, reject) => { server.once('error', reject); server.listen(options, resolve); });
 if (local.listen.socket) chmodSync(local.listen.socket, 0o600);
 async function tick() {
-  if (stopping) return;
+  if (stopping || driver.dead) return;
   const expiredAtStart = driver.expired(), due = Date.now() + driver.config.tick_ms;
   try {
     await driver.tick();
     await Promise.all([flush(), pollExchanges(driver, send)]);
   } catch (error) { console.error(String(error)); }
-  if (!stopping && !expiredAtStart) schedule(due);
+  if (!stopping && !driver.dead && !expiredAtStart) schedule(due);
 }
 function schedule(due) {
   const next = Math.min(due, driver.config.qualification_until_ms ?? Infinity);

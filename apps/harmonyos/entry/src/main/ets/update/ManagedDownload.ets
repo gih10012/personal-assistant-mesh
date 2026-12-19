@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { request } from '@kit.BasicServicesKit';
 import { NodeCredential } from '../security/NodeCredentialStore';
-import { Artifact, DataManifest, DownloadRecord, requireUpdate } from './Manifest';
+import { Artifact, DataManifest, DownloadRecord, UpdateTrust, requireUpdate, trustedArtifactUrl } from './Manifest';
 import { UpdateDB } from './UpdateDB';
 import { UpdateFiles } from './UpdateFiles';
 
@@ -25,7 +25,7 @@ export class ManagedDownload {
     for (let index: number = 0; index < records.length; index++) { if (records[index].id === id) { return records[index]; } }
     return null;
   }
-  async reconcile(db: UpdateDB, manifest: DataManifest, credential: NodeCredential): Promise<void> {
+  async reconcile(db: UpdateDB, manifest: DataManifest, credential: NodeCredential, trust: UpdateTrust): Promise<void> {
     this.ready();
     const records: DownloadRecord[] = await db.downloads();
     const files: UpdateFiles = new UpdateFiles(this.context);
@@ -80,7 +80,7 @@ export class ManagedDownload {
         }
         const info: request.agent.TaskInfo = await request.agent.show(row.tid);
         requireUpdate(info.title === row.id && info.action === request.agent.Action.DOWNLOAD &&
-          (info.url === undefined || info.url === item.url) &&
+          (info.url === undefined || trustedArtifactUrl(info.url, item.sha256, trust)) &&
           (info.saveas === undefined || info.saveas === row.file), 'update_original_download_changed');
         if (info.progress.state === request.agent.State.COMPLETED) {
           await files.acceptDownload(item, row.file);

@@ -89,6 +89,10 @@ class PhoneAuthorityTests(unittest.TestCase):
         stored = self.report('result', receipt_id='receipt', result={
             'bytes': len(raw), 'sha256': digest, 'base64': base64.b64encode(raw).decode()})
         self.assertEqual('phone-result:' + digest, stored['result_reference'])
+        self.call('mesh_node_update', control_id='offline-after-result-ack', capabilities=[], online=False)
+        self.original.now += 200
+        observed = self.report('inspect', report_id='original-background-reconciliation')
+        self.assertEqual(started['epoch'], observed['dispatch'][0]['epoch'])
         settled = self.report('settle', epoch=started['epoch'], receipt_id='receipt', outcome='completed', evidence=evidence)
         self.assertEqual('completed', settled['state'])
         result = self.service.read_result(self.original.actor, 'op', 'target')

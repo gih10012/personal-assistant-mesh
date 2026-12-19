@@ -57,7 +57,10 @@ def service_jwt(account, now):
 
 
 def send_alert(project, auth, token, text, test_message):
-    body = {'payload': {'notification': {'title': 'AMITA', 'body': text, 'clickAction': {'actionType': 0}}},
+    # Push Kit v3 requires a category. The enrolled app has no special
+    # self-classification entitlement, so use Huawei's default category.
+    body = {'payload': {'notification': {'category': 'MARKETING', 'title': 'AMITA',
+                                         'body': text, 'clickAction': {'actionType': 0}}},
             'target': {'token': [token]}, 'pushOptions': {'ttl': 900, 'testMessage': test_message}}
     req = Request('https://push-api.cloud.huawei.com/v3/' + project + '/messages:send', data=_json(body),
                   headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + auth, 'push-type': '0'})
@@ -86,6 +89,11 @@ def send_alert(project, auth, token, text, test_message):
         detail['provider_request_id'] = vendor
     if status == 200 and code == '80000000' and 'provider_request_id' in detail:
         return 'accepted', detail
+    # Huawei can return HTTP 200 for an explicitly invalid message structure.
+    # Leave lost or unfamiliar responses unknown. Do not persist raw vendor
+    # messages, which can include tokens or message contents.
+    if status == 200 and code == '80100003':
+        return 'rejected', detail
     if status in (400, 401, 403, 404) and code != '80000000':
         return 'rejected', detail
     return 'unknown', detail

@@ -45,6 +45,37 @@ these callback records. `scheduled=true` in the original updater means only OS
 registration. It is not proof of callback execution, permanent availability,
 network connectivity, inference or a background business dispatch.
 
+## Scheduler observation
+
+The existing private operator lookup `POST /v1/phone/maintenance/observation`
+accepts the original phone's `node_id`. The latest terminal result remains
+in `report`, including explicit `callback_failed` and `stopped` outcomes.
+The optional `registration.report` records the OS job readback or a failed
+reconciliation. Only `callback_start.report` records the callback entering
+the supervisor. Match the start and terminal `run_id` before attributing an
+outcome to a new start. A start alone leaves the result unknown. All
+receipts use `live: false`. Device timestamps may predate authority arrival.
+
+For native build `1000021`, an observation whose phase is `registration` and
+outcome is `registered` also exposes `registration.parameters_status` in the
+operator lookup. The original payload stays unchanged. This build uses
+`error_code` 0 for `matched`, -2 for `incomplete` (an optional field was
+omitted), and -3 for `mismatch` (at least one returned field differed).
+These cover persistence, repetition, interval, network, battery and storage.
+All three preserve the registered job. An absent status carries no parameter
+evidence. Other outcomes keep their original error codes. Add subsequent
+builds to `PARAMETER_READBACK_BUILDS` only when they retain this convention.
+
+The phone queues diagnostics before transport, retaining up to 128 entries
+for seven days. Registration and callback completion can each recover two
+pending observations within their remaining time budget. The phone advances
+a per-binding cursor before each retry. Failed reports retain the same payload
+and can be retried when the cursor wraps. The outbox uses
+the original node, session, mesh and authority binding and stores no bearer
+token. The authority retains 32 recent observations per phase for duplicate
+detection. Existing pre-upgrade local journal rows have no reliable original
+package version and session, so the app leaves them local.
+
 ## API26 evidence and real eligibility
 
 Reviewed installed commercial SDK: CLT26.0.0.851 / SDK26.0.0.105, under

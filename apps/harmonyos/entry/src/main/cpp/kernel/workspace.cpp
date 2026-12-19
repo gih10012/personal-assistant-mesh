@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdexcept>
@@ -31,6 +32,7 @@ public:
     }
     ~Descriptor() { if (fd_ >= 0) close(fd_); }
     int get() const { return fd_; }
+    int release() { return std::exchange(fd_, -1); }
 
 private:
     int fd_;
@@ -65,12 +67,12 @@ void write_all(int output, std::string_view data) {
     }
 }
 
-std::string read_file(const WorkspaceFile &file) {
+std::string read_file(const WorkspaceFile &file, std::size_t max_bytes) {
     Descriptor source(openat(file.parent.get(), file.leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     struct stat info{};
     if (fstat(source.get(), &info) != 0) failed("fstat");
     if (!S_ISREG(info.st_mode)) throw std::invalid_argument("workspace input must be a regular file");
-    if (info.st_size > static_cast<off_t>(harmony_agent::workspace_file_limit)) throw std::runtime_error("file is larger than 16 MiB");
+    if (info.st_size > static_cast<off_t>(max_bytes)) throw std::runtime_error("workspace read limit exceeded");
     std::string contents;
     char buffer[16384];
     for (;;) {
@@ -80,14 +82,14 @@ std::string read_file(const WorkspaceFile &file) {
             if (errno == EINTR) continue;
             failed("read");
         }
-        if (contents.size() + count > harmony_agent::workspace_file_limit) {
-            throw std::runtime_error("file is larger than 16 MiB");
+        if (contents.size() + count > max_bytes) {
+            throw std::runtime_error("workspace read limit exceeded");
         }
         contents.append(buffer, static_cast<std::size_t>(count));
     }
 }
 
-void write_file(const WorkspaceFile &file, std::string_view contents) {
+void write_file(const WorkspaceFile &file, std::string_view contents, std::string_view temporary_scope = "workspace") {
     const int parent = file.parent.get();
     struct stat current{};
     if (fstatat(parent, file.leaf.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -95,7 +97,7 @@ void write_file(const WorkspaceFile &file, std::string_view contents) {
     } else if (errno != ENOENT) {
         failed("fstatat");
     }
-    const std::string temporary = ".harmony-agent-write-" + std::to_string(getpid());
+    const std::string temporary = ".harmony-agent-write-" + std::string(temporary_scope) + '-' + std::to_string(getpid());
     Descriptor output(openat(parent, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     try {
         write_all(output.get(), contents);
@@ -116,13 +118,48 @@ Descriptor workspace_root(const std::string &root) {
     return Descriptor(open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
 }
 
+constexpr std::size_t journal_limit = 64 * 1024 * 1024;
+const char *journal_name(bool scheduled) { return scheduled ? ".scheduled-work-v1.json" : ".foreground-work-v1.json"; }
+
 }  // namespace
 
-std::string harmony_agent::read_workspace_file(const std::string &root, std::string_view path) {
-    return read_file(resolve_file(workspace_root(root), path));
+std::string harmony_agent::read_workspace_file(const std::string &root, std::string_view path, std::size_t max_bytes) {
+    if (max_bytes > workspace_file_limit) throw std::invalid_argument("workspace read limit invalid");
+    return read_file(resolve_file(workspace_root(root), path), max_bytes);
 }
 
 void harmony_agent::write_workspace_file(const std::string &root, std::string_view path, std::string_view contents) {
     if (contents.size() > workspace_file_limit) throw std::runtime_error("file is larger than 16 MiB");
     write_file(resolve_file(workspace_root(root), path), contents);
+}
+
+int harmony_agent::try_workspace_work_lock(const std::string &files_dir) {
+    const auto directory = workspace_root(files_dir);
+    // Never remove the lock inode. The kernel releases its ownership when the
+    // descriptor closes, including when a process dies during native work.
+    Descriptor lock(openat(directory.get(), ".workspace-work-v1.lock",
+                           O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600));
+    struct stat info{};
+    if (fstat(lock.get(), &info) != 0) failed("workspace lock fstat");
+    if (!S_ISREG(info.st_mode)) throw std::invalid_argument("workspace lock must be a regular file");
+    if (flock(lock.get(), LOCK_EX | LOCK_NB) == 0) return lock.release();
+    if (errno == EWOULDBLOCK) return -1;
+    failed("workspace work lock");
+}
+
+std::string harmony_agent::read_workspace_work_journal(const std::string &files_dir, bool scheduled) {
+    const WorkspaceFile file{workspace_root(files_dir), journal_name(scheduled)};
+    try {
+        auto contents = read_file(file, journal_limit);
+        if (contents.empty()) throw std::runtime_error("workspace work journal empty");
+        return contents;
+    } catch (const std::system_error &error) {
+        if (error.code().value() != ENOENT) throw;
+        return {};
+    }
+}
+
+void harmony_agent::write_workspace_work_journal(const std::string &files_dir, bool scheduled, std::string_view contents) {
+    if (contents.empty() || contents.size() > journal_limit) throw std::invalid_argument("workspace journal size invalid");
+    write_file({workspace_root(files_dir), journal_name(scheduled)}, contents, scheduled ? "scheduled" : "foreground");
 }
