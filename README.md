@@ -1,12 +1,14 @@
 # Personal Assistant Mesh
 
+**开发先查[共用开发登记簿](https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md)，再读 [Dot 接手卡](docs/SWARM.md)。** [当前目标](docs/GOAL.md) · [下一步](docs/PLAN.md) · [任务清单](docs/TASKS.json) · [分支核对](docs/SWARM-BRANCHES-2026-12-19.md)
+
 面向通用个人助理的持久执行与能力网络。以 Dots 的长任务、连续上下文、主动协作为产品对标，使用 **Codex 原生 app-server 为主、显式配置的 Pi 为备选**，不是 OpenClaw/OpenCode 扩展，也不是 OpenAI Dots 的源码。
 
 产品入口基于真实 fork：[personal-assistant-dots](https://github.com/gih10012/personal-assistant-dots)。控制面不依赖面板在线；面板是任务、能力和成果的观察窗口，不是模型的工具白名单。
 
 持续执行以 [GOAL](docs/GOAL.md)、[PLAN](docs/PLAN.md) 和 [TASKS](docs/TASKS.json) 续接；任务有稳定 ID、依赖、负责人、下一步与验收条件。此清单是项目协调记录，实际执行状态仍以认证运行账本和证据为准。
 
-[2026-10-10 状态交接](docs/STATUS-2026-10-10.md)：底层互联/部分任务可用，Chat 原生 tools、官方 Codex Cloud 和 ClawBot 多节点接管未验收。内部 `cloud` 是 Alibaba VPS，不是 OpenAI Codex Cloud；下一片并行推进真实出口、沟通容灾和 [Codex/Pi 多模型](docs/MODEL-PROVIDERS-RESEARCH.md)。
+工作台已有任务树、检索、计划和文档的只读视图。下一步是让这些视图在授权宿主中读取同一个真实项目。历史交接按日期查阅，不据旧记录判断当前部署或授权。
 
 ## 设计方向
 

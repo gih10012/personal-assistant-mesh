@@ -1,5 +1,23 @@
 # AMITA working contract
 
+## Where to start
+
+**Before creating a worktree**, read the latest [shared work log](https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md)
+on the Mesh repository's `coordination/amita` branch. Reserve one row with the
+original task ID, owner, purpose, expected result, repository, base SHA, planned
+branch and start time. Confirm the remote row before starting. Update the same
+row immediately when work starts, changes hands, stalls, ships or stops.
+Include the commit or PR, verification and next action. If a worker lacks
+write access, the coordinator records and confirms the entry for it.
+Never force-push the log. Refresh the file and merge just your row on conflict.
+
+Read [the Dot handoff](docs/SWARM.md) and `current_work` in [TASKS.json](docs/TASKS.json)
+before assigning work. An explicit owner pause overrides scheduled checks and
+quota recovery. On an explicit resume, Dot restores the original Astra
+coordinator and hands it one outcome. Do not start another coordinator.
+Use the dated branch inventory to avoid repeating work already delivered.
+Archived progress notes describe prior observations and confer no permission.
+
 2026-11-26 device execution. Keep the open HarmonyOS agent kernel separate
 from AMITA routing. Provide device-bound Computer Use, files and shell, plus
 an on-device Codex or Pi integration based on actual compatible runtimes.
@@ -220,29 +238,11 @@ history, media and channel tools for WeChat conversations.
 
 ## Collaboration and boundaries
 
-For the current phone-to-HA implementation, the owner explicitly selects
-`gpt-6.1-sol` with `high` reasoning for development subagents because Astra
-capacity is exhausted. Use explicit spawn settings and resume their original
-worktrees/checkpoints. This is not a restriction on AMITA's autonomous network
-model/effort selection or a reason to recreate business/native tasks.
-
-Computer-use exception, explicitly requested by the owner on 2026-10-27:
-prefer `gpt-6.1-terra` / `max` for screen/browser/desktop interaction, including
-this development team and AMITA's own agents. Use a qualified dedicated worker
-when the current coordinator cannot change its own model. Preserve the exact
-task and operation when handing off. Read
-docs/COMPUTER-USE-MODEL-POLICY-2026-10-27.md. AMITA is responsible for evaluating
-new models and configurations itself, using current official releases, actual
-account/tool access, task outcomes and marginal cost; do not wait for the owner
-to name each upgrade or turn this preference into a permanent whitelist.
-
-Current development-team override, 2026-10-29: the owner explicitly stopped the
-Terra specialist approach and asked Root to perform Computer Use directly and
-serially. Do not launch another GUI specialist for this phone/signing work.
-Keep the existing native specialist session and private signing materials;
-never run two desktop operators concurrently. This overrides the development
-delegation recommendation above, without imposing a permanent model ban on
-AMITA's autonomous future selections.
+Use the current model and effort policy above. Preserve original checkpoints
+when a qualified route becomes available. The development coordinator is the
+sole desktop operator for shared devices and signing. AMITA may select an
+appropriate Computer Use model when a device is available. See the
+[device policy](docs/COMPUTER-USE-MODEL-POLICY-2026-10-27.md).
 
 Independent implementation/research/review uses separate branches/worktrees in
 parallel. Root alone writes coordination files and mutates shared production,
