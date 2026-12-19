@@ -1,13 +1,12 @@
 import { common } from '@kit.AbilityKit';
 import { NodeCredential, NodeCredentialStore } from '../security/NodeCredentialStore';
 import { scheduleUpdates } from '../background/Schedule';
-import { DataManifest, DownloadRecord, UpdateStatus, UpdateTrust, requireUpdate, validateTrust } from './Manifest';
+import { DataManifest, DownloadRecord, UpdateStatus, UpdateTrust, manifestRoutes, requireUpdate, validateTrust } from './Manifest';
 import { ManagedDownload } from './ManagedDownload';
 import { UpdateCoordinator } from './UpdateCoordinator';
 import { UpdateDB, UpdateState } from './UpdateDB';
 import { UpdateFiles } from './UpdateFiles';
 import { verifyEnvelope } from './UpdateCrypto';
-import { SelfMaintenanceClient } from '../selfmaintenance/SelfMaintenanceClient';
 
 // UIAbility façade. Only trusted owner bootstrap import can set/replace a route.
 export class MaintenanceService {
@@ -34,12 +33,13 @@ export class MaintenanceService {
           old.public_key_spki_base64 === value.public_key_spki_base64, 'update_pinned_identity_or_key_changed');
         // Pending downloads retain their original durable IDs, but an explicit
         // route replacement requires a freshly signed candidate at the new route.
-        if (old.manifest_url !== value.manifest_url) { await db.pending('', owner); }
+        const routes: string[] = manifestRoutes(value);
+        if (manifestRoutes(old).some((url: string): boolean => routes.indexOf(url) < 0)) { await db.pending('', owner); }
       }
       requireUpdate(this.foreground(), 'update_foreground_required');
       await db.configure(JSON.stringify(value), owner);
     } finally { if (owner.length > 0) { await db.release(owner); } await db.close(); }
-    await scheduleUpdates(this.context, value.enabled || await new SelfMaintenanceClient(this.context).isEnabled());
+    await this.restoreSchedule();
   }
   async setEnabled(enabled: boolean): Promise<void> {
     const db: UpdateDB = await UpdateDB.open(this.context);
@@ -80,20 +80,12 @@ export class MaintenanceService {
       validateTrust(trust, (credential as NodeCredential).nodeId);
       if (state.pending.length === 0) { return; }
       const manifest: DataManifest = await verifyEnvelope(state.pending, trust, state.highest);
-      await new ManagedDownload(this.context, this.foreground).reconcile(db, manifest, credential as NodeCredential);
+      await new ManagedDownload(this.context, this.foreground).reconcile(db, manifest, credential as NodeCredential, trust);
       requireUpdate(this.foreground(), 'update_foreground_required');
       await new UpdateCoordinator(this.context).activateIfComplete(db, owner, state.pending, manifest, new UpdateFiles(this.context));
     } finally { if (owner.length > 0) { await db.release(owner); } await db.close(); }
   }
-  async restoreSchedule(): Promise<void> {
-    const db: UpdateDB = await UpdateDB.open(this.context);
-    let enabled: boolean = false;
-    try {
-      const raw: string = (await db.state()).trust;
-      if (raw.length > 0) { enabled = (JSON.parse(raw) as UpdateTrust).enabled; }
-    } finally { await db.close(); }
-    await scheduleUpdates(this.context, enabled || await new SelfMaintenanceClient(this.context).isEnabled());
-  }
+  restoreSchedule(): Promise<void> { return scheduleUpdates(this.context); }
   async status(): Promise<UpdateStatus> {
     const db: UpdateDB = await UpdateDB.open(this.context);
     try {

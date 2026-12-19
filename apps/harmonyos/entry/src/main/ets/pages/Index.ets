@@ -36,6 +36,7 @@ struct Index {
   @State importing: boolean = false;
   @State importedRelayReady: boolean = false;
   @State memberConfigured: boolean = false;
+  @State memberMeshId: string = '';
   @State settingsLevel: number = 0;
   @State chatView: ChatView = initialChatView();
   @State chatDraft: string = '';
@@ -82,6 +83,7 @@ struct Index {
   private showWorkStatus(raw: string): void {
     const value: WorkStatus = JSON.parse(raw) as WorkStatus;
     this.memberConfigured = value.configured;
+    this.memberMeshId = this.work?.chatConfiguration()?.mesh_id ?? '';
     this.workStatus = '连接：' + value.connection + ' · 完成 ' + value.settled + '/' + value.tasks +
       ' · 待核对 ' + value.unknown + ' · 待回传 ' + value.pending_results;
     if (value.runtime_config_error.length > 0) { this.workStatus += ' · 新运行配置被拒绝，保留原路由'; }
@@ -370,7 +372,7 @@ struct Index {
               .onChange((value: boolean): void => { if (value !== this.share) { this.setSharing(value); } })
             Text('在前台分享基础能力').fontSize(13)
           }
-          PhoneFeatures({ memberReady: this.memberConfigured })
+          PhoneFeatures({ memberReady: this.memberConfigured, nodeId: this.nodeId, meshId: this.memberMeshId })
           Button('接入诊断').onClick((): void => { this.settingsLevel = 3; })
         }
         if (this.settingsLevel === 3) {

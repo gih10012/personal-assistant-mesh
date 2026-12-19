@@ -727,6 +727,44 @@ class NodeTests(unittest.TestCase):
         with bob.store.transaction() as db:
             self.assertEqual(1, db.execute('SELECT COUNT(*) FROM node_report_receipts WHERE accepted=1').fetchone()[0])
 
+    def test_independent_report_route_keeps_original_id_when_main_peer_is_offline(self):
+        config = self.config('laptop', other='cloud')
+        config['auto_maintenance'] = False
+        legacy = 'http://127.0.0.1:1'
+        reporting = 'http://127.0.0.1:2'
+        token = self.secret('cloud-from-laptop')
+        config['peers'] = [{'node': 'cloud', 'report_results': True,
+            'client_config': self.private('old-cloud.json', {'control_url': legacy, 'token_file': token}),
+            'report_client_config': self.private('report-cloud.json', {'control_url': reporting, 'token_file': token})}]
+        reports = []
+
+        class ReportClient(Client):
+            def request(self, path, body=None, *, timeout=15):
+                if self.parsed_url.port == 1:
+                    raise OSError('old host offline')
+                if path == '/v1/mesh/hello':
+                    return {'node': 'cloud', 'authority': 'cloud', 'protocol': PROTOCOL,
+                            'a2a_report_receive': True, 'a2a_idempotent_receive': False}
+                if path == '/v1/mesh/report':
+                    reports.append(body)
+                    return {'id': body['id'], 'recorded': True}
+                raise AssertionError(path)
+
+        node = self.node(config, client_factory=ReportClient)
+        self.start_owned(node)
+        task_id = node.network.receive('cloud', self.message('laptop', 'original'))['task_id']
+        node.store.heartbeat('laptop', ['agent', 'mesh.node:laptop'])
+        task = node.store.claim('laptop')
+        self.assertEqual(task_id, task['id'])
+        node.store.update_task(task_id, 'laptop', task['epoch'], status='completed', result='device result')
+        for _ in range(2):
+            self.assertFalse(node.step()['a2a_reachable'])
+        self.assertEqual(1, len(reports))
+        self.assertEqual(task_id, reports[0]['body']['task_id'])
+        with node.store.transaction() as db:
+            receipt = db.execute('SELECT report_id,accepted FROM node_report_receipts').fetchone()
+        self.assertEqual((reports[0]['id'], 1), tuple(receipt))
+
     def test_real_local_worker_without_backend_waits_not_fake_offline_inference(self):
         config = self.config('alice', port=0, start_worker=True)
         def worker_factory(worker_config, config_path=None):

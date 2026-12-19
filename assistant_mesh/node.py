@@ -20,6 +20,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from .config import private_json, read_secret
 from .networking import PROTOCOL, Network, canonical, digest, identifier, native_scope
+from .retry import BoundedBackoff
 from .runtime_health import diagnose as diagnose_runtime
 from .server import serve
 from .store import Conflict, Store
@@ -140,7 +141,17 @@ class Node:
                 key: peer[key] for key in ('control_url', 'token_file')}
             # Validate URL and owned token now, without issuing network traffic.
             self.client_factory(client_config)
-            self.peers[name] = dict(peer, authority=authority, client=client_config)
+            report_client = None
+            if 'report_client_config' in peer:
+                if peer.get('report_results') is not True:
+                    raise ValueError('independent_report_client_requires_reports_enabled')
+                report_client = private_json(peer['report_client_config'])
+                self.client_factory(report_client)
+            self.peers[name] = dict(peer, authority=authority, client=client_config,
+                                    report_client=report_client)
+        self.report_route_backoff = {name: BoundedBackoff(1) for name, peer in self.peers.items()
+                                     if peer['report_client'] is not None}
+        self.report_route_retry_at = {}
         self.store = Store(self.server_config['database'], clock=clock, recover_inflight=self.start_server,
                            notification_policy=self.server_config.get('notification_policy'), node_id=self.node_id)
         relay = self.store.notification_policy.get('owner_relay')
@@ -357,6 +368,14 @@ class Node:
             db.execute('INSERT OR REPLACE INTO node_peer_backoff VALUES(?,0,0)', (peer,))
         self._connected(peer)
 
+    def _verify_peer_hello(self, peer, hello):
+        if not isinstance(hello, dict) or hello.get('node') != peer:
+            raise PeerContractError('peer_identity_mismatch')
+        if hello.get('authority') != self.peers[peer]['authority']:
+            raise PeerContractError('peer_authority_mismatch')
+        if hello.get('protocol') != PROTOCOL:
+            raise PeerContractError('peer_protocol_mismatch')
+
     def probe(self, peer):
         config = self.peers[peer]
         start = time.monotonic()
@@ -364,12 +383,7 @@ class Node:
             # Refresh credentials from their protected file after owner rotation.
             client = self.client_factory(config['client'])
             hello = client.request('/v1/mesh/hello')
-            if not isinstance(hello, dict) or hello.get('node') != peer:
-                raise PeerContractError('peer_identity_mismatch')
-            if hello.get('authority') != config['authority']:
-                raise PeerContractError('peer_authority_mismatch')
-            if hello.get('protocol') != PROTOCOL:
-                raise PeerContractError('peer_protocol_mismatch')
+            self._verify_peer_hello(peer, hello)
             if hello.get('a2a_idempotent_receive') is not True:
                 raise PeerContractError('receiver_idempotence_not_confirmed')
             self.network.observe_link(peer, ok=True, hello=hello, latency_ms=(time.monotonic() - start) * 1000)
@@ -472,8 +486,10 @@ class Node:
             self._degrade(peer, exc)
 
     def report_results(self, peer):
-        if not self.peers[peer].get('report_results', False):
+        config = self.peers[peer]
+        if not config.get('report_results', False) or self.report_route_retry_at.get(peer, 0) > time.monotonic():
             return
+        independent = config['report_client']
         with self.store.transaction() as db:
             rows = db.execute("SELECT id,context,status,result FROM tasks WHERE status IN ('completed','failed','needs_review') ORDER BY created").fetchall()
         for row in rows:
@@ -490,12 +506,29 @@ class Node:
                     continue
                 db.execute('INSERT OR IGNORE INTO node_report_receipts VALUES(?,?,?,0)', (peer, report_id, canonical(body)))
             try:
-                answer = self.client_factory(self.peers[peer]['client']).request('/v1/mesh/report', {'id': report_id, 'body': body})
+                payload = {'id': report_id, 'body': body}
+                if independent is None:
+                    answer = self.client_factory(config['client']).request('/v1/mesh/report', payload)
+                else:
+                    client = self.client_factory(independent)
+                    hello = client.request('/v1/mesh/hello', timeout=3)
+                    self._verify_peer_hello(peer, hello)
+                    if hello.get('a2a_report_receive') is not True:
+                        raise PeerContractError('report_receiver_contract_unconfirmed')
+                    answer = client.request('/v1/mesh/report', payload, timeout=3)
                 if not isinstance(answer, dict) or answer.get('id') != report_id or answer.get('recorded') is not True:
                     raise PeerContractError('report_receipt_invalid')
                 with self.store.transaction() as db:
                     db.execute('UPDATE node_report_receipts SET accepted=1 WHERE peer=? AND report_id=?', (peer, report_id))
+                if independent is not None:
+                    self.report_route_backoff[peer].reset()
+                    self.report_route_retry_at.pop(peer, None)
+                    return
             except (ValueError, OSError, urllib.error.URLError) as exc:
+                if independent is not None:
+                    self.report_route_retry_at[peer] = time.monotonic() + self.report_route_backoff[peer].failed()
+                    self._event(peer, 'independent_report_waiting', _failure(exc), {'report_id': report_id})
+                    return  # preserve the original pending receipt and the main A2A link
                 if isinstance(exc, urllib.error.HTTPError) and exc.code == 403:
                     with self.store.transaction() as db:
                         db.execute('INSERT OR IGNORE INTO node_report_denials VALUES(?,?,?)',
@@ -711,6 +744,9 @@ class Node:
         for peer in self.peers:
             if self.stop_event.is_set():
                 break
+            separate_reports = self.peers[peer]['report_client'] is not None
+            if separate_reports:
+                self.report_results(peer)
             if self.server_config.get('network_peers', {}).get(peer, {}).get('send_allowed') is not True:
                 self.deliver(peer)  # local revocation needs no remote contact
             self._reconcile_denials(peer)
@@ -722,7 +758,7 @@ class Node:
             if self.deliver(peer) or peer in self.verified:
                 self.poll_result(peer)
             self._reconcile_denials(peer)
-            if peer in self.verified:
+            if peer in self.verified and not separate_reports:
                 self.report_results(peer)
             if peer in self.verified:
                 self._settled_peer(peer)

@@ -1,0 +1,11 @@
+{
+  "name": "amita-workers",
+  "plugins": [
+    {
+      "name": "amita-worker",
+      "source": { "source": "local", "path": "./plugins/amita-worker" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

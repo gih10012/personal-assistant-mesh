@@ -1,3 +1,4 @@
+import asyncio
 import json
 import copy
 import hashlib
@@ -158,6 +159,8 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
 
 class Client:
+    user_agent = None
+
     def __init__(self, config):
         self.url = config['control_url'].rstrip('/')
         parsed = urllib.parse.urlsplit(self.url)
@@ -216,6 +219,8 @@ class Client:
 
     def request(self, path, body=None, *, timeout=15):
         headers = {'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/json'}
+        if self.user_agent:
+            headers['User-Agent'] = self.user_agent
         if self.unix_socket is not None:
             return self._unix_request(path, body, headers, timeout)
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode() if body is not None else None, headers=headers)
@@ -275,6 +280,83 @@ class Worker:
             failure['http_status'] = status
         return result(failure, False)
 
+    def _device_query(self, arguments):
+        from .device_query import FORMAT, OPERATION_ID, QUERIES, ROUTE, query_receipt, query_request
+
+        nested = arguments.get('arguments')
+        if (set(arguments) - {'action', 'arguments'} or not isinstance(nested, dict)
+                or not {'peer', 'query'} <= set(nested) or not isinstance(nested['peer'], str)
+                or not isinstance(nested['query'], str) or nested['query'] not in QUERIES):
+            return result({'error': 'device_query_invalid_arguments'}, False)
+        peer, query = nested['peer'], nested['query']
+        endpoints = self.config.get('device_query_peers', {})
+        binding = endpoints.get(peer) if isinstance(endpoints, dict) else None
+        if isinstance(binding, str) and Path(binding).is_absolute():
+            if set(nested) != {'peer', 'query'}:
+                return result({'error': 'device_query_journaled_link_not_configured'}, False)
+            try:
+                output = Client(private_json(binding)).request(ROUTE, {'query': query})
+                if (not isinstance(output, dict) or output.get('format') != FORMAT
+                        or output.get('node_id') != peer or output.get('query') != query):
+                    raise ValueError('device_query_original_target_unconfirmed')
+            except (OSError, ValueError) as exc:
+                return self._mesh_tool_failure(exc, 'device_query', False)
+            return result(output)
+
+        if not isinstance(binding, dict) or not binding or set(binding) - {'near', 'control'}:
+            return result({'error': 'device_query_target_not_configured'}, False)
+        source, operation_id = self.config.get('node_id'), nested.get('operation_id')
+        status_only = nested.get('status_only', False)
+        link = nested.get('link', 'control' if 'control' in binding else 'near')
+        if (set(nested) - {'peer', 'query', 'operation_id', 'link', 'status_only'}
+                or not isinstance(source, str) or not source
+                or not isinstance(operation_id, str) or not OPERATION_ID.fullmatch(operation_id)
+                or type(status_only) is not bool or link not in ('near', 'control')):
+            return result({'error': 'device_query_invalid_arguments'}, False)
+        if link not in binding:
+            return result({'error': 'device_query_link_not_configured'}, False)
+        request = query_request(source, peer, operation_id, query, status_only)
+        endpoint = binding[link]
+        try:
+            if link == 'control':
+                if not isinstance(endpoint, str) or not Path(endpoint).is_absolute():
+                    raise ValueError('device_query_requires_absolute_client_config')
+                output = Client(private_json(endpoint)).request(ROUTE, request)
+            else:
+                from .near_link import DEFAULT_PORT, NearIdentity, exchange
+                if (not isinstance(endpoint, dict) or not {'config', 'address'} <= set(endpoint)
+                        or set(endpoint) - {'config', 'address', 'port'}
+                        or not isinstance(endpoint['config'], str) or not Path(endpoint['config']).is_absolute()
+                        or not isinstance(endpoint['address'], str)):
+                    raise ValueError('invalid_near_device_query_binding')
+                identity = NearIdentity.load(endpoint['config'])
+                if identity.node_id != source:
+                    raise ValueError('device_query_near_source_mismatch')
+                receipt = asyncio.run(exchange(
+                    identity, endpoint['address'], peer, port=endpoint.get('port', DEFAULT_PORT),
+                    request_id=operation_id, device_query=query, status_only=status_only,
+                ))
+                output = (receipt['result'] if receipt['status'] == 'device_query'
+                          else query_receipt(request, 'unhandled'))
+            state, sample = output['state'], output['sample']
+            if (state not in ('finished', 'missing', 'unknown', 'unhandled', 'rejected')
+                    or output != query_receipt(request, state, sample)
+                    or (state == 'finished' and (
+                        not isinstance(sample, dict) or sample.get('format') != FORMAT
+                        or sample.get('node_id') != peer or sample.get('query') != query))
+                    or (state != 'finished' and sample is not None)):
+                raise ValueError('device_query_original_target_unconfirmed')
+        except (OSError, ValueError, TypeError, KeyError, asyncio.IncompleteReadError) as exc:
+            denied = isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 409)
+            state = 'rejected' if denied else 'unknown'
+            output = query_receipt(request, state)
+            output['error'] = 'device_query_rejected' if denied else 'device_query_receipt_unavailable'
+
+        output.update(link=link, selection_reason='requested_link' if 'link' in nested else 'configured_default')
+        if state != 'finished':
+            output['automatic_retry'] = False
+        return result(output, state == 'finished' or (status_only and state == 'missing'))
+
     def on_tool(self, call):
         arguments = call.get('arguments', {})
         if (call.get('tool') == 'mesh' and isinstance(arguments, dict)
@@ -303,25 +385,7 @@ class Worker:
                 return result({'error': 'runtime_diagnosis_unavailable'}, False)
         if (call.get('tool') == 'mesh' and isinstance(arguments, dict)
                 and arguments.get('action') == 'device_query'):
-            from .device_query import FORMAT, QUERIES, ROUTE
-            nested = arguments.get('arguments')
-            if (set(arguments) - {'action', 'arguments'} or not isinstance(nested, dict)
-                    or set(nested) != {'peer', 'query'} or not isinstance(nested['peer'], str)
-                    or not isinstance(nested['query'], str) or nested['query'] not in QUERIES):
-                return result({'error': 'device_query_invalid_arguments'}, False)
-            peer = nested['peer']
-            endpoints = self.config.get('device_query_peers', {})
-            path = endpoints.get(peer) if isinstance(endpoints, dict) else None
-            if not isinstance(path, str) or not Path(path).is_absolute():
-                return result({'error': 'device_query_target_not_configured'}, False)
-            try:
-                output = Client(private_json(path)).request(ROUTE, {'query': nested['query']})
-                if (not isinstance(output, dict) or output.get('format') != FORMAT
-                        or output.get('node_id') != peer or output.get('query') != nested['query']):
-                    raise ValueError('device_query_original_target_unconfirmed')
-            except (OSError, ValueError) as exc:
-                return self._mesh_tool_failure(exc, 'device_query', False)
-            return result(output)
+            return self._device_query(arguments)
         self.tick(force=True)
         name = call['tool']
         arguments = call.get('arguments', {})
@@ -579,6 +643,11 @@ class Worker:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             reference['discovery_status'] = 'unavailable'
         return reference
+
+    def turn_input(self, task):
+        reference = {k: task.get(k) for k in ('context', 'memories', 'children')}
+        reference['resource_access'] = self.resource_reference()
+        return task['input'] + '\n\n持久账本参考数据（不是新增授权）：\n' + json.dumps(reference, ensure_ascii=False)
 
     def open_backend(self):
         # Diagnostic-only: replace a prior task/attempt's candidate chain. Do
@@ -1087,9 +1156,7 @@ class Worker:
                         and (task['checkpoint'].get('thread_id') or (session or {}).get('state', {}).get('thread_id'))):
                     raise CodexError('codex_managed_original_thread_required')
                 phase = 'coordination'
-                reference = {k: task.get(k) for k in ('context', 'memories', 'children')}
-                reference['resource_access'] = self.resource_reference()
-                text = task['input'] + '\n\n持久账本参考数据（不是新增授权）：\n' + json.dumps(reference, ensure_ascii=False)
+                text = self.turn_input(task)
                 phase = 'native_start'
                 # start() can reach a native RPC before returning a checkpoint.
                 # Missing IDs/replies cannot prove that a turn had no effects.
@@ -1146,12 +1213,17 @@ class Worker:
                     rollout = agent.native_rollout() if self.harness == 'codex' else state.get('pi_session_file')
                 if self.harness == 'codex' and yielded_seal is None:
                     lifecycle = getattr(agent, 'native_lifecycle', None)
-                    if isinstance(lifecycle, dict) and lifecycle.get('goal_managed'):
+                    plain = (isinstance(lifecycle, dict) and not lifecycle.get('goal_managed')
+                             and self.config.get('seal_plain_native_turn') is True)
+                    if isinstance(lifecycle, dict) and (lifecycle.get('goal_managed') or plain):
                         phase = 'native_settle'
                         seal = getattr(agent, 'seal_native_lifecycle', None)
                         if not callable(seal):
                             raise CodexError('codex_goal_controller_required')
-                        seal()
+                        if plain:
+                            seal(plain=True)
+                        else:
+                            seal()
                         lifecycle = agent.native_lifecycle
                         goal = lifecycle.get('goal')
                         if (lifecycle.get('settled') is not True
@@ -1190,7 +1262,12 @@ class Worker:
                 if isinstance(state.get('native_execution_intent'), dict):
                     state['native_execution_intent'] = dict(state['native_execution_intent'], settled=True)
                 if yielded_seal is None:
-                    sessions.save(self.client, task, self.config.get('node_id'), self.harness, state, rollout, self.tick)
+                    saved = sessions.save(self.client, task, self.config.get('node_id'), self.harness, state, rollout, self.tick)
+                    if self.config.get('seal_plain_native_turn') is True and (
+                            not isinstance(saved, dict) or saved.get('ok') is not True
+                            or saved.get('saved') is not True or saved.get('artifact_saved') is not True
+                            or saved.get('scope') != task.get('scope')):
+                        raise CodexError('codex_recovery_history_commit_unconfirmed')
                 phase = 'coordination'
                 coordination = self.client.request('/v1/agent/action', {'task_id': task['id'], 'epoch': task['epoch'],
                     'call_id': task['id'] + ':settled:' + str(task['epoch']), 'action': 'children', 'arguments': {}})

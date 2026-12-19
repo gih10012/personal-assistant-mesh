@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 
 from .config import private_json
-from .codex import Codex
+from .codex import Codex, CodexError
 from .entrance import (CONTRACT_SHA256, PROTOCOL, ROLE_REVISION,
                        entrance_store_class, validate_policy)
 from .model_tools import result
@@ -23,7 +23,7 @@ ENTRANCE_INSTRUCTIONS = (
     '你是本人独立的低成本连续沟通入口，不是Mesh Leader，也不是机械转发器。'
     '先使用原生工具读取 workspace/AGENTS.md 和同目录的 ENTRANCE-AGENTS.md。'
     '后者给出所有入口现行规则，在旧入口职责记录有冲突时依现行规则执行。'
-    '每条新消息先核当前日期、双方最近聊天、最新未处理消息及上次实际回复，'
+    '沿用原会话；新轮次包含当前事件。按需查看近况、原入口历史和上次实际回复，'
     'UTC存储、Asia/Shanghai理解，跨天要说清；平台原始时间未知就明确未知，不能拿处理时间代替。'
     '使用原生Codex会话/压缩保持记忆，不因每条消息新开会话或用摘要替换原历史。'
     '普通消息先由你理解：可自然回复、静默、做基础操作，必要才用entrance handoff转给Leader。'
@@ -41,8 +41,13 @@ ENTRANCE_INSTRUCTIONS = (
     'reply前读history取得latest_inbound_event_id，原回复unknown必须原ID查status，不能换ID重发。'
     '另有owner配置的Claw CLI可读history/context/status、按原ID发文字媒体和下载；能力不止reply。'
     '常规对话仍用reply防陈旧回复；恢复由原唯一authority/refresher处理，不自己开iLink轮询或复制账号。'
+    '用 mesh(action="entrance",arguments={action,arguments}) 调用入口工具，context 动作可查看当前工具说明。'
+    '手机聊天的回复沿原手机会话送达。内部通知是待判断的结果事件。旧未知操作只沿原 ID 对账。'
     '入口是推荐能力，不拦截任何原生Shell、文件、网络、MCP；Leader也保留直接Claw权限。'
     '在已有本人授权和零新增费用内自主使用工具；不新建付费key、不新增花费、不扩大第三人通讯。')
+
+_LEGACY_EVENT_PREFIX = ('这是沟通入口的一次新事件，不是 Leader 任务。先读取当前时间和入口历史；'
+    '根据真实最新上下文决定回复、静默、基础操作或明确转交。不要自动回任务模板。\n')
 
 
 def leader_handoff_wait(client):
@@ -111,6 +116,39 @@ class EntranceWorker(Worker):
     def _failure_prefixes(self):
         return (self.current or {}).get('context', {}).get('unsettled_previous_operations', [])
 
+    def turn_input(self, task):
+        """Project just this event into the Codex user turn, leaving the durable task intact."""
+        source = task['input']
+        if source.startswith(_LEGACY_EVENT_PREFIX):
+            source = source[len(_LEGACY_EVENT_PREFIX):]
+        try:
+            event = json.loads(source)
+        except ValueError:
+            raise CodexError('entrance_turn_original_event_required') from None
+        context = task['context']
+        binding = context['entrance']
+        if (not isinstance(event, dict) or event.get('protocol') != PROTOCOL
+                or event.get('event_id') != binding['event_id'] or event.get('kind') not in ('message', 'notification')
+                or not isinstance(event.get('text'), str) or not isinstance(event.get('message'), dict)
+                or not isinstance(event.get('attachments'), list)
+                or not all(isinstance(attachment, dict) for attachment in event['attachments'])):
+            raise CodexError('entrance_turn_original_event_required')
+
+        message = event['message']
+        original = message.get('original_time') or {}
+        channel = '内部通知' if event['kind'] == 'notification' else '手机' if binding.get('channel') == 'phone' else '微信'
+        sent_at = original.get('utc') if original.get('known') is True else None
+        lines = [f'[{channel} · 原始时间 {sent_at or "未知"}]']
+        for key, label in (('reply_to', '回复原消息'), ('source_task_id', '来源任务')):
+            if message.get(key):
+                lines.append(f'{label} {message[key]}')
+        for item in event['attachments']:
+            descriptor = {k: item[k] for k in ('attachment_id', 'kind', 'name', 'state') if k in item}
+            lines.append('附件 ' + json.dumps(descriptor, ensure_ascii=False))
+        if context.get('unsettled_previous_operations'):
+            lines.append('原会话有未对账的旧操作。本次是新事件。')
+        return '\n'.join(lines) + '\n' + event['text']
+
     def on_activity(self, kind, value):
         output = super().on_activity(kind, value)
         if kind == 'session_ready' and self.current is not None:
@@ -166,10 +204,12 @@ class EntranceWorker(Worker):
                 'reply': {'text': 'natural owner reply', 'observed_latest_message_id':
                     'history.latest_inbound_event_id', 'reply_key': 'primary'},
                 'silent': {'reason': 'private decision; not sent to owner'},
-                'handoff': {'input': 'model-understood task for current Leader'},
+                'handoff': {'input': 'task for current Leader', 'project_id': 'optional stable project label',
+                            'governance': {'difficulty': 'D1/D2/D3', 'risk': 'low/medium/high',
+                                           'priority': '0-9', 'rationale': 'short rating reason',
+                                           'route_id': 'optional approved route for this task'}},
                 'status': {'event_id': 'original event ID'},
                 'media': {'attachment_id': 'opaque staged attachment ID'}},
-            'rules': ENTRANCE_INSTRUCTIONS,
             'history': '分页可读全部已授权原inbox/outbox与新入口事件；不把本地归档称完整云端历史。'
                 '原生wechat-personal native messages也可读取已同步双向史/原消息时间，'
                 '不为读取另开poller、不重登或消费iLink游标。',
@@ -213,6 +253,8 @@ class EntranceWorker(Worker):
                 'native_tools_intercepted': False}, False)
         if action is None:
             return super().on_tool(call)
+        if action == 'context' and self.current and not nested:
+            return result(self.resource_reference())
         if action not in ('history', 'reply', 'silent', 'handoff', 'status', 'media') or not self.current:
             return result({'error': 'entrance_tool_action_invalid'}, False)
         if action == 'handoff':

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_ARTIFACT_BYTES, MAX_UPDATE_BYTES, validateTrust, validateManifest } from '../entry/src/main/ets/update/Manifest.ts';
+import { MAX_ARTIFACT_BYTES, MAX_UPDATE_BYTES, SHELL_VERSION, sameRelease, trustedArtifactUrl,
+  validateTrust, validateManifest } from '../entry/src/main/ets/update/Manifest.ts';
 
 const hash = 'a'.repeat(64);
 const trust = { format: 'amita-update-trust/1', node_id: 'fixture-phone', enabled: true, key_id: 'fixture-key',
@@ -39,8 +40,26 @@ test('explicit route replacement preserves signed installed bytes without author
   const corrupt = { ...manifest(), artifacts: [{ ...artifact(), url: artifact().url + '?unexpected' }] };
   assert.throws(() => validateManifest(corrupt, replaced, 0, true));
 });
+test('registered fallback can serve a signed release without allowing mixed or unregistered origins', () => {
+  const alternate = 'https://directory.invalid/v1/harmony/updates/manifest';
+  const enrolled = { ...trust, alternate_manifest_urls: [alternate] };
+  validateTrust(enrolled, trust.node_id);
+  assert.throws(() => validateTrust({ ...enrolled, alternate_manifest_urls: [trust.manifest_url] }, trust.node_id));
+  assert.throws(() => validateTrust({ ...enrolled, alternate_manifest_urls: [alternate + '?other=1'] }, trust.node_id));
+  const migrated = { ...artifact(), url: 'https://directory.invalid/v1/harmony/updates/artifacts/' + hash };
+  const mirrored = { ...manifest(), artifacts: [migrated] };
+  validateManifest(mirrored, enrolled, 2);
+  assert.equal(sameRelease(manifest(), mirrored), true);
+  assert.equal(sameRelease(manifest(), { ...mirrored, artifacts: [{ ...migrated, sha256: 'b'.repeat(64) }] }), false);
+  assert.equal(trustedArtifactUrl(artifact().url, hash, enrolled), true);
+  assert.equal(trustedArtifactUrl(migrated.url, hash, enrolled), true);
+  assert.equal(trustedArtifactUrl(migrated.url, hash, trust), false);
+  assert.equal(trustedArtifactUrl(migrated.url, 'b'.repeat(64), enrolled), false);
+  assert.throws(() => validateManifest({ ...manifest(), artifacts: [migrated] }, trust, 2));
+  assert.throws(() => validateManifest({ ...manifest(), artifacts: [migrated, artifact('skills/old.md')] }, enrolled, 2));
+});
 test('shell compatibility, monotonic versions and file/byte limits are enforced before downloading', () => {
-  for (const change of [{ version: 1 }, { version: 1.5 }, { min_shell_version: 1000001 }, { min_shell_version: 0 },
+  for (const change of [{ version: 1 }, { version: 1.5 }, { min_shell_version: SHELL_VERSION + 1 }, { min_shell_version: 0 },
     { artifacts: [artifact('a', MAX_ARTIFACT_BYTES + 1)] }, { artifacts: [artifact('a', -1)] },
     { artifacts: [artifact('same'), artifact('same')] },
     { artifacts: Array.from({ length: 33 }, (_, i) => artifact('file' + i, 0)) },

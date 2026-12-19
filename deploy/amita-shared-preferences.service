@@ -1,0 +1,10 @@
+[Unit]
+Description=Record and synchronize selected AMITA preferences
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=AMITA_MEMORY_PEER_ARGS=
+EnvironmentFile=-%h/.config/amita/shared-preferences.env
+ExecStart=/usr/bin/python3 %h/.local/share/amita/shared-memory/shared_preferences.py --repo %h/.local/state/amita-shared-memory/owner-preferences $AMITA_MEMORY_PEER_ARGS

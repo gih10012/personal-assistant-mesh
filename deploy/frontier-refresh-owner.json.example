@@ -12,6 +12,8 @@
   "timeout_seconds": 15,
   "sources": [
     {"id":"openai-models","category":"models","url":"https://developers.openai.com/api/docs/models.md","required":true},
+    {"id":"aa-gpt-6-3-astra","category":"models","url":"https://artificialanalysis.ai/models/gpt-6-3-astra","required":true,"kind":"aa_models"},
+    {"id":"aa-gpt-6-2-sol","category":"models","url":"https://artificialanalysis.ai/models/gpt-6-2-sol","required":true,"kind":"aa_models"},
     {"id":"chatgpt-codex-updates","category":"harness","url":"https://learn.chatgpt.com/docs/changelog","required":true},
     {"id":"codex-release","category":"harness","url":"https://api.github.com/repos/openai/codex/releases/latest","required":true},
     {"id":"codex-skills","category":"skills","url":"https://api.github.com/repos/openai/skills/commits/main","required":true},

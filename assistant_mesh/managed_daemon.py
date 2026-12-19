@@ -1,6 +1,5 @@
 """Launch or attach one independently supervised, role- and account-bound Codex."""
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +24,7 @@ def private_directory(path):
 
 
 def locked_file(path):
+    import fcntl
     fd = os.open(str(path), os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
@@ -156,19 +156,15 @@ class ManagedBinding:
             self.lock_fd = self.thread = None
 
 
-def main():
-    from .codex import Codex, native_launch
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', required=True, help='owner-private worker JSON')
-    parser.add_argument('--role', choices=('leader', 'entrance', 'specialist'), help='role of an auto worker')
-    parser.add_argument('--account-index', type=int, help='exact entry from codex_accounts')
-    parser.add_argument('action', choices=('serve', 'probe', 'inspect'))
-    parser.add_argument('--thread', help='original thread ID for read-only inspect')
-    args = parser.parse_args()
-    config = private_json(args.config)
-    native = dict(config['codex'])
+def native_target(config, args, parser):
+    """Resolve the worker account and role before any profile discovery."""
+    if 'codex' not in config and getattr(args, 'command', None) != 'doctor':
+        parser.error('worker codex configuration is required')
+    native = dict(config.get('codex', {}))
     accounts = config.get('codex_accounts')
-    if accounts:
+    if accounts is not None:
+        if not isinstance(accounts, list) or not accounts or not all(isinstance(a, dict) for a in accounts):
+            parser.error('invalid_codex_account_pool')
         if args.account_index is None or not 0 <= args.account_index < len(accounts):
             parser.error('select the original account with --account-index')
         native.update(accounts[args.account_index], strict_auth_home=True)
@@ -180,6 +176,87 @@ def main():
         native['native_daemon_role'] = args.role
     elif args.role and native.get('native_daemon_role') != args.role:
         parser.error('role conflicts with pinned worker')
+    if native.get('native_daemon_role') or native.get('native_transport') == 'managed-unix':
+        if native.get('strict_auth_home') is not True:
+            parser.error('role-bound profiles require strict_auth_home')
+    return native
+
+
+def _plugins(value):
+    if value.get('marketplaceLoadErrors', []) != [] or not isinstance(value['marketplaces'], list):
+        raise ValueError('incomplete_plugin_list')
+    installed = {}
+    for market in value['marketplaces']:
+        if not isinstance(market['plugins'], list):
+            raise ValueError('invalid_plugin_list')
+        for plugin in market['plugins']:
+            if type(plugin['installed']) is not bool or type(plugin['enabled']) is not bool:
+                raise ValueError('invalid_plugin_state')
+            if plugin['installed']:
+                identity = plugin['id']
+                if (not isinstance(identity, str) or not identity
+                        or installed.setdefault(identity, plugin['enabled']) != plugin['enabled']):
+                    raise ValueError('invalid_plugin_identity')
+    return dict(status='observed', installed=len(installed), enabled=sum(installed.values()))
+
+
+def _skills(value, cwd):
+    rows = value['data']
+    if (not isinstance(rows, list) or len(rows) != 1 or rows[0]['cwd'] != cwd
+            or rows[0]['errors'] != [] or not isinstance(rows[0]['skills'], list)):
+        raise ValueError('incomplete_skill_list')
+    skills = rows[0]['skills']
+    if any(type(skill['enabled']) is not bool for skill in skills):
+        raise ValueError('invalid_skill_state')
+    enabled = [skill for skill in skills if skill['enabled']]
+    return dict(status='observed', total=len(skills), enabled=len(enabled),
+                plugin_enabled=sum(bool(skill.get('pluginId')) for skill in enabled))
+
+
+def _memories(value):
+    config = value['config']
+
+    def flag(section, key):
+        settings = config.get(section)
+        value = settings.get(key) if isinstance(settings, dict) else None
+        return value if type(value) is bool else 'unknown'
+
+    flags = dict(enabled=flag('features', 'memories'), use_memories=flag('memories', 'use_memories'),
+                 generate_memories=flag('memories', 'generate_memories'))
+    return dict(flags, status='unknown' if 'unknown' in flags.values() else 'observed')
+
+
+def native_capabilities(agent, native):
+    """One explicit, read-only diagnostic for the selected workspace. No thread or model call."""
+    cwd = native.get('workspace')
+    result = {name: {'status': 'unknown'} for name in ('plugins', 'skills', 'memories')}
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return result
+    for key, method, params, summarize in (
+            ('plugins', 'plugin/installed', {'cwds': [cwd]}, _plugins),
+            ('skills', 'skills/list', {'cwds': [cwd], 'forceReload': True}, lambda v: _skills(v, cwd)),
+            ('memories', 'config/read', {'cwd': cwd, 'includeLayers': False}, _memories)):
+        try:
+            result[key] = summarize(agent.rpc(method, params, timeout=10))
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            # Never copy errors, paths, config contents or untrusted descriptions into the report.
+            pass
+    return result
+
+
+def main():
+    from .codex import Codex, native_launch
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', required=True, help='owner-private worker JSON')
+    parser.add_argument('--role', choices=('leader', 'entrance', 'specialist'), help='role of an auto worker')
+    parser.add_argument('--account-index', type=int, help='exact entry from codex_accounts')
+    parser.add_argument('action', choices=('serve', 'probe', 'inspect'))
+    parser.add_argument('--thread', help='original thread ID for read-only inspect')
+    parser.add_argument('--native-capabilities', action='store_true', help='probe plugin, skill and memory settings')
+    args = parser.parse_args()
+    if args.native_capabilities and args.action != 'probe':
+        parser.error('--native-capabilities requires probe')
+    native = native_target(private_json(args.config), args, parser)
     if native.get('native_transport') != 'managed-unix':
         parser.error('managed-unix transport is required')
     if args.action == 'serve':
@@ -192,6 +269,8 @@ def main():
                 raise ValueError('codex_auth_required')
             result = dict(instance=agent.managed_instance, role=agent.managed.role,
                           account_verified=account.get('type') == 'chatgpt')
+            if args.native_capabilities:
+                result['native_capabilities'] = native_capabilities(agent, native)
             if args.action == 'inspect':
                 if not args.thread:
                     parser.error('--thread is required')

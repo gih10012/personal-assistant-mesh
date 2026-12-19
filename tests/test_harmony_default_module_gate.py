@@ -22,6 +22,8 @@ class HarmonyDefaultModuleGateTest(unittest.TestCase):
 
         cases = [
             (pack(), 0),
+            (pack(name='portableentry'), 0),
+            (pack(name='phoneime'), 2),
             (pack(requestPermissions=entry['requestPermissions'] + [{'name': 'ohos.permission.CUSTOM_SCREEN_CAPTURE'}]), 2),
             (pack(abilities=[{'name': 'EntryAbility', 'backgroundModes': ['avPlaybackAndRecord']}]), 2),
             (pack(extensionAbilities=[{'type': 'accessibility'}]), 2),

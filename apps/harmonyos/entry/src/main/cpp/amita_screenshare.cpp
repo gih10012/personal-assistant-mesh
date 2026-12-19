@@ -7,6 +7,8 @@
 #include <multimedia/image_framework/image/image_packer_native.h>
 #include <native_buffer/native_buffer.h>
 #include <window_manager/oh_display_manager.h>
+#include "probe/capture_fence.hpp"
+#include "probe/screen_start_probe_napi.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -323,6 +326,7 @@ int32_t EncodeJpeg(const Frame &raw, size_t maxBytes, Frame &jpeg)
 
 class Session {
 public:
+    std::unique_ptr<amita::CaptureFence> captureFence;
     Options options;
     FrameBridge *frameBridge = nullptr;
     StateBridge *stateBridge = nullptr;
@@ -560,7 +564,10 @@ private:
             std::lock_guard<std::mutex> lock(callbackMutex);
             const auto releaseCode = OH_AVScreenCapture_Release(capture);
             if (releaseCode == AV_SCREEN_CAPTURE_ERR_OK) { capture = nullptr; }
-            else { cleanupError = static_cast<int32_t>(releaseCode); }
+            else {
+                cleanupError = static_cast<int32_t>(releaseCode);
+                if (captureFence) { captureFence->MarkUnknown(); }
+            }
         }
         EmitState(cleanupError == 0 ? "stopped" : "error", cleanupError);
     }
@@ -604,15 +611,18 @@ bool ReadInteger(napi_env env, napi_value object, const char *name, int32_t mini
 
 napi_value Start(napi_env env, napi_callback_info info)
 {
-    napi_value args[3] = {nullptr, nullptr, nullptr}; size_t argc = 3;
+    napi_value args[4] = {nullptr, nullptr, nullptr, nullptr}; size_t argc = 4;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     Options options; int32_t maxBytes = 0;
     napi_valuetype stateType = napi_undefined, frameType = napi_undefined;
-    if (argc == 3) { napi_typeof(env, args[1], &stateType); napi_typeof(env, args[2], &frameType); }
-    if (argc != 3 || stateType != napi_function || frameType != napi_function ||
+    if (argc == 4) { napi_typeof(env, args[1], &stateType); napi_typeof(env, args[2], &frameType); }
+    size_t directoryLength = 0, copied = 0;
+    if (argc != 4 || stateType != napi_function || frameType != napi_function ||
         !ReadInteger(env, args[0], "maxWidth", 32, 640, options.maxWidth) ||
         !ReadInteger(env, args[0], "maxHeight", 32, 640, options.maxHeight) ||
-        !ReadInteger(env, args[0], "maxBytes", 1024, 42000, maxBytes)) {
+        !ReadInteger(env, args[0], "maxBytes", 1024, 42000, maxBytes) ||
+        napi_get_value_string_utf8(env, args[3], nullptr, 0, &directoryLength) != napi_ok ||
+        directoryLength == 0 || directoryLength > 4096) {
         napi_throw_error(env, "-1001", "screen_share_options_invalid"); return Undefined(env);
     }
     options.maxBytes = static_cast<size_t>(maxBytes);
@@ -629,6 +639,11 @@ napi_value Start(napi_env env, napi_callback_info info)
     }
     try {
         auto session = std::make_unique<Session>(); session->options = options;
+        std::string filesDir(directoryLength + 1, '\0');
+        if (napi_get_value_string_utf8(env, args[3], filesDir.data(), filesDir.size(), &copied) != napi_ok ||
+            copied != directoryLength) { throw std::runtime_error("screen_capture_storage_invalid"); }
+        filesDir.resize(directoryLength);
+        session->captureFence = amita::CaptureFence::Acquire(filesDir);
         napi_value resourceName = nullptr;
         napi_create_string_utf8(env, "amitaScreenShareState", NAPI_AUTO_LENGTH, &resourceName);
         auto *states = new StateBridge();
@@ -670,7 +685,7 @@ napi_value Init(napi_env env, napi_value exports)
     };
     napi_define_properties(env, exports, 2, methods);
     napi_add_env_cleanup_hook(env, Cleanup, nullptr);
-    return exports;
+    return RegisterScreenStartProbe(env, exports);
 }
 } // namespace
 

@@ -27,11 +27,13 @@ original operation when verified physical owner input conflicts. Offer continue
 or stop in Live View and show the operating capsule there. Keep all task and
 operation identities, the existing no-new-spend scope and the school pause.
 
-2026-11-24 owner policy for parallel agent work. Split independent work into
+2026-12-12 owner policy for parallel agent work. Split independent work into
 separate agents and worktrees. Set both model and reasoning effort explicitly by
 task difficulty and actual access. Start bounded implementation and review with
-GPT-6.2 Sol/high. Prefer GPT-6.1 Sol/max for deep repository investigation and
-GPT-6.2 Astra/xhigh for distributed ownership or complex recovery. Reassess from
+GPT-6.2 Sol/high. Prefer GPT-6.3 Astra/high for demanding investigation and
+GPT-6.3 Astra/xhigh for distributed ownership or complex recovery. Reserve max
+for deeper analysis. Use persistent for long tasks that benefit from sustained
+execution when supported by the actual account and runtime. Reassess from
 AA and real outcomes. Keep one owner for shared production, account actions and
 device operations. If an agent loses quota, keep its checkpoint and resume that
 work on a qualified route. Tell the owner through ClawBot if Root needs a model
@@ -55,12 +57,13 @@ remote commit, verify that its tree and parent match the local reviewed change.
 The Leader owns ordering and cross-lane integration. A published branch is
 not a merge into main, a deployment, or final acceptance. Leave those separate.
 
-2026-11-24 Claw routing. Local wechat-personal bot notifications go directly to
-the original iLink transport through its authorized channel endpoint. The host
-can be the Mesh carrier while the operation remains one direct notification.
-AMITA agents may explicitly hand a conversation or notification to the dedicated
-Claw entrance agent. Direct transport failure recovery uses the original
-request receipt, never a new model prompt or a new notification ID.
+2026-12-03 Claw routing. A standalone local `codex-official` session sends to
+the owner directly through `wechat-personal` local iLink. Use `clawbot_send`,
+`clawbot_send_media`, or `bot send --transport local`. AMITA-managed agents
+use the AMITA Claw entrance, including those running on the same computer.
+The entrance can call the registered native WeChat refresh capability on the
+owner's computer. Reconcile previous sends on their original transport and
+request ID, and preserve unknown outcomes. See [Claw operations](docs/CLAW-ENTRANCE-AGENT.md#claw-调用路径与电脑刷新能力).
 
 
 2026-11-24 owner policy. Managed Mesh inference uses the authorized VPS egress
@@ -72,7 +75,7 @@ Ordinary Codex sessions and non-Mesh development tooling keep their own
 configuration. Keep account credentials in their original runtime.
 
 
-Current owner decision, 2026-11-19. Follow docs/PLAN.md for the phone entrance release. Explicitly select BOTH model and reasoning effort by task difficulty when creating development subagents. Use GPT-6.2 Sol/high for bounded implementation, GPT-6.1 Sol/max for deep repository investigation and GPT-6.2 Astra/xhigh for difficult distributed ownership and recovery. These preferences supersede the October fixed development-team profile. If Root needs the owner to change Root's own model or effort, contact the owner through ClawBot.
+Follow docs/PLAN.md for the phone entrance release and the current parallel agent policy above for model selection.
 
 Current owner-approved contract: 2026-11-11 phone-control research correction,
 on top of the 2026-11-08 phone autonomy additions and
@@ -188,6 +191,13 @@ cash cost, with quota/privacy/latency separate. Never call a model just to grade
 or budget every task. Keep the 3–5 day official frontier/update cadence.
 
 ## Interfaces and entrances
+
+2026-12-04 owner requirement for HarmonyOS. Receive and perform assigned work
+with the main AMITA app in the background. Acceptance starts with another app
+or the home screen visible. Use each capability's real system-authorized
+execution window. Invoke the system permission request when the active API
+requires it. Pause the original device action and show continue or stop in the
+Live View capsule only on observed physical input conflict.
 
 Chat is an interactive node and entrance. Add mesh_connect, mesh_discover,
 mesh_node_update, mesh_work_pull and mesh_work_report while preserving old

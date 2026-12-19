@@ -26,15 +26,14 @@ function attachMime(name: string): string {
 }
 
 export class PhoneChatStore {
-  private context: common.UIAbilityContext;
+  private context: common.Context;
   private root: string;
   private path: string;
 
-  constructor(context: common.UIAbilityContext) {
+  constructor(context: common.Context) {
     this.context = context;
     this.root = context.filesDir + '/amita-chat-v1';
     this.path = this.root + '/conversation.json';
-    if (!fileIo.accessSync(this.root)) { fileIo.mkdirSync(this.root); }
   }
 
   load(nodeId: string): ChatJournal {
@@ -165,6 +164,7 @@ export class PhoneChatStore {
   }
 
   private writeAtomic(destination: string, bytes: Uint8Array): void {
+    if (!fileIo.accessSync(this.root)) { fileIo.mkdirSync(this.root); }
     const temporary: string = destination + '.tmp';
     try {
       const file: fileIo.File = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY |

@@ -13,6 +13,7 @@ import tempfile
 from .business_checkpoint import (CheckpointMismatch, CheckpointPosition, _read_snapshot,
                                   _replica_rows, _replica_snapshot, _sqlite_rows, _typed_witness)
 from .business_journal import canonical, digest, quote, schema, uncell
+from .business_replica import Replica
 
 
 CHECKPOINT_FIELDS = {'authority', 'incarnation', 'generation', 'manifest_sha256',
@@ -97,6 +98,33 @@ def prepare_recovery(replica_path, template_path, destination, sealed_checkpoint
                 **evidence, execution_authorized=False, ha_qualified=False)
 
 
+def prepare_observed_recovery(replica_path, template_path, destination, authority):
+    """Materialize a caught-up passive copy when the source cannot be reached."""
+    if not isinstance(authority, str) or not authority:
+        raise CheckpointMismatch('business_recovery_authority_required')
+    with _read_snapshot(replica_path) as db:
+        sources = db.execute('SELECT * FROM replica_sources WHERE authority=?', (authority,)).fetchall()
+        if len(sources) != 1:
+            raise CheckpointMismatch('business_recovery_replica_source_ambiguous')
+        state = Replica._state_value(sources[0])
+    position = CheckpointPosition(authority, state['incarnation'], state['generation'],
+                                  state['manifest']['sha256'], state['head'])
+    with _replica_snapshot(replica_path, position) as (db, manifest):
+        witness = _typed_witness('replica', position, manifest,
+                                 lambda table, info: _replica_rows(db, position, table, info))
+
+    destination = Path(destination).absolute()
+    _validate_destination(destination)
+    with tempfile.TemporaryDirectory(prefix='.amita-recovery-', dir=destination.parent) as work:
+        candidate = Path(work) / 'candidate.db'
+        evidence = _prepare(candidate, replica_path, template_path, position, witness.typed_rows_sha256)
+        _publish(candidate, destination, 0o400)
+    observed = witness.fields()
+    observed['observed_journal_head'] = observed.pop('sealed_journal_head')
+    return dict(format='amita-business-observed-recovery/1', observed_checkpoint=observed,
+                **evidence, source_seal_verified=False, execution_authorized=False, ha_qualified=False)
+
+
 def _validate_destination(destination):
     directory = destination.parent.stat()
     if directory.st_uid != os.getuid() or directory.st_mode & 0o077 or destination.parent.is_symlink():
@@ -147,16 +175,22 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--replica', required=True)
     parser.add_argument('--schema-template', required=True)
-    parser.add_argument('--checkpoint', required=True, help='Trusted sealed checkpoint JSON')
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--checkpoint', help='Trusted sealed checkpoint JSON')
+    source.add_argument('--observed-authority', help='Prepare an offline copy from the last observed replica head')
     parser.add_argument('--destination', required=True)
     args = parser.parse_args(argv)
     try:
-        with open(args.checkpoint, 'rb') as handle:
-            document = handle.read(65537)
-        if len(document) > 65536:
-            raise ValueError('business_recovery_checkpoint_too_large')
-        checkpoint = json.loads(document)
-        result = prepare_recovery(args.replica, args.schema_template, args.destination, checkpoint)
+        if args.observed_authority is not None:
+            result = prepare_observed_recovery(args.replica, args.schema_template, args.destination,
+                                               args.observed_authority)
+        else:
+            with open(args.checkpoint, 'rb') as handle:
+                document = handle.read(65537)
+            if len(document) > 65536:
+                raise ValueError('business_recovery_checkpoint_too_large')
+            checkpoint = json.loads(document)
+            result = prepare_recovery(args.replica, args.schema_template, args.destination, checkpoint)
     except (ValueError, OSError, sqlite3.Error) as error:
         print(canonical(dict(error=str(error))))
         return 2

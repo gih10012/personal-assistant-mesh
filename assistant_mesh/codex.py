@@ -1354,7 +1354,7 @@ class Codex:
         return {'path': frozen['path'], 'fingerprint': copy.deepcopy(frozen['fingerprint']),
                 'lifecycle': copy.deepcopy(settled)}
 
-    def seal_native_lifecycle(self):
+    def seal_native_lifecycle(self, plain=False):
         """Fence/reap a quiescent goal runtime before releasing Mesh effects.
 
         No RPC, tool execution, lifecycle write or replay is allowed after this
@@ -1362,7 +1362,12 @@ class Codex:
         The worker obtains its owned rollout path before calling this method.
         """
         lifecycle = self.native_lifecycle
-        if not lifecycle.get('goal_managed') or not lifecycle.get('quiescent'):
+        if plain:
+            if (not lifecycle.get('controller_enabled') or lifecycle.get('goal_managed')
+                    or getattr(self, 'managed', None) or self.turn_id not in self._completed_turns
+                    or not self._goal_quiescence_barrier([]) or lifecycle.get('goal_managed')):
+                raise CodexError('codex_plain_turn_not_quiescent')
+        elif not lifecycle.get('goal_managed') or not lifecycle.get('quiescent'):
             raise CodexError('codex_native_not_quiescent')
         if (getattr(self, '_held_host_requests', None)
                 or (lifecycle.get('native_input') or {}).get('status') in ('intent', 'unknown')):
@@ -1393,6 +1398,8 @@ class Codex:
                 raise CodexError('codex_native_reader_unsettled')
         if not getattr(self, 'managed', None) and self.process.poll() is None:
             raise CodexError('codex_native_runtime_not_reaped')
+        if plain and (self._native_cleanup_forced or self._reader_forced_close):
+            raise CodexError('codex_native_runtime_exit_unknown')
         if getattr(self, 'transport_name', 'stdio') == 'unix' and (
                 self.process.poll() != 0 or self._native_cleanup_forced or self._reader_forced_close):
             raise CodexError('codex_native_runtime_exit_unknown')
@@ -1433,7 +1440,7 @@ class Codex:
                 if not isinstance(status, dict) or status.get('type') not in (
                         ('idle', 'notLoaded') if lifecycle.get('thread_unloaded') else ('idle',)):
                     raise CodexError('codex_native_late_status')
-        lifecycle['settled'] = True
+        lifecycle.update(settled=True, outcome='terminal')
         return copy.deepcopy(lifecycle)
 
     def interrupt(self):
@@ -1509,6 +1516,7 @@ class Codex:
                 self.process.wait(timeout=5)
             except (ProcessLookupError, subprocess.TimeoutExpired):
                 if self.process.poll() is None:
+                    self._native_cleanup_forced = True
                     os.killpg(self.process.pid, signal.SIGKILL)
                     self.process.wait()
 

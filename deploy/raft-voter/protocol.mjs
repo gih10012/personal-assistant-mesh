@@ -18,6 +18,7 @@ export function validateConfig(value) {
     fields.push('qualification_until_ms');
     need(Number.isSafeInteger(value.qualification_until_ms) && value.qualification_until_ms > 0, 'absolute_qualification_deadline');
   }
+  if (value && Object.hasOwn(value, 'exchange_poll_batch')) fields.push('exchange_poll_batch');
   need(exact(value, fields) &&
     typeof value.group === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(value.group) &&
     typeof value.scope === 'string' && /^[A-Za-z0-9_.:-]{1,96}$/.test(value.scope) &&
@@ -34,6 +35,12 @@ export function validateConfig(value) {
         ['/raft/peer', '/raft/exchange'].includes(url.pathname), 'explicit_https_peer_endpoint');
     }
     if (peerMode(value, id) !== 'push') need(!value.start_enabled, 'exchange_requires_disabled_initial_state');
+  }
+  if (Object.hasOwn(value, 'exchange_poll_batch')) {
+    const batch = value.exchange_poll_batch;
+    need(batch !== null && typeof batch === 'object' && !Array.isArray(batch) &&
+      Object.entries(batch).every(([id, count]) => others.includes(id) && peerMode(value, id) === 'poll' &&
+        Number.isInteger(count) && count >= 2 && count <= 8), 'bounded_exchange_poll_batch');
   }
   return structuredClone(value);
 }

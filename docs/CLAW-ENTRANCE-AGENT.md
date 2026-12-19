@@ -25,6 +25,14 @@ Claw 实现与其它入口共同遵循 [统一入口规则](ENTRANCE-AGENTS.md)�
 `leader:owner` 会话或替换原生记忆。入口 peer 不能带 `leader`/普通 `agent`
 能力去抢旧任务。旧 Leader 的 needs_review 不阻塞此 scope。
 
+每轮 Codex 用户输入只包含当条消息或通知、原始时间和必要的附件引用。固定
+职责沿 Codex 开发者指令加载。需要原聊天记录时使用 `entrance history`，
+需要当前能力说明时使用 `entrance context`。原事件账本和原生历史按原 ID 保留。
+
+Codex CLI 的云端 Worker 可用于账号实际有权访问的独立任务。涉及本机微信、
+文件或本机 Skill 的入口操作沿已登记的设备执行。云端 Worker 的工具和会话
+以该账号实际提供的环境为准。
+
 模型经原 `mesh` 动态工具的开放 action 字段调用，无需改原工具 schema：
 
 ```json
@@ -57,6 +65,11 @@ Claw 实现与其它入口共同遵循 [统一入口规则](ENTRANCE-AGENTS.md)�
 `reply_to` 是本地可追溯关联，不伪称已发送平台“引用消息”功能。
 
 ## 通知与失败边界
+
+入口领取任务时按上海自然日核对原消息时间。未开始的旧日普通来信及可确认的
+旧模板通知保留为历史，原事件与任务 ID 继续可查。平台时间缺失时，较早的本机
+收件时间只能证明消息先前已收到。真实任务结果保留原通知和路由，历史记录可
+供当前会话按需回读，旧发送及未知回执沿原 ID 对账。
 
 新自动任务结果、review 和控制模板不直接进入微信 outbox，而成为入口事件。
 模型先看当前时间/消息/任务，再决定静默或合并有用更新；入口自身的 native
@@ -192,3 +205,12 @@ fixture，**0模型、0iLink**。
 官方原生续接依据：[Codex App Server lifecycle](https://learn.chatgpt.com/docs/app-server#lifecycle-overview)：
 原 thread/resume 续同一会话，turn/start 产生新输入，真实 turn/completed 才给出
 终态。该文档不是本叶任何实际账户、推理或运行结果的证据。
+# Claw 调用路径与电脑刷新能力
+
+电脑上独立启动的 `codex-official` 通过 `wechat-personal` 的本机 iLink 后端，以 ClawBot 身份直接发给本人。文字用本机 MCP `clawbot_send`，附件用 `clawbot_send_media`，CLI 用 `bot send --transport local`。新发送无需经过 AMITA Claw 入口或创建 Leader 任务。
+
+AMITA 管理的 agent 即使运行在同一台电脑上，也使用 AMITA Claw 入口的 Bot 能力。Leader 可直接调用该入口授权给它的发送工具。旧发送沿原请求 ID 和原提交路线核对，查询不到仍保留未知结果。
+
+AMITA Claw 入口可以调用电脑提供的原生微信刷新能力。沿用 `assistant-mesh-native-recovery.service` 和原 `/v1/recovery/claim` 的持久预留，绑定当前账号和精确 Claw 会话。收到明确的上下文失效拒绝后，用原请求关联一次刷新。由唯一的 iLink 接收器观察刷新标记，再按原请求恢复。桌面离线时保留待恢复状态，结果未知时保留原请求和回执。
+
+Claw 入口按平台原始时间识别最新消息，缺少原始时间时保留未知标记，排序使用实际收件时间。恢复拉取时，已有当天新消息的前提下，首次看到的更早日期普通消息进入历史，保留原消息、时间和附件引用。当天乱序消息照常入队，日期使用 Asia/Shanghai。原任务和原发送回执继续按原 ID 查询。

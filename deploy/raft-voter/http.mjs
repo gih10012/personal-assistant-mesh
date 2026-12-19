@@ -1,4 +1,4 @@
-import { exact, identifier, isOwnerTransfer, MEMBERS, need, OWNER_ROLES } from './codec.mjs';
+import { exact, identifier, isOwnerCommand, MEMBERS, need, OWNER_ROLES } from './codec.mjs';
 import { originalReceipt } from './owner-fsm.mjs';
 import { peerMode, verify, verifyExchange } from './protocol.mjs';
 
@@ -28,7 +28,7 @@ function authorized(header, expected) {
 function checkManagement(config, value, authorization) {
   const operator = authorized(authorization, config.operator_key);
   const owner = authorized(authorization, config.owner_command_key);
-  if (value?.action === 'propose' && isOwnerTransfer(value.proposal)) {
+  if (value?.action === 'propose' && isOwnerCommand(value.proposal)) {
     need(owner, 'owner_command_key_required');
   } else if (['status', 'receipt', 'owner'].includes(value?.action)) {
     need(operator || owner, 'existing_operator_binding_required');
@@ -92,14 +92,15 @@ export async function handle(driver, request) {
   }
   need(exact(value, keys), 'management_fields');
   if (value.action === 'status') return driver.inspect();
+  if (value.action === 'compact') return driver.compact();
   if (value.action === 'enable' || value.action === 'disable') return driver.enable(value.action === 'enable');
   throw new Error('raft_voter_management_action');
 }
-export function transport(config) {
+export function transport(config, request = (...args) => fetch(...args)) {
   return async outgoing => {
     const timeout = Math.min(3000, (config.qualification_until_ms ?? Infinity) - Date.now());
     need(timeout > 0, 'qualification_expired');
-    const response = await fetch(config.peers[outgoing.to], { method: 'POST',
+    const response = await request(config.peers[outgoing.to], { method: 'POST',
       headers: { 'content-type': 'application/json', 'user-agent': 'AMITA-Raft/1.0' },
       body: JSON.stringify(outgoing), redirect: 'error', signal: AbortSignal.timeout(timeout) });
     need(response.ok, 'peer_transport_rejected');

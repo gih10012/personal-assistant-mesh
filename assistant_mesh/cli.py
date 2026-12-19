@@ -2,12 +2,113 @@ import argparse
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 from pathlib import Path
 from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
 
 from .config import discover_codex_auth, private_json
+
+
+def _control_read(client, config, route, payload=None):
+    fallback = config.get('status_read_fallback')
+    try:
+        return client.request(route, payload, timeout=4) if fallback else client.request(route, payload)
+    except HTTPError:
+        raise
+    except (URLError, ConnectionError, TimeoutError) as error:
+        reason = error.reason if isinstance(error, URLError) else error
+        if not fallback or not isinstance(reason, (ConnectionError, TimeoutError, socket.gaierror)):
+            raise
+        settings = private_json(fallback)
+        identity = payload.get('id', payload.get('request_id')) if payload is not None else None
+        if 'replica_database' in settings:
+            from .business_recovery_read import local_replica_lookup, local_replica_status
+            report = (local_replica_status(settings) if payload is None
+                      else local_replica_lookup(settings, route, identity))
+        else:
+            from .worker import Client
+            report = Client(settings).request(route, payload, timeout=4)
+        if (not isinstance(report, dict) or report.get('live') is not False
+                or report.get('source') != 'observed_business_replica'
+                or (payload is None and report.get('leader') is not None)
+                or (payload is not None and report.get('id') != identity)):
+            raise ValueError('observed_recovery_status_invalid')
+        return report
+
+
+def _reserved_task_reply(value, identity, format, mutation_sha256=None):
+    from .business_journal import digest
+    if isinstance(value, dict) and value.get('format') == format:
+        status = value.get('status')
+        expected = {'operation_id': identity['operation_id']}
+        if 'request_id' in identity:
+            expected = identity
+        if status == 'unknown' and all(value.get(key) == item for key, item in expected.items()):
+            return value
+        receipt = value.get('receipt')
+        if status in ('committed', 'not_executed') and isinstance(receipt, dict):
+            binding = receipt.get('binding')
+            if (isinstance(binding, dict) and binding.get('operation_id') == identity['operation_id']
+                    and binding.get('task_id') == identity['id'] and receipt.get('outcome') == status
+                    and binding.get('request_id') == identity.get('request_id')
+                    and (mutation_sha256 is None or binding.get('mutation_sha256') == mutation_sha256)
+                    and value.get('evidence_sha256') == digest(receipt)):
+                return value
+    raise ValueError('business_writer_http_original_receipt_required')
+
+
+def _reserved_task_command(args, parser, config):
+    from .business_journal import digest
+    from .business_writer_commit import CREATE, _task_create
+    from .business_writer_http import CREATE_FORMAT, FORMAT
+    from .business_writer_seal import _identifier as writer_identifier
+    from .ingress import _identifier
+    from .worker import Client
+    create = args.command == 'task-create' or (args.command == 'task-status' and args.request_id is not None)
+    if (any(getattr(args, name) is not None for name in ('text', 'action', 'id', 'epoch'))
+            or (args.command == 'task-create') != (args.payload_file is not None)
+            or (not create and args.request_id is not None)):
+        parser.error('guarded task commands require the original IDs and a payload file for task-create')
+    mutation_sha256 = None
+    try:
+        identity = {'id': _identifier(args.task_id, 'task_id'),
+                    'operation_id': _identifier(args.operation_id, 'operation_id')}
+        if create:
+            if not all(writer_identifier(value) for value in (args.task_id, args.request_id, args.operation_id)):
+                raise ValueError('business_writer_task_create_identity_invalid')
+            identity['request_id'] = args.request_id
+        if args.command == 'task-create':
+            content = private_json(args.payload_file)
+            if not isinstance(content, dict) or set(content) != {'input', 'required', 'context'}:
+                raise ValueError('business_writer_task_create_payload_invalid')
+            mutation_sha256 = digest(_task_create(dict(content, format=CREATE, task_id=args.task_id,
+                                                       request_id=args.request_id)))
+    except (OSError, TypeError, ValueError) as error:
+        parser.error(str(error))
+    format = CREATE_FORMAT if create else FORMAT
+    unknown = dict(identity if create else {'operation_id': identity['operation_id']}, format=format, status='unknown')
+    client = Client(config)
+    try:
+        # Older incumbent receivers can ignore extra JSON fields. Verify the
+        # exact guard on the read route before issuing a mutation request.
+        value = _reserved_task_reply(client.request('/v1/task/status', identity), identity, format, mutation_sha256)
+        if value == unknown:
+            if args.command == 'task-pause':
+                value = _reserved_task_reply(client.request('/v1/task/control', dict(identity, command='pause')),
+                                             identity, format)
+            elif args.command == 'task-create':
+                value = _reserved_task_reply(client.request('/v1/tasks', dict(identity, **content), timeout=35),
+                                             identity, format, mutation_sha256)
+    except HTTPError:
+        raise
+    except (URLError, ConnectionError, TimeoutError):
+        value = dict(unknown, reason='authority_unconfirmed')
+    print(json.dumps(value, ensure_ascii=False), flush=True)
+    if value['status'] == 'unknown':
+        raise SystemExit(2)
 
 
 _PROVIDER_DIAGNOSTICS = frozenset((
@@ -349,7 +450,7 @@ def main():
     os.umask(0o077)
     parser = _CLIParser(description='Durable personal-assistant mesh')
     parser.add_argument('--config', help='Required private configuration except for local network-inventory')
-    parser.add_argument('command', choices=['serve', 'worker', 'recovery', 'status', 'submit', 'notify', 'doctor', 'probe-codex',
+    parser.add_argument('command', choices=['serve', 'worker', 'recovery', 'status', 'task-status', 'task-pause', 'task-create', 'notify-status', 'submit', 'notify', 'doctor', 'probe-codex',
                                           'notify-phone', 'notify-phone-status',
                                           'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph', 'node',
                                           'mesh-hello', 'mesh-links', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export', 'provider', 'tool-release', 'network-inventory',
@@ -370,14 +471,21 @@ def main():
     parser.add_argument('--owner-config', help='Explicit owned private provider manifest; never model source/payload')
     parser.add_argument('--max-cycles', help='Optional positive finite serve count; provider serve only')
     parser.add_argument('--state-dir', help='Existing owned 0700 local tool-release state directory')
-    parser.add_argument('--operation-id', help='Stable deployment identity; unknown outcomes are query-only')
+    parser.add_argument('--operation-id', help='Original guarded task or tool-release operation ID')
     parser.add_argument('--candidate-config', help='Private single-adapter candidate manifest; stage only')
     parser.add_argument('--publication-config', help='Private metadata and actual self-test reference; stage only')
     parser.add_argument('--retained-operation-id', help='Retained release identity; prepare-rollback only')
     parser.add_argument('--node-id', help='Local inventory label only, never an authenticated actor override')
     parser.add_argument('--freshness-seconds', type=float, help='Local inventory observation TTL; default 30, maximum 300')
     parser.add_argument('--issuer', help='Read-only foreign capability issuer filter, never an actor override')
+    parser.add_argument('--role', choices=('leader', 'entrance', 'specialist'), help='role for Codex diagnostics')
+    parser.add_argument('--account-index', type=int, help='exact entry from codex_accounts for Codex diagnostics')
+    parser.add_argument('--native-capabilities', action='store_true', help='probe plugin, skill and memory settings')
     args = parser.parse_args()
+    if (args.role or args.account_index is not None) and args.command not in ('doctor', 'probe-codex'):
+        parser.error('profile options require doctor or probe-codex')
+    if args.native_capabilities and args.command != 'probe-codex':
+        parser.error('--native-capabilities requires probe-codex')
     if args.command == 'network-inventory':
         return _network_command(args)
     if args.node_id is not None or args.freshness_seconds is not None:
@@ -398,19 +506,28 @@ def main():
             parser.error('routing_arguments_belong_in_private_payload')
     if args.command == 'tool-release':
         return _tool_command(args)
-    if any(getattr(args, name) is not None for name in ('state_dir', 'operation_id', 'candidate_config',
-                                                     'publication_config', 'retained_operation_id')):
+    if (any(getattr(args, name) is not None for name in ('state_dir', 'candidate_config',
+                                                      'publication_config', 'retained_operation_id'))
+            or (args.operation_id is not None and args.command not in ('task-pause', 'task-create', 'task-status'))):
         parser.error('tool_options_require_tool_release_command')
     if args.command == 'provider':
         return _provider_command(args)
     if args.owner_config is not None or args.max_cycles is not None:
         parser.error('provider_options_require_provider_command')
     config = private_json(args.config)
+    if args.command in ('task-pause', 'task-create') or (args.command == 'task-status' and args.operation_id is not None):
+        return _reserved_task_command(args, parser, config)
     if args.command == 'serve':
         from .server import serve
         return serve(config)
     if args.command == 'worker':
         from .worker import Worker
+        if 'activated_worker' in config:
+            from .rolling_worker import run_worker
+            if not all(os.environ.get(k) for k in ('AMITA_RUNTIME_SOCKET', 'AMITA_RUNNER_ID', 'AMITA_RUNNER_TOKEN')):
+                parser.error('activated_worker_requires_local_supervisor')
+            path = str(Path(args.config).expanduser().resolve())
+            return run_worker(lambda: Worker(config, config_path=path))
         return Worker(config, config_path=str(Path(args.config).expanduser().resolve())).run()
     if args.command == 'node':
         from .node import run
@@ -418,7 +535,7 @@ def main():
     if args.command == 'recovery':
         from .recovery import run
         return run(config)
-    if args.command in ('status', 'submit', 'notify', 'notify-phone', 'notify-phone-status', 'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph',
+    if args.command in ('status', 'task-status', 'notify-status', 'submit', 'notify', 'notify-phone', 'notify-phone-status', 'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph',
                         'mesh-hello', 'mesh-links', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export'):
         from .worker import Client
         client = Client(config)
@@ -478,9 +595,21 @@ def main():
                                call_id=args.task_id + ':' + args.call_id)
             value = client.request('/v1/mesh/' + args.command[5:], payload)
         elif args.command == 'status':
-            value = client.request('/v1/status')
+            value = _control_read(client, config, '/v1/status')
+        elif args.command in ('task-status', 'notify-status'):
+            task = args.command == 'task-status'
+            identity = args.task_id if task else args.request_id
+            if not identity or len(identity) > 200 or (args.request_id if task else args.task_id) is not None:
+                parser.error('receipt lookup requires its original --task-id or --request-id')
+            if any(getattr(args, name) is not None for name in ('payload_file', 'text', 'action', 'id', 'epoch')):
+                parser.error('receipt lookup accepts only the original identifier')
+            value = (_control_read(client, config, '/v1/task/status', {'id': identity}) if task
+                     else _control_read(client, config, '/v1/notify/status', {'request_id': identity}))
         elif args.command == 'submit':
-            value = client.request('/v1/tasks', {'input': args.text})
+            payload = {'input': args.text}
+            if args.id is not None:
+                payload['id'] = args.id
+            value = client.request('/v1/tasks', payload)
         elif args.command == 'notify':
             if not args.request_id:
                 parser.error('notify requires --request-id')
@@ -518,15 +647,21 @@ def main():
                 query['include_unavailable'] = '1'
             value = client.request(routes[args.command] + ('?' + urlencode(query) if query else ''))
     elif args.command == 'doctor':
+        from .managed_daemon import native_target
+        native = native_target(config, args, parser)
         try:
-            root = discover_codex_auth(config.get('codex', {}).get('auth_home'))
+            root = discover_codex_auth(native.get('auth_home'), strict=native.get('strict_auth_home', False))
             value = {'codex_auth_found': True, 'source': root, 'auth_live_verified': False}
         except ValueError:
             value = {'codex_auth_found': False, 'action': 'Ask owner to authenticate Codex; never request plaintext tokens.'}
     else:
         from .codex import Codex
-        with Codex(config['codex']) as agent:
+        from .managed_daemon import native_capabilities, native_target
+        native = native_target(config, args, parser)
+        with Codex(native) as agent:
             value = {'account': agent.account(), 'models': [m.get('id') for m in agent.models()]}
+            if args.native_capabilities:
+                value['native_capabilities'] = native_capabilities(agent, native)
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 

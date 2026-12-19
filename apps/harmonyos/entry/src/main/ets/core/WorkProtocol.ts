@@ -259,7 +259,7 @@ export class WorkEngine {
       value.provider === 'node:' + this.snapshot.node_id && value.receipt_id === row.receipt_id && value.state === state,
       'mesh_work_provider_response_mismatch'); epoch(value.epoch);
   }
-  private async inspect(row: WorkRecord): Promise<ProviderDispatch> {
+  private async inspect(row: WorkRecord, persist: boolean = true): Promise<ProviderDispatch> {
     const allocation: ProviderAllocation = await this.provider(row, 'inspect', {
       operation_id: row.operation_id, capability_id: row.capability_id }) as ProviderAllocation;
     requireValue(allocation.operation_id === row.operation_id && allocation.task_id === row.task_id &&
@@ -275,7 +275,9 @@ export class WorkEngine {
     const dispatch: ProviderDispatch = matches[0];
     requireValue(dispatch.operation_id === row.operation_id && dispatch.provider === 'node:' + this.snapshot.node_id &&
       (dispatch.receipt_id === null || dispatch.receipt_id === row.receipt_id), 'mesh_work_original_receipt_changed');
-    epoch(dispatch.epoch); row.last_remote_state = dispatch.state; await this.save(); return dispatch;
+    epoch(dispatch.epoch);
+    if (persist) { row.last_remote_state = dispatch.state; await this.save(); }
+    return dispatch;
   }
   async run(dispatch: ProviderDispatch): Promise<WorkRecord> {
     validateWorkDispatch(dispatch, this.snapshot.node_id);
@@ -332,7 +334,7 @@ export class WorkEngine {
       row.result_json = JSON.stringify(result); row.state = 'result_ready'; await this.save();
       return await this.reportResult(row);
     } catch (error) {
-      row.state = row.result_json.length > 0 ? 'result_pending' : 'unknown';
+      if (row.state !== 'settlement_pending') { row.state = row.result_json.length > 0 ? 'result_pending' : 'unknown'; }
       row.error = 'mesh_work_original_outcome_unconfirmed'; await this.save(); return row;
     }
   }
@@ -349,17 +351,42 @@ export class WorkEngine {
     requireValue(receipt.sha256 === result.sha256 && receipt.bytes === result.bytes &&
       receipt.result_reference === 'phone-result:' + result.sha256, 'mesh_work_complete_result_unconfirmed');
     row.result_reference = receipt.result_reference; row.state = 'settlement_pending'; await this.save();
+    const settled = await this.sendSettlement(row, result);
+    row.authority_epoch = settled.epoch; row.state = 'settled'; row.error = '';
+    row.last_remote_state = 'completed'; await this.save(); return row;
+  }
+  private async sendSettlement(row: WorkRecord, result: Blob): Promise<ProviderDispatch> {
     const evidence: SettlementEvidence = { resource_quiescent: true, result_reference: row.result_reference,
       sha256: result.sha256, bytes: result.bytes, adapter_handle: 'harmony-native-v1', invocation_nonce: row.invocation_nonce };
     const settled: ProviderDispatch = await this.provider(row, 'settle', { operation_id: row.operation_id,
       capability_id: row.capability_id, epoch: row.authority_epoch, receipt_id: row.receipt_id,
       outcome: 'completed', evidence: evidence }) as ProviderDispatch;
     this.response(row, settled, 'completed');
-    requireValue(settled.settlement !== null && settled.settlement !== undefined &&
-      settled.settlement.outcome === 'completed' && settled.settlement.evidence.result_reference === row.result_reference,
-      'mesh_work_settlement_unconfirmed');
-    row.authority_epoch = settled.epoch; row.state = 'settled'; row.error = '';
-    row.last_remote_state = 'completed'; await this.save(); return row;
+    this.confirmSettlement(row, settled, result);
+    return settled;
+  }
+  private confirmSettlement(row: WorkRecord, observed: ProviderDispatch, result: Blob): SettlementEvidence {
+    const evidence: SettlementEvidence | undefined = observed.settlement?.evidence;
+    requireValue(observed.receipt_id === row.receipt_id && observed.settlement?.outcome === 'completed' &&
+      evidence !== undefined && evidence.result_reference === 'phone-result:' + result.sha256 &&
+      evidence.sha256 === result.sha256 && evidence.bytes === result.bytes &&
+      evidence.invocation_nonce === row.invocation_nonce && evidence.resource_quiescent === true,
+      'mesh_work_original_settlement_changed');
+    return evidence as SettlementEvidence;
+  }
+  // A scheduler can finish an already acknowledged result without opening
+  // native work, uploading bytes or writing the foreground work journal.
+  async settleAcknowledgedResult(row: WorkRecord): Promise<void> {
+    requireValue(this.snapshot.records.includes(row) && (row.state === 'settlement_pending' || row.state === 'result_pending') &&
+      row.result_json.length > 0 && row.receipt_id.length > 0 && row.invocation_nonce.length > 0,
+      'mesh_work_acknowledged_result_required');
+    const result: Blob = JSON.parse(row.result_json) as Blob; validateWorkBlob(result);
+    requireValue(row.result_reference === 'phone-result:' + result.sha256, 'mesh_work_acknowledged_result_required');
+    const observed = await this.inspect(row, false);
+    if (observed.state === 'completed') { this.confirmSettlement(row, observed, result); return; }
+    requireValue(observed.receipt_id === row.receipt_id && (observed.state === 'running' || observed.state === 'unknown') &&
+      observed.epoch === row.authority_epoch, 'mesh_work_original_settlement_unconfirmed');
+    await this.sendSettlement(row, result);
   }
   async reconcile(row: WorkRecord): Promise<WorkRecord> {
     if (row.state === 'settled') { return row; }
@@ -367,13 +394,8 @@ export class WorkEngine {
       const observed: ProviderDispatch = await this.inspect(row);
       if (observed.state === 'completed' && row.result_json.length > 0) {
         const result: Blob = JSON.parse(row.result_json) as Blob;
-        const evidence: SettlementEvidence | undefined = observed.settlement?.evidence;
-        requireValue(observed.receipt_id === row.receipt_id && observed.settlement?.outcome === 'completed' &&
-          evidence !== undefined && evidence.result_reference === 'phone-result:' + result.sha256 &&
-          evidence.sha256 === result.sha256 && evidence.bytes === result.bytes &&
-          evidence.invocation_nonce === row.invocation_nonce && evidence.resource_quiescent === true,
-          'mesh_work_original_settlement_changed');
-        row.authority_epoch = observed.epoch; row.result_reference = (evidence as SettlementEvidence).result_reference;
+        const evidence = this.confirmSettlement(row, observed, result);
+        row.authority_epoch = observed.epoch; row.result_reference = evidence.result_reference;
         row.state = 'settled'; row.error = ''; await this.save(); return row;
       }
       if (row.result_json.length > 0) {

@@ -10,6 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from assistant_mesh.allocations import Allocations
 from assistant_mesh.enrollment import EnrollmentError, document_sha256, result_envelope
 from assistant_mesh.enrollment_bootstrap import EnrollmentBootstrap
 from assistant_mesh.enrollment_relay import REQUEST_FORMAT
@@ -37,7 +38,9 @@ class PhoneOwnerTests(unittest.TestCase):
             {'existing-chat': {'capabilities': ['agent'], 'visible_nodes': {}}}, mesh_id='synthetic-mesh')
         self.config_path = self.root / 'authority.json'
         owned(self.config_path, {'format': 'mesh-phone-authority/1', 'enabled': True, 'nodes': []})
-        self.api = SimpleNamespace(store=self.store, resources=Registry(self.store), session_nodes=sessions,
+        registry = Registry(self.store)
+        self.api = SimpleNamespace(store=self.store, resources=registry, session_nodes=sessions,
+                                   allocations=Allocations(self.store, registry),
                                    dispatch=lambda *args: {'original_dispatch': True})
         self.service = PhoneAuthority(self.api, self.config_path)
         self.owner_root = self.root / 'phone-owner'; self.owner_root.mkdir(mode=0o700)

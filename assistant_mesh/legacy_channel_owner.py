@@ -4,9 +4,11 @@ This is a Linux deployment adapter, not a Mesh permission or migration API.
 It exposes no start/reset, module loading, ledger writes or handoff grant.
 """
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
 import socket
 import stat
 import struct
@@ -20,6 +22,8 @@ from .channel import ChannelLoopLifecycle
 from .config import private_json
 
 PROTOCOL = 'mesh-legacy-channel-owner-v1'
+RETIREMENT = 'mesh-legacy-channel-retirement/1'
+RETIREMENT_KEY = 'legacy_channel_local_retirement'
 _MAX_FRAME = 4096
 _PEER = struct.Struct('=iII')
 _SERVE_LOCK = threading.Lock()
@@ -69,6 +73,32 @@ def _stop_timeout(value):
     if (isinstance(value, bool) or not isinstance(value, (int, float))
             or not 0 <= value <= 60 or not math.isfinite(value)):
         raise OwnerControlError('owner_stop_timeout_invalid')
+    return value
+
+
+def _retirement_operation(value):
+    if not isinstance(value, str) or re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', value) is None:
+        raise OwnerControlError('owner_retirement_operation_invalid')
+    return value
+
+
+def _retirement(store):
+    missing = object()
+    value = store.get(RETIREMENT_KEY, missing)
+    if value is missing:
+        return None
+    fields = {'format', 'operation_id', 'instance_id', 'state', 'started_at'}
+    if isinstance(value, dict) and value.get('state') == 'stopped':
+        fields |= {'closed_at', 'lifecycle_sha256'}
+    if (not isinstance(value, dict) or set(value) != fields or value.get('format') != RETIREMENT
+            or value.get('state') not in ('pending', 'stopped')
+            or not isinstance(value.get('instance_id'), str) or re.fullmatch('[a-f0-9]{32}', value['instance_id']) is None
+            or any(type(value[key]) not in (int, float) or not math.isfinite(value[key])
+                   for key in ('started_at', 'closed_at') if key in fields)
+            or ('lifecycle_sha256' in fields and (not isinstance(value['lifecycle_sha256'], str)
+                 or re.fullmatch('[a-f0-9]{64}', value['lifecycle_sha256']) is None))):
+        raise OwnerControlError('owner_retirement_record_invalid')
+    _retirement_operation(value['operation_id'])
     return value
 
 
@@ -248,16 +278,95 @@ class LegacyChannelOwnerControl:
                 self._parent_fd = None
 
 
-def request_owner(socket_path, action='status', instance_id=None, timeout=5, expected_pid=None):
+class _RetiredLegacyCarrier:
+    def snapshot(self):
+        return dict(scope='communication_carrier_only', runtime='retired', started=False,
+                    actual_owned_thread_handles=False, local_stop_closed=False,
+                    canonical_channel_state_closed_verified=False, external_operation_quiescence_verified=False,
+                    handoff_authorized=False, native_features_restricted=False)
+
+    def stop(self, timeout=5):
+        _stop_timeout(timeout)
+        return False
+
+
+class RetirableLegacyChannelOwnerControl(LegacyChannelOwnerControl):
+    """Persist a restart guard before draining the original local callbacks."""
+
+    def __init__(self, socket_path, *, allow_retirement=True):
+        super().__init__(socket_path)
+        self._allow_retirement = allow_retirement
+        self._retirement_lock = threading.Lock()
+        self._retirement_store = None
+
+    def attach(self, server, api, channel):
+        self._retirement_store = api.store
+        if channel is not None:
+            if _retirement(api.store) is not None:
+                raise OwnerControlError('owner_retired_channel_started')
+            return super().attach(server, api, channel)
+        if (_retirement(api.store) is None or self._group is not None or self._closed.is_set()
+                or os.getpid() != self.owner_pid):
+            raise OwnerControlError('owner_retirement_attachment_invalid')
+        self._group = _RetiredLegacyCarrier()
+        self._thread = threading.Thread(target=self._accept, name='mesh-channel-owner-ipc', daemon=True)
+        self._thread.start()
+
+    def _snapshot(self):
+        return dict(super()._snapshot(), retirement=_retirement(self._retirement_store))
+
+    def _execute(self, request):
+        if request.get('action') != 'retire':
+            return super()._execute(request)
+        if not self._allow_retirement:
+            raise OwnerControlError('owner_retirement_not_enabled')
+        if (set(request) != {'protocol', 'action', 'instance_id', 'operation_id', 'timeout'}
+                or request['protocol'] != PROTOCOL or request['instance_id'] != self.instance_id):
+            raise OwnerControlError('owner_retirement_request_invalid')
+        operation = _retirement_operation(request['operation_id'])
+        timeout = _stop_timeout(request['timeout'])
+        store = self._retirement_store
+        with self._retirement_lock:
+            current = _retirement(store)
+            if current is not None and current['operation_id'] != operation:
+                raise OwnerControlError('owner_original_retirement_required')
+            if current is None:
+                if not isinstance(self._group, ChannelLoopLifecycle):
+                    raise OwnerControlError('owner_legacy_group_unavailable')
+                current = dict(format=RETIREMENT, operation_id=operation, instance_id=self.instance_id,
+                               state='pending', started_at=time.time())
+                # Share the actual callback admission lock. No new callback
+                # can begin between durably recording intent and setting stop.
+                with self._channel._loop_lock:
+                    store.set(RETIREMENT_KEY, current)
+                    self._channel.stop.set()
+            if current['state'] == 'pending' and current['instance_id'] == self.instance_id:
+                self._group.stop(timeout)
+                lifecycle = self._group.snapshot()
+                if lifecycle['local_stop_closed']:
+                    evidence = json.dumps(lifecycle, sort_keys=True, separators=(',', ':')).encode('utf8')
+                    store.set(RETIREMENT_KEY, dict(current, state='stopped', closed_at=time.time(),
+                                                   lifecycle_sha256=hashlib.sha256(evidence).hexdigest()))
+            return {'ok': True, **self._snapshot()}
+
+
+def request_owner(socket_path, action='status', instance_id=None, timeout=5, expected_pid=None, operation_id=None):
     """One bounded request, no retry; verify actual socket peer before sending."""
     _supported()
     path = _private_parent(socket_path)
-    if action not in ('status', 'stop'):
+    if action not in ('status', 'stop', 'retire'):
         raise OwnerControlError('owner_request_invalid')
-    if action == 'stop':
+    stops_channel = action in ('stop', 'retire')
+    if stops_channel:
         _stop_timeout(timeout)
         if not isinstance(instance_id, str) or len(instance_id) != 32:
             raise OwnerControlError('owner_instance_required')
+    if action == 'retire':
+        _retirement_operation(operation_id)
+        if expected_pid is None:
+            raise OwnerControlError('owner_peer_pid_invalid')
+    elif operation_id is not None:
+        raise OwnerControlError('owner_retirement_operation_invalid')
     if (expected_pid is not None and (type(expected_pid) is not int or expected_pid <= 0)):
         raise OwnerControlError('owner_peer_pid_invalid')
     try:
@@ -266,7 +375,7 @@ def request_owner(socket_path, action='status', instance_id=None, timeout=5, exp
                 or stat.S_IMODE(original.st_mode) != 0o600):
             raise OwnerControlError('owner_socket_invalid')
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            deadline = time.monotonic() + 2 + (timeout if action == 'stop' else 0)
+            deadline = time.monotonic() + 2 + (timeout if stops_channel else 0)
             connection.settimeout(2)
             connection.connect(str(path))
             peer_pid, peer_uid = _credentials(connection)
@@ -277,8 +386,10 @@ def request_owner(socket_path, action='status', instance_id=None, timeout=5, exp
             request = {'protocol': PROTOCOL, 'action': action}
             if instance_id is not None:
                 request['instance_id'] = instance_id
-            if action == 'stop':
+            if stops_channel:
                 request['timeout'] = timeout
+            if action == 'retire':
+                request['operation_id'] = operation_id
             _write(connection, request)
             response = _frame(connection, deadline=deadline)
             if response.get('protocol') != PROTOCOL:
@@ -295,14 +406,14 @@ def request_owner(socket_path, action='status', instance_id=None, timeout=5, exp
         raise OwnerControlError('owner_request_unconfirmed') from None
 
 
-def serve_with_owner_control(config, socket_path):
+def serve_with_owner_control(config, socket_path, *, allow_retirement=False):
     """Owner-only service entry; preserve incumbent Store business semantics.
 
     Use with a separately frozen receiver release retaining the ready-hook's
     actual legacy handles. This does NOT select/install a source release.
     """
     policy = config.get('notification_policy') if isinstance(config, dict) else None
-    if (not isinstance(config, dict) or 'channel_carrier' in config
+    if (type(allow_retirement) is not bool or not isinstance(config, dict) or 'channel_carrier' in config
             or not config.get('ilink_account')
             or (policy is not None and (not isinstance(policy, dict)
                                         or policy.get('mode', 'channel') != 'channel'))):
@@ -312,10 +423,16 @@ def serve_with_owner_control(config, socket_path):
     control = None
     from . import server
     original_store = server.Store
+    original_start = server._start_channel
 
     def passive_store(path, **kwargs):
         kwargs['recover_inflight'] = False
         return original_store(path, **kwargs)
+
+    def guarded_start(api, current):
+        if _retirement(api.store) is not None:
+            return None, None  # Task HTTP remains active while iLink stays retired.
+        return original_start(api, current)
 
     def ready(http_server, api, channel):
         # Construction has finished. Restore before HTTP handling; don't patch
@@ -323,42 +440,54 @@ def serve_with_owner_control(config, socket_path):
         if server.Store is not passive_store:
             raise OwnerControlError('owner_store_factory_changed')
         server.Store = original_store
+        if server._start_channel is guarded_start:
+            server._start_channel = original_start
         control.attach(http_server, api, channel)
 
     try:
-        control = LegacyChannelOwnerControl(socket_path)
+        control = RetirableLegacyChannelOwnerControl(socket_path, allow_retirement=allow_retirement)
         server.Store = passive_store
+        server._start_channel = guarded_start
         return server.serve(config, ready=ready)
     finally:
         if server.Store is passive_store:
             server.Store = original_store
+        if server._start_channel is guarded_start:
+            server._start_channel = original_start
         if control is not None:
             control.close()
         _SERVE_LOCK.release()
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Private legacy carrier status/stop; no handoff authority')
+    parser = argparse.ArgumentParser(description='Private legacy carrier control and durable local retirement')
     parser.add_argument('--socket', required=True)
     sub = parser.add_subparsers(dest='action')
     service = sub.add_parser('serve')
     service.add_argument('--config', required=True)
+    service.add_argument('--allow-retirement', action='store_true')
     status = sub.add_parser('status')
     status.add_argument('--expected-pid', type=int)
     stop = sub.add_parser('stop')
     stop.add_argument('--expected-pid', type=int, required=True)
     stop.add_argument('--instance-id', required=True)
     stop.add_argument('--timeout', type=float, default=5)
+    retire = sub.add_parser('retire')
+    retire.add_argument('--operation-id', required=True)
+    retire.add_argument('--expected-pid', type=int, required=True)
+    retire.add_argument('--instance-id', required=True)
+    retire.add_argument('--timeout', type=float, default=5)
     args = parser.parse_args(argv)
     if args.action is None:
         parser.error('an action is required')
     try:
         if args.action == 'serve':
-            serve_with_owner_control(private_json(args.config), args.socket)
+            serve_with_owner_control(private_json(args.config), args.socket, allow_retirement=args.allow_retirement)
         else:
             result = request_owner(args.socket, args.action,
                 instance_id=getattr(args, 'instance_id', None),
-                timeout=getattr(args, 'timeout', 5), expected_pid=args.expected_pid)
+                timeout=getattr(args, 'timeout', 5), expected_pid=args.expected_pid,
+                operation_id=getattr(args, 'operation_id', None))
             print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
     except Exception:
         print(json.dumps({'ok': False, 'error': 'owner_control_unconfirmed'}), file=sys.stderr)

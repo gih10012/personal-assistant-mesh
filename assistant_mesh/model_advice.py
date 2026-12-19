@@ -14,7 +14,7 @@ from .provider_runtime import _owner_bytes, _unique_object
 
 REQUIREMENTS = frozenset(('max_incremental_spend_usd', 'min_intelligence_score',
     'max_latency_seconds', 'min_context_tokens', 'min_task_quality',
-    'required_capabilities', 'prefer', 'data_scope', 'operation_state'))
+    'required_capabilities', 'prefer', 'data_scope', 'operation_state', 'required_harness'))
 
 
 def _availability_notice(evidence, now):
@@ -78,11 +78,20 @@ def model_advice(config, requirements=None, now=None, *, _route_notices=None):
             raise ValueError('invalid_owner_model_evidence')
         selected = dict(value['requirements'])
         selected.update(requirements or {})
-        advice = advise_models(value['snapshot'], value['candidates'], selected,
-                               value['policy'], time.time() if now is None else now)
+        sampled = time.time() if now is None else now
+        candidates = value['candidates']
+        native = None
+        if 'model_native_route_config' in config or 'model_native_route_file' in config:
+            from .native_route_evidence import add_candidates
+            candidates, native = add_candidates(config, value['snapshot'], candidates, selected, value['policy'], sampled)
+        advice = advise_models(value['snapshot'], candidates, selected, value['policy'], sampled)
         if refresh is not None:
             advice['frontier_refresh'] = refresh
-            advice['decision_sha256_scope'] = 'model_frontier decision only; refresh metadata excluded'
+        if native is not None:
+            advice['native_route_evidence'] = native
+        if refresh is not None or native is not None:
+            advice['decision_sha256_scope'] = ('model_frontier decision only; refresh metadata excluded'
+                if native is None else 'model_frontier decision only; refresh and native observation metadata excluded')
             advice['advice_sha256'] = hashlib.sha256(json.dumps(advice, ensure_ascii=False,
                 sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf8')).hexdigest()
         if _route_notices is not None:
@@ -91,7 +100,7 @@ def model_advice(config, requirements=None, now=None, *, _route_notices=None):
             _route_notices.extend(
                 {'candidate_id': candidate['candidate_id'],
                  'state': _availability_notice(candidate.get('availability'), advice['observed_at'])}
-                for candidate in value['candidates'] if candidate['candidate_id'] in blocked)
+                for candidate in candidates if candidate['candidate_id'] in blocked)
         return advice
     except Exception:
         # Missing/stale/unusable evidence never blocks Shell or opens a model
@@ -111,7 +120,8 @@ def advice_summary(advice):
     rank = {identity: index for index, identity in enumerate(shortlist)}
     ordered = sorted(records, key=lambda row: (
         row['candidate_id'] != advice.get('recommendation'),
-        rank.get(row['candidate_id'], len(rank)), row['candidate_id']))
+        rank.get(row['candidate_id'], len(rank)),
+        row.get('benchmark_point_id') is None, row['candidate_id']))
     summary.update(records=ordered[:8], records_total=len(records), records_truncated=len(records) > 8,
                    decision_sha256_scope=advice.get('decision_sha256_scope',
                        'complete unprojected advice; summary is not the hashed decision'))
@@ -119,10 +129,12 @@ def advice_summary(advice):
     if isinstance(refresh, dict):
         summary['frontier_refresh'] = {key: refresh[key] for key in
             ('request_id', 'status', 'observed_at', 'next_due_at', 'retry_at', 'due',
-             'receipt_sha256', 'model_evidence_sha256', 'numeric_benchmark_imported') if key in refresh}
+             'receipt_sha256', 'model_evidence_sha256', 'numeric_benchmark_imported', 'latest_attempt') if key in refresh}
         summary['frontier_refresh']['source_counts'] = {
             'total': len(refresh.get('sources', [])),
             'fresh': sum(source.get('fresh') is True for source in refresh.get('sources', []))}
+    if 'native_route_evidence' in advice:
+        summary['native_route_evidence'] = advice['native_route_evidence']
     return summary
 
 
@@ -134,9 +146,13 @@ def main(argv=None):
     parser.add_argument('--requirements-file')
     parser.add_argument('--route-evidence', action='store_true',
                         help='Wrap unchanged advice with read-only route availability notices')
+    parser.add_argument('--native-route-config')
+    parser.add_argument('--native-route-file')
     args = parser.parse_args(argv)
     if args.evidence_file is None and args.refresh_dir is None:
         parser.error('one of --evidence-file or --refresh-dir is required')
+    if bool(args.native_route_config) != bool(args.native_route_file):
+        parser.error('--native-route-config and --native-route-file are required together')
     notices = [] if args.route_evidence else None
     try:
         requirements = None
@@ -148,6 +164,8 @@ def main(argv=None):
             config['model_advice_file'] = args.evidence_file
         if args.refresh_dir is not None:
             config['model_refresh_dir'] = args.refresh_dir
+        if args.native_route_config is not None:
+            config.update(model_native_route_config=args.native_route_config, model_native_route_file=args.native_route_file)
         output = model_advice(config, requirements, _route_notices=notices)
     except Exception:
         output = dict(status='invalid_requirements', recommendation=None,

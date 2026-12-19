@@ -1,10 +1,29 @@
 # Opt-in task quality consumer and private review queue
 
-Source candidate; not deployed. No model or production operation was performed.
-Implements the owner contract `LEADER-GOVERNANCE-2026-10-21.md`, not an OpenAI
-difficulty grading standard or an independently verified AA score.
+The Tokyo and laptop recovery Leaders adopted policy
+`owner-governance-20261212-aa-v3` in release `20261212.2-aa63`.
+Both dedicated Codex 0.177.3 profiles accepted the five configured pairs
+and selected Persistent in an ephemeral thread. This preflight performs no
+inference. On December 13 the Tokyo Leader completed the PAM-007e model
+selection review. Its original native turn matched both the submitted task
+and GPT-6.3 Astra/xhigh. Persistent has only preflight evidence. Claw keeps
+its own entrance profile. The difficulty levels are AMITA's operating policy.
 
-## Small frozen deployment closure
+Release `20261212.3-rated` enables `govern_rated_tasks` on both Leaders.
+Mandatory scopes always require a rating. On these Workers a saved rating or
+an explicit `context.governance` also selects the same policy in a new scope.
+An invalid rating waits for correction. A saved rating keeps its precedence
+when the next claim lacks the original in-band metadata. Other tasks retain
+their role defaults. An admitted per-task model and effort stay in effect
+through thread selection and turn start.
+
+The laptop refresh service now reads the dedicated AMITA catalog. Tokyo
+collected the same public sources against its own catalog. Both observed 23
+AA release and effort records across four families. Retain the last complete
+snapshot and its timestamp when a required source fails. A source or cache
+hit alone provides no authority to spend or execute.
+
+## Original deployment example
 
 Add `leader_governance.py` and `governance_worker.py`, plus the already deployed
 `reasoning.py`. These import only the standard library and each other. Reuse the
@@ -40,10 +59,9 @@ well. Profile changes between preflight and turn/start explicitly stop that
 attempt rather than misreporting its selection; ordinary configure-for-next-turn
 continues working. Native `model/list` still validates actual effort support.
 
-Other scopes bypass task grading and retain existing owner-profile/native
-backend behavior, including authorized candidate fallback. Empty `scopes`
-disables this consumer rather than treating every old task as ungraded. No
-old task is reclassified, resumed or silently moved to another model.
+With `govern_rated_tasks` absent, only the original `scopes` are graded.
+An empty list then leaves the original role and native backend active.
+Changing configuration preserves outstanding work and unresolved attempts.
 
 **Do not globally enable this on Claw yet.** Current normal entrance tasks have
 no grading metadata; that would stall every new message. A separately explicit
@@ -69,12 +87,29 @@ metadata never requeues them, clears a guard, overwrites history or creates a
 replacement task. Explicit rating revisions use an expected revision and a new
 configuration intent, not a new execution identity.
 
-`deploy/leader-governance-policy.json.example` records this owner's current
-Luna-max / qualified Sol-high-or-max choices. Routes are private mutable owner
-policy, not a permanent model list. D3 requires an explicitly qualified strong
-Codex route; no automatic free/Pi downgrade. Other already authorized accounts
-may provide the **same qualified model/effort** before a turn starts. No new key,
-paid credits, reset redemption or auth copying is implemented.
+`deploy/leader-governance-policy.json.example` records the 2026-12-12 policy.
+D1 ordinary non-development work uses GPT-6 Luna/max. D2 bounded development
+uses GPT-6.2 Sol/high. D3 advanced work uses GPT-6.3 Astra/xhigh. Choose
+`advanced-deep` for max and `advanced-persistent` for sustained work with
+clear progress and stopping conditions. Persistent is opt-in via the task
+route or matching explicit profile. A saved task rating takes precedence
+over a conflicting role preference. The native catalog must support the
+selected pair before any model turn.
+
+On December 12 the AA Intelligence Index listed GPT-6.3 Astra at 64 for Max,
+63 for Persistent and 62 for xhigh. The OpenAI table listed 61 for high
+and 55 for GPT-6.2 Sol/high. Use measured capabilities and the actual
+subscription quota alongside these scores. Reassess after an update or a
+material change in task outcomes.
+[AA leaderboard](https://artificialanalysis.ai/leaderboards/models) ·
+[AA OpenAI variants](https://artificialanalysis.ai/providers/openai)
+
+The installed Codex catalog must expose the exact model and effort. Record
+actual use from the original turn's effective native metadata. These policy
+defaults can change as AA and observed results change. D3 waits when qualified
+subscription routes are exhausted. Other authorized accounts can provide a
+qualified route before a turn starts. Preserve starts and uncertain attempts
+under their original task and epoch.
 
 The consumer executes the original account chain, observes the real
 `account/rateLimits/read`, then records only the Codex bucket, observation time,

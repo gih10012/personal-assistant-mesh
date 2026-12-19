@@ -1,5 +1,6 @@
 """Confirm a writer transfer with a fresh majority-applied Raft barrier."""
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import secrets
 import time
 
@@ -12,6 +13,10 @@ MANAGE = '/raft/manage'
 MEMBERS = {1, 2, 3}
 RECEIPT_FORMATS = {'replica_writer': 'amita-replica-writer-receipt/1',
                    'oauth_writer': 'amita-oauth-writer-receipt/1'}
+
+
+class RaftClient(Client):
+    user_agent = 'AMITA-Raft/1.0'
 
 
 def _expected(proposal, receipt):
@@ -42,6 +47,7 @@ def _observation(proposal, barrier, member, status):
         return None
     current, expected_receipt = _expected(proposal, receipt)
     if (receipt != expected_receipt or status.get(proposal['role']) != current
+            or digest(receipt) != digest(expected_receipt) or digest(status[proposal['role']]) != digest(current)
             or boundary != {'digest': barrier['digest'], 'index': boundary['index'], 'term': boundary['term']}
             or not receipt['index'] < boundary['index'] <= status['applied'] <= status['persisted_commit']
             or not receipt['term'] <= boundary['term'] <= status['term']):
@@ -56,9 +62,10 @@ def _client_set(config):
     for voter in config['voters']:
         if (not isinstance(voter, dict) or not {'member', 'control_url', 'token_file'} <= set(voter)
                 or set(voter) - {'member', 'control_url', 'token_file', 'unix_socket'}
+                or not isinstance(voter['control_url'], str)
                 or type(voter['member']) is not int or voter['member'] not in MEMBERS or voter['member'] in clients):
             raise ValueError('business_writer_voter_config_invalid')
-        client = Client(voter)
+        client = RaftClient(voter)
         address = client.parsed_url.hostname, client.parsed_url.port or (443 if client.parsed_url.scheme == 'https' else 80)
         if client.unix_socket:
             address = ('unix', client.unix_socket)
@@ -71,25 +78,38 @@ def _client_set(config):
     return clients
 
 
-def _confirm(proposal, clients, timeout):
+def _request(binding, member, client, cutoff, action, **fields):
+    body = dict(group=binding['group'], scope=binding['scope'], member=member, action=action, **fields)
+    try:
+        remaining = cutoff - time.monotonic()
+        if remaining > 0:
+            return client.request(MANAGE, body, timeout=min(2, remaining))
+    except (ValueError, OSError, http.client.HTTPException):
+        return None
+
+
+def _confirm(proposal, clients, timeout, *, extra_observation=None, command_digest=None,
+             unconfirmed='business_writer_fresh_applied_grant_unconfirmed'):
     # A new activation attempt needs a newly committed barrier. A transient
     # acknowledgement loss keeps the same barrier ID within the attempt.
     operation_id = 'writer-activate-' + secrets.token_hex(16)
-    barrier = dict(format='amita-quorum-digest/1', operation_id=operation_id,
-                   digest=digest([operation_id, digest(proposal)]))
+    binding = [operation_id, digest(proposal)]
+    if command_digest is not None:
+        binding.append(command_digest)
+    barrier = dict(format='amita-quorum-digest/1', operation_id=operation_id, digest=digest(binding))
     cutoff = time.monotonic() + timeout
 
     def request(member, action, **fields):
-        body = dict(group=proposal['group'], scope=proposal['scope'], member=member, action=action, **fields)
-        try:
-            remaining = cutoff - time.monotonic()
-            if remaining > 0:
-                return clients[member].request(MANAGE, body, timeout=min(2, remaining))
-        except (ValueError, OSError):
-            return None
+        return _request(proposal, member, clients[member], cutoff, action, **fields)
 
     def observe(member):
-        return member, _observation(proposal, barrier, member, request(member, 'status'))
+        status = request(member, 'status')
+        witness = _observation(proposal, barrier, member, status)
+        if witness is None:
+            return member, None
+        receipt, applied = witness
+        extra = extra_observation(status, receipt, applied) if extra_observation else {}
+        return member, None if extra is None else (receipt, applied, extra)
 
     with ThreadPoolExecutor(max_workers=len(clients)) as workers:
         statuses = dict(zip(clients, workers.map(lambda member: request(member, 'status'), clients)))
@@ -110,13 +130,13 @@ def _confirm(proposal, clients, timeout):
                     continue
                 seen = sorted(other for other, value in observations.items() if value == witness)
                 if len(seen) >= 2 and time.monotonic() < cutoff:
-                    receipt, applied = witness
+                    receipt, applied, extra = witness
                     return dict(receipt=receipt, barrier=dict(barrier, **{key: applied[key] for key in ('index', 'term')}),
-                                members=seen)
+                                members=seen, **extra)
             remaining = cutoff - time.monotonic()
             if remaining > 0:
                 time.sleep(min(0.35, remaining))
-    raise ValueError('business_writer_fresh_applied_grant_unconfirmed')
+    raise ValueError(unconfirmed)
 
 
 def confirm_grant(proposal, config, timeout=15):

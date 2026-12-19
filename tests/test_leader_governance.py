@@ -1,4 +1,5 @@
 import copy
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from assistant_mesh.codex import CodexError
 from assistant_mesh.governance_worker import make_worker
 from assistant_mesh.leader_governance import Governance, GovernanceError, quota_snapshot
 from assistant_mesh.worker import Worker
+from assistant_mesh.task_model import preference
 
 
 POLICY = {'revision': 'unit-owner-v1', 'defaults': {'D1': 'ordinary', 'D2': 'ordinary', 'D3': 'strong'},
@@ -89,6 +91,22 @@ class LeaderGovernanceTests(unittest.TestCase):
         with self.assertRaisesRegex(GovernanceError, 'task_rating_required'):
             self.state.choose(ungraded)
 
+    def test_explicit_advanced_route_precedes_role_and_persistent_is_opt_in(self):
+        example = Path(__file__).parents[1] / 'deploy/leader-governance-policy.json.example'
+        state = Governance(Path(self.temporary.name) / 'production-policy.sqlite', json.loads(example.read_text()))
+        profile = preference({'codex': {'task_model_routing': True}}, task())
+        regular = state.candidate_routes(rating(), profile)
+        self.assertEqual('advanced', regular[0]['id'])
+        self.assertEqual(profile['model'], regular[0]['model'])
+        self.assertNotIn('persistent', [route['effort'] for route in regular])
+        state.rate('original-task', rating(route_id='advanced-persistent'), 'saved-persistent')
+        selected = state.choose(task(), profile)
+        self.assertEqual('persistent', selected['route']['effort'])
+        self.assertEqual('task_route_or_default', selected['selection_basis'])
+        self.assertEqual('max', state.select_route(rating(route_id='advanced-deep'), profile)['effort'])
+        self.assertEqual('high', state.select_route(rating('D2'))['effort'])
+        self.assertEqual('ordinary', state.select_route(rating('D1'))['id'])
+
     def test_unknown_paused_and_effects_cannot_become_fresh_work(self):
         for changes in ({'status': 'paused'}, {'status': 'needs_review'},
                         {'checkpoint': {'side_effect_started': True}},
@@ -168,6 +186,49 @@ class LeaderGovernanceTests(unittest.TestCase):
         native.rpc('turn/start', {'threadId': 'original-owner-thread', 'input': []})
         self.assertEqual('max', native.calls[-1][1]['effort'])
         self.assertIsNone(self.state.decision('original-task', 3))
+
+    def test_rated_project_and_saved_child_follow_same_policy_across_scopes(self):
+        worker = self.worker()
+        worker.current['scope'] = 'project:another-project'
+        self.assertEqual('not_governed', worker.model_recovery_state()['status'])
+        worker.config['govern_rated_tasks'] = True
+        self.assertEqual('ready', worker.model_recovery_state()['status'])
+        native = worker.open_backend()
+        self.assertEqual('strong', native._route_binding['route']['id'])
+        native.close()
+        worker.current = dict(task(), scope='node:child', context={})
+        self.assertEqual('ready', worker.model_recovery_state()['status'])
+        worker.current = dict(task(), scope='node:unrated', context={}, id='different')
+        self.assertEqual('not_governed', worker.model_recovery_state()['status'])
+        worker.current['context']['governance'] = None
+        self.assertEqual('waiting_policy', worker.model_recovery_state()['status'])
+        worker.current = dict(task(), scope='node:pending', status='paused')
+        self.assertEqual('hold_original_operation', worker.model_recovery_state()['status'])
+
+    def test_role_overlay_preserves_explicitly_admitted_task_route(self):
+        profile = Mock(return_value={'model': 'gpt-6.1-sol', 'reasoning_effort': 'max'})
+        cls = make_worker(Worker, FakeCodex, self.state, scopes=[task()['scope']], profile_loader=profile)
+        worker = cls({'codex': {'workspace': '/not-used', 'auth_home': 'only-account',
+                               'model': 'gpt-6.1-sol'}}, client=Mock())
+        worker.current = dict(task(), scope='specialist:investigation')
+        native = worker.open_backend()
+        native.routing_selection = {'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
+        request = {'threadId': 'original-thread', 'input': [], 'model': 'gpt-6.3-astra', 'effort': 'high'}
+        native.rpc('turn/start', request)
+        self.assertEqual(('turn/start', request), native.calls[-1])
+        profile.assert_not_called()
+
+    def test_task_model_preserves_advanced_route_for_unwrapped_workers(self):
+        config = {'codex': {'task_model_routing': True}}
+        for route, effort in [('advanced', 'xhigh'), ('advanced-deep', 'max'), ('advanced-persistent', 'persistent')]:
+            item = task()
+            item['context']['governance']['route_id'] = route
+            selected = preference(config, item)
+            self.assertEqual(('gpt-6.3-astra', effort), (selected['model'], selected['reasoning_effort']))
+        maintenance = task('D2')
+        maintenance['context']['origin'] = {'kind': 'node-maintenance'}
+        self.assertEqual('high', preference(config, maintenance)['reasoning_effort'])
+        self.assertEqual('gpt-6.3-astra', preference(config, maintenance)['model'])
 
     def test_qualified_profile_is_preferred_and_weaker_profile_does_not_gate_routes(self):
         policy = copy.deepcopy(POLICY)

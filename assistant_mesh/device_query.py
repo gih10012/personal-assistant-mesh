@@ -1,13 +1,20 @@
 """Read-only device commands on the authenticated target, without a task."""
+import asyncio
+from functools import partial
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
+from urllib.error import HTTPError
+
+from .config import private_json
 
 
 ROUTE = '/v1/mesh/device-query'
 FORMAT = 'amita-device-query/1'
 QUERIES = frozenset(('disk', 'battery'))
+OPERATION_ID = re.compile(r'[0-9a-f]{32}')
 
 
 def disk_usage():
@@ -52,10 +59,8 @@ def batteries():
 
 
 def inspect_device(node_id, payload, peer):
-    caps = peer.get('capabilities', [])
-    authorized = (peer.get('role') == 'operator' or peer.get('role') in ('worker', 'agent_peer')
-        and peer.get('node') and isinstance(caps, list) and 'device.query' in caps)
-    if not authorized or not isinstance(node_id, str) or not node_id:
+    if ((peer.get('role') != 'operator' and not _query_peer(peer))
+            or not isinstance(node_id, str) or not node_id):
         raise PermissionError('device_query_owner_capability_required')
     if (not isinstance(payload, dict) or set(payload) != {'query'}
             or not isinstance(payload['query'], str) or payload['query'] not in QUERIES):
@@ -66,3 +71,73 @@ def inspect_device(node_id, payload, peer):
     except (OSError, ValueError, subprocess.SubprocessError):
         raise ValueError('device_query_unavailable') from None
     return {'format': FORMAT, 'node_id': node_id, 'query': query, 'sampled_at': time.time(), 'value': value}
+
+
+def _query_peer(peer):
+    caps = peer.get('capabilities', [])
+    return (peer.get('role') in ('worker', 'agent_peer') and peer.get('node')
+            and isinstance(caps, list) and 'device.query' in caps)
+
+
+def query_request(source, target, operation_id, query, status_only):
+    return {'source_node_id': source, 'target_node_id': target, 'operation_id': operation_id,
+            'query': query, 'status_only': status_only}
+
+
+def query_receipt(request, state, sample=None):
+    return {'format': FORMAT, 'node_id': request['target_node_id'],
+            'source_node_id': request['source_node_id'], 'operation_id': request['operation_id'],
+            'query': request['query'], 'state': state, 'sample': sample}
+
+
+def device_query_rpc(network, request, peer):
+    if set(request) == {'query'}:
+        return inspect_device(network.node_id, request, peer)
+    if (not _query_peer(peer) or request.get('source_node_id') != peer['node']
+            or request.get('target_node_id') != network.node_id):
+        raise PermissionError('device_query_peer_binding_required')
+    if (set(request) != {'source_node_id', 'target_node_id', 'operation_id', 'query', 'status_only'}
+            or not isinstance(request['operation_id'], str) or not OPERATION_ID.fullmatch(request['operation_id'])
+            or not isinstance(request['query'], str) or request['query'] not in QUERIES
+            or type(request['status_only']) is not bool):
+        raise ValueError('invalid_device_query_operation')
+    source, key, query = peer['node'], request['operation_id'], request['query']
+    record = network.device_query_execution(source, key, query, reserve=not request['status_only'])
+    if record['new']:
+        sample = inspect_device(network.node_id, {'query': query}, peer)
+        record = network.finish_device_query(source, key, sample)
+    return query_receipt(request, record['state'], record.get('result'))
+
+
+def near_query_handler(identity, path):
+    """Build the narrow bridge from pinned sources to this node's original API."""
+    from .worker import Client
+
+    peers = private_json(path)
+    if not isinstance(peers, dict) or not peers or set(peers) - set(identity.peers):
+        raise ValueError('device_query_near_requires_registered_peers')
+    clients = {}
+    for peer, config_path in peers.items():
+        if not isinstance(config_path, str) or not Path(config_path).is_absolute():
+            raise ValueError('device_query_requires_absolute_client_config')
+        client = Client(private_json(config_path))
+        if (client.parsed_url.scheme != 'http'
+                or client.parsed_url.hostname not in ('127.0.0.1', '::1')):
+            raise ValueError('device_query_bridge_requires_numeric_loopback')
+        clients[peer] = client
+
+    async def query(peer, operation_id, name, status_only):
+        client = clients.get(peer)
+        if client is None:
+            return None
+        request = query_request(peer, identity.node_id, operation_id, name, status_only)
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                None, partial(client.request, ROUTE, request, timeout=4),
+            )
+        except HTTPError as error:
+            if error.code in (401, 403, 409):
+                return query_receipt(request, 'rejected')
+            raise
+
+    return query

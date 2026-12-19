@@ -15,10 +15,11 @@ from assistant_mesh.business_journal import CORE, Journal, PREFIX, canonical, di
 from assistant_mesh.business_replica import Replica, ReplicaConflict
 from assistant_mesh.business_replica_api import attach
 from assistant_mesh.store import Store
+from assistant_mesh.worker_claim_receipts import TABLE as CLAIM_TABLE, install_schema as install_claim_schema
 
 
 class BusinessReplicationTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, claim_receipts=False):
         self.temp = tempfile.TemporaryDirectory(prefix='business-replication.')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -29,7 +30,10 @@ class BusinessReplicationTests(unittest.TestCase):
         self.unknown = {'thread_id': 'original-thread', 'turn_id': 'original-turn', 'operation_id': 'original-op',
             'side_effect_started': True, 'runtime_failure': {'native_start_attempted': True, 'outcome': 'unknown'}}
         self.blob = bytes(range(256)) * 4096
+        self.claim_receipts = claim_receipts
         with self.store.transaction() as db:
+            if self.claim_receipts:
+                install_claim_schema(db)
             db.execute("UPDATE tasks SET checkpoint=?,result=?,status='needs_review' WHERE id='original'",
                        (canonical(self.unknown), 'Full original result'))
             db.execute('INSERT INTO interactions VALUES(?,?,?,?,?,?,?)',
@@ -48,8 +52,11 @@ class BusinessReplicationTests(unittest.TestCase):
             db.execute('INSERT INTO meta VALUES(?,?)', ('business_goal', '{"goal":"full objective"}'))
             db.execute('INSERT INTO meta VALUES(?,?)', ('owner_context', '{"token":"DO_NOT_COPY"}'))
             names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
-        covered = set(CORE) | {'business_dependencies', 'meta'}
-        self.config = dict(authority='source-authority', tables=['business_dependencies'], meta_keys=['business_goal'],
+        extra_tables = ['business_dependencies']
+        if self.claim_receipts:
+            extra_tables.extend([CLAIM_TABLE, 'nodes', 'leader', 'outbox'])
+        covered = set(CORE) | set(extra_tables) | {'meta'}
+        self.config = dict(authority='source-authority', tables=extra_tables, meta_keys=['business_goal'],
             excluded={name: 'Explicit fixture operational/channel exclusion' for name in names - covered})
         self.journal = Journal(self.store, self.config)
         self.journal.install()
@@ -88,6 +95,8 @@ class BusinessReplicationTests(unittest.TestCase):
     def template(self):
         template = Store(self.root / 'clean-schema.db', recover_inflight=False)
         with template.transaction() as db:
+            if self.claim_receipts:
+                install_claim_schema(db)
             db.execute('CREATE TABLE business_dependencies(parent TEXT NOT NULL,child TEXT NOT NULL,'
                        'receipt BLOB,revoked INTEGER,PRIMARY KEY(parent,child))')
             db.execute("INSERT INTO meta VALUES('owner_context','template secret')")
