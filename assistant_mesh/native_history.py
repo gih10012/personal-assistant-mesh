@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 from . import sessions
@@ -11,6 +12,49 @@ CHUNK_SIZE = 65536
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 IDENTITY_FIELDS = ('dev', 'ino', 'uid', 'mode')
 PREFIX_FIELDS = set(IDENTITY_FIELDS) | {'size', 'sha256'}
+
+
+def compare_prefix_evidence(reference, observed, trusted_witness=None):
+    """Compare already-verified byte measurements of the same original task.
+
+    Use size/sha256 of the uncompressed rollout, not archive hashes. A witness
+    is an independently checked measurement of both the entire longer artifact
+    and its prefix at the shorter byte offset, bound to the same original
+    task_id, thread_id, harness and epoch. This function checks association,
+    not authenticity or freshness of receipts; callers must verify sources
+    independently before supplying evidence. It never accesses either file.
+    """
+    def descriptor(value):
+        if not isinstance(value, dict) or set(value) != {'binding', 'size', 'sha256'}:
+            return None
+        binding, size, digest = value['binding'], value['size'], value['sha256']
+        if (not isinstance(binding, dict)
+                or set(binding) != {'task_id', 'thread_id', 'harness', 'epoch'}
+                or type(binding['epoch']) is not int or not 0 < binding['epoch'] < (1 << 63)
+                or any(not isinstance(binding[key], str)
+                       or re.fullmatch('[A-Za-z0-9._:-]{1,200}', binding[key]) is None
+                       for key in ('task_id', 'thread_id', 'harness'))
+                or type(size) is not int or not 0 < size < (1 << 63)
+                or not isinstance(digest, str) or re.fullmatch('[0-9a-f]{64}', digest) is None):
+            return None
+        return dict(binding), size, digest
+
+    result = {'relation': 'unknown', 'resume_authorized': False,
+              'execution_verified': False, 'unknown_effects_changed': False}
+    original, current = descriptor(reference), descriptor(observed)
+    if original is None or current is None or original[0] != current[0]:
+        return result
+    if original[1] == current[1]:
+        result['relation'] = 'same_bytes' if original[2] == current[2] else 'different_bytes'
+        return result
+    if not isinstance(trusted_witness, dict) or set(trusted_witness) != {'longer', 'prefix'}:
+        return result
+    ahead = current[1] > original[1]
+    longer, shorter = (current, original) if ahead else (original, current)
+    if (descriptor(trusted_witness['longer']) == longer
+            and descriptor(trusted_witness['prefix']) == shorter):
+        result['relation'] = 'observed_continues' if ahead else 'observed_behind'
+    return result
 
 
 def _path(value):
@@ -285,3 +329,52 @@ def verify_history(path, thread_id, prefix, closed_turn_ids, tick=None):
         _check_binding(path, source, ancestors, initial)
     fingerprint = dict(initial, sha256=digest.hexdigest())
     return {'path': str(path), 'fingerprint': fingerprint}
+
+
+
+PORTABLE_EVIDENCE_MAX_BYTES = 8192
+
+
+def main(argv=None):
+    """Compare portable prefix evidence from bounded JSON stdin; no files."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    options = sys.argv[1:] if argv is None else list(argv)
+    if options not in ([], ['-h'], ['--help']):
+        parser.error('expected metadata on stdin; file arguments are not supported')
+    parser.parse_args(options)
+
+    def closed_descriptor(value):
+        return (isinstance(value, dict) and set(value) == {'binding', 'size', 'sha256'}
+                and isinstance(value['binding'], dict)
+                and set(value['binding']) == {'task_id', 'thread_id', 'harness', 'epoch'})
+
+    try:
+        raw = sys.stdin.buffer.read(PORTABLE_EVIDENCE_MAX_BYTES + 1)
+        if len(raw) > PORTABLE_EVIDENCE_MAX_BYTES:
+            raise ValueError
+        value = json.loads(raw.decode('utf8'), object_pairs_hook=_unique_object,
+                           parse_constant=_invalid_constant)
+        if (not isinstance(value, dict)
+                or set(value) not in ({'reference', 'observed'}, {'reference', 'observed', 'trusted_witness'})
+                or not all(closed_descriptor(value[key]) for key in ('reference', 'observed'))):
+            raise ValueError
+        witness = value.get('trusted_witness')
+        if ('trusted_witness' in value and (not isinstance(witness, dict)
+                or set(witness) != {'longer', 'prefix'}
+                or not all(closed_descriptor(witness[key]) for key in ('longer', 'prefix')))):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        print(json.dumps({'error': 'native_prefix_evidence_input_invalid', 'resume_authorized': False,
+                          'replay_authorized': False}), file=sys.stderr)
+        return 2
+    result = compare_prefix_evidence(value['reference'], value['observed'], witness)
+    result.update(witness_authenticity_verified=False, replay_authorized=False)
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,6 +20,65 @@ def encoded(value):
 
 def event(kind, identity, **fields):
     return {'type': 'event_msg', 'payload': dict(fields, type=kind, turn_id=identity)}
+
+
+class PortablePrefixEvidenceTests(unittest.TestCase):
+    def test_cli_accepts_bounded_metadata_and_rejects_ambiguous_input(self):
+        binding = dict(task_id='original', thread_id='native-thread', harness='codex', epoch=3)
+        def describe(raw):
+            return dict(binding=binding, size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        prefix, head = describe(b'line\n'), describe(b'line\nnext\n')
+        evidence = dict(reference=prefix, observed=head, trusted_witness=dict(longer=head, prefix=prefix))
+
+        def run(raw, *args):
+            return subprocess.run([sys.executable, '-B', '-m', 'assistant_mesh.native_history', *args],
+                                  input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+
+        result = run(encoded(evidence))
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(dict(relation='observed_continues', witness_authenticity_verified=False,
+                              resume_authorized=False, replay_authorized=False,
+                              execution_verified=False, unknown_effects_changed=False), json.loads(result.stdout))
+        self.assertEqual('unknown', json.loads(run(encoded(dict(reference=prefix, observed=head))).stdout)['relation'])
+        for invalid in (encoded(dict(evidence, transcript='should-not-echo')),
+                        encoded(dict(evidence, reference=dict(prefix, path='should-not-echo'))),
+                        b'{"reference":null,' + encoded(evidence)[1:],
+                        b' ' * (history.PORTABLE_EVIDENCE_MAX_BYTES + 1), b'\xff'):
+            result = run(invalid)
+            self.assertEqual(2, result.returncode)
+            self.assertEqual(b'', result.stdout)
+            self.assertEqual('native_prefix_evidence_input_invalid', json.loads(result.stderr)['error'])
+            self.assertNotIn(b'should-not-echo', result.stderr)
+        rejected_option = run(encoded(evidence), 'path-not-supported')
+        self.assertEqual(2, rejected_option.returncode)
+        self.assertNotIn(b'path-not-supported', rejected_option.stderr)
+
+    def test_forwards_only_anchored_byte_evidence_and_never_authority(self):
+        binding = dict(task_id='original', thread_id='native-thread', harness='codex', epoch=3)
+
+        def describe(raw, **changes):
+            return {'binding': dict(binding, **changes), 'size': len(raw),
+                    'sha256': hashlib.sha256(raw).hexdigest()}
+
+        prefix = describe(b'first\n')
+        head = describe(b'first\nsecond\n')
+        witness = dict(longer=head, prefix=prefix)
+
+        def expect(relation, reference, observed, trusted=None):
+            self.assertEqual(dict(relation=relation, resume_authorized=False,
+                                  execution_verified=False, unknown_effects_changed=False),
+                             history.compare_prefix_evidence(reference, observed, trusted))
+
+        expect('same_bytes', prefix, dict(prefix))
+        expect('different_bytes', prefix, describe(b'other\n'))
+        expect('unknown', prefix, head)
+        expect('observed_continues', prefix, head, witness)
+        expect('observed_behind', head, prefix, witness)
+        expect('unknown', prefix, head, dict(witness, prefix=describe(b'first\n', task_id='other')))
+        expect('unknown', prefix, head, dict(witness, longer=describe(b'first\nsecond\n', epoch=2)))
+        expect('unknown', prefix, head, dict(witness, longer=describe(b'other\nsecond\n')))
+        expect('unknown', prefix, describe(b'first\nsecond\n', thread_id='other'), witness)
+        expect('unknown', dict(prefix, path='not a portable descriptor'), head, witness)
 
 
 @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY')
