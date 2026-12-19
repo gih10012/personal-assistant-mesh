@@ -19,7 +19,9 @@ VPS 原生入口 Shell
 原 server/Store/Worker/Codex/sessions 不改；owner 启用后只是把新的薄
 Store subclass 包在已审 `entrance_store_class` 外。没有新 poller、iLink
 cursor 消费、直接 sendmessage、后台服务、账号副本或登录动作。
-Leader 原直接 Claw 权限/旧工具保持，这不是宿主 Shell/文件/网络限制。
+AMITA 内部 agent（包括 Leader）通过 Claw 入口授权的工具直接发通知。独立运行在
+电脑上的 `codex-official` 用 `wechat-personal` 本机 iLink。具体调用和刷新见
+[Claw 运维说明](CLAW-ENTRANCE-AGENT.md#claw-调用路径与电脑刷新能力)。
 
 | 命令 | 实际来源与行为 |
 | --- | --- |

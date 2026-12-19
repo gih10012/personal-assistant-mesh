@@ -129,7 +129,7 @@ class PhoneAuthority:
         self.chat = None
         if any('phone:chat' in node['scope'] for node in self.installed['nodes']):
             from .phone_chat import PhoneChat
-            self.chat = PhoneChat(self.store)
+            self.chat = getattr(self.store, 'recovered_phone_chat', None) or PhoneChat(self.store)
         previous_request = self.sessions.request
         def session_request(*args, **kwargs):
             with self.lock:
@@ -443,7 +443,17 @@ class PhoneAuthority:
                 raise PermissionError('phone_chat_owner_binding_required')
             if self.chat is None:
                 self.chat = PhoneChat(self.store)
-            return self.chat.request(node, envelope['action'], envelope['arguments'])
+            args = envelope['arguments']
+            if envelope['action'] == 'mesh_chat_events' and isinstance(args, dict) and 'interaction_id' in args:
+                args = dict(args)
+                interaction = _identifier(args.pop('interaction_id'), 'phone_foreground_interaction')
+                result = self.chat.request(node, envelope['action'], args)
+                self.owner_push.foreground(node, interaction)
+                return result
+            result = self.chat.request(node, envelope['action'], args)
+            if envelope['action'] == 'mesh_chat_status':
+                result['foreground_routing'] = True
+            return result
         if envelope['action'] in SCREEN_SHARE_ACTIONS:
             value = envelope['arguments']
             if not isinstance(value, dict):

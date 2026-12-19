@@ -205,3 +205,12 @@ fixture，**0模型、0iLink**。
 官方原生续接依据：[Codex App Server lifecycle](https://learn.chatgpt.com/docs/app-server#lifecycle-overview)：
 原 thread/resume 续同一会话，turn/start 产生新输入，真实 turn/completed 才给出
 终态。该文档不是本叶任何实际账户、推理或运行结果的证据。
+# Claw 调用路径与电脑刷新能力
+
+电脑上独立启动的 `codex-official` 通过 `wechat-personal` 的本机 iLink 后端，以 ClawBot 身份直接发给本人。文字用本机 MCP `clawbot_send`，附件用 `clawbot_send_media`，CLI 用 `bot send --transport local`。新发送无需经过 AMITA Claw 入口或创建 Leader 任务。
+
+AMITA 管理的 agent 即使运行在同一台电脑上，也使用 AMITA Claw 入口的 Bot 能力。Leader 可直接调用该入口授权给它的发送工具。旧发送沿原请求 ID 和原提交路线核对，查询不到仍保留未知结果。
+
+AMITA Claw 入口可以调用电脑提供的原生微信刷新能力。沿用 `assistant-mesh-native-recovery.service` 和原 `/v1/recovery/claim` 的持久预留，绑定当前账号和精确 Claw 会话。收到明确的上下文失效拒绝后，用原请求关联一次刷新。由唯一的 iLink 接收器观察刷新标记，再按原请求恢复。桌面离线时保留待恢复状态，结果未知时保留原请求和回执。
+
+Claw 入口按平台原始时间识别最新消息，缺少原始时间时保留未知标记，排序使用实际收件时间。恢复拉取时，已有当天新消息的前提下，首次看到的更早日期普通消息进入历史，保留原消息、时间和附件引用。当天乱序消息照常入队，日期使用 Asia/Shanghai。原任务和原发送回执继续按原 ID 查询。

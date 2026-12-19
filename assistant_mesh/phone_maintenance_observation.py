@@ -18,7 +18,7 @@ FIELDS = {'session_id', 'run_id', 'started_at_ms', 'finished_at_ms', 'native_ver
           'data_version', 'outcome'}
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 # Only these client builds encode parameter readback in a successful registration.
-PARAMETER_READBACK_BUILDS = frozenset((1000021,))
+PARAMETER_READBACK_BUILDS = frozenset((1000021, 1000022))
 PARAMETER_READBACK = {0: 'matched', -2: 'incomplete', -3: 'mismatch'}
 PHASES = {
     'registration': {'registered', 'disabled', 'registration_unconfirmed'},

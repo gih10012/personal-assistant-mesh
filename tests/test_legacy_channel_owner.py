@@ -307,7 +307,7 @@ class LegacyChannelOwnerTests(unittest.TestCase):
             self.status()
         self.assertFalse(self.channel.stop.is_set())
 
-    def test_real_server_carrier_stop_keeps_http_and_unrelated_native_rows(self):
+    def test_real_server_retirement_survives_restart_and_keeps_http_and_native_rows(self):
         self.store.enqueue('synthetic-inflight', 'synthetic body')
         with self.store.transaction() as db:
             db.execute("UPDATE outbox SET status='submitting' WHERE id='synthetic-inflight'")
@@ -320,7 +320,7 @@ class LegacyChannelOwnerTests(unittest.TestCase):
         ready = threading.Event()
         observed, failure = {}, []
         config = {'database': self.store.path, 'ilink_account': 'synthetic-unused-private-ref', 'port': 0}
-        original_attach = owner.LegacyChannelOwnerControl.attach
+        original_attach = owner.RetirableLegacyChannelOwnerControl.attach
 
         def make_api(config):
             observed['store_factory_scoped'] = server.Store is not original_store
@@ -333,25 +333,30 @@ class LegacyChannelOwnerTests(unittest.TestCase):
                             factory_restored_before_http=server.Store is original_store)
             ready.set()
 
-        def run():
+        def run(allow_retirement=False):
             try:
-                owner.serve_with_owner_control(config, self.path)
+                owner.serve_with_owner_control(config, self.path, allow_retirement=allow_retirement)
             except BaseException as error:
                 failure.append(type(error).__name__)
 
         with patch.object(server, 'API', side_effect=make_api), \
-                patch.object(owner.LegacyChannelOwnerControl, 'attach', capture):
-            thread = threading.Thread(target=run)
+                patch.object(owner.RetirableLegacyChannelOwnerControl, 'attach', capture):
+            thread = threading.Thread(target=run, args=(True,))
             thread.start()
             try:
                 self.assertTrue(ready.wait(2))
                 self.assertTrue(self.transport.polled.wait(1))
                 current = self.status()
-                stopped = self.stop(current)
+                retirement = {'action': 'retire', 'instance_id': current['instance_id'],
+                              'operation_id': 'legacy-original-retirement'}
+                stopped = self.status(timeout=0, **retirement)
                 self.assertFalse(stopped['lifecycle']['local_stop_closed'])
+                self.assertEqual('pending', stopped['retirement']['state'])
                 self.transport.release_poll.set()
                 self.transport.release_send.set()
-                self.assertTrue(self.stop(current, 2)['lifecycle']['local_stop_closed'])
+                closed = self.status(timeout=2, **retirement)
+                self.assertTrue(closed['lifecycle']['local_stop_closed'])
+                self.assertEqual('stopped', closed['retirement']['state'])
                 address = observed['server'].server_address
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with opener.open('http://127.0.0.1:%d/healthz' % address[1], timeout=2) as response:
@@ -369,6 +374,26 @@ class LegacyChannelOwnerTests(unittest.TestCase):
                 if observed.get('server'):
                     observed['server'].shutdown()  # Test owner, never IPC action.
                 thread.join(4)
+            calls = list(self.transport.calls)
+            ready.clear()
+            observed.clear()
+            restarted = threading.Thread(target=run)  # The restart guard also applies without retire permission.
+            restarted.start()
+            try:
+                self.assertTrue(ready.wait(2))
+                self.assertIsNone(observed['channel'])
+                status = self.status()
+                self.assertNotEqual(current['instance_id'], status['instance_id'])
+                self.assertEqual(closed['retirement'], status['retirement'])
+                self.assertEqual('retired', status['lifecycle']['runtime'])
+                with opener.open('http://127.0.0.1:%d/healthz' % observed['server'].server_address[1], timeout=2) as response:
+                    self.assertEqual(200, response.status)
+                self.assertEqual(calls, self.transport.calls)
+            finally:
+                if observed.get('server'):
+                    observed['server'].shutdown()
+                restarted.join(4)
+        self.assertFalse(restarted.is_alive())
         self.assertFalse(thread.is_alive())
         self.assertEqual([], failure)
         self.assertIs(original_store, server.Store)

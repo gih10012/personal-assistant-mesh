@@ -924,7 +924,8 @@ class BusinessWriterStartupTests(unittest.TestCase):
         thread = '01a116fc-8aae-7001-a0e2-07a1073c5bcb'
         calls, steers = [], []
         with self._enrolled_workers(codex_sessions=True, native_task=target) as (client, _, _, operator, _, _, votes, lost, pin):
-            config = dict(node_id='worker', durable_worker_claims=True, codex=dict(native_transport='unix',
+            config = dict(node_id='worker', durable_worker_claims=True, seal_plain_native_turn=True,
+                          codex=dict(native_transport='unix',
                 sandbox='read-only', approval_policy='never', auth_home=str(self.root), workspace=str(self.root)),
                 activated_worker=dict(activation_sha256=pin, report_directory=str(reports),
                                       codex_sessions=True, native_task_sha256=target))

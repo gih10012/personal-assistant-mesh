@@ -19,8 +19,8 @@ interface AttachmentRequest extends ChatRequest { attachment_id: string; offset:
 interface DecisionRequest extends ChatRequest { interaction_id: string; decision: string; }
 interface OwnerPushRequest extends ChatRequest { token: string; }
 interface OwnerPushReply { format: string; enabled: boolean; bound: boolean; }
-interface EventsRequest extends ChatRequest { after: number; limit: number; }
-interface ChatAvailability { mode: string; available: boolean; }
+interface EventsRequest extends ChatRequest { after: number; limit: number; interaction_id?: string; }
+interface ChatAvailability { mode: string; available: boolean; foreground_routing?: boolean; }
 interface ChatDecisionReceipt { interaction_id: string; decision: string; }
 interface ChatDownloadChunk { attachment_id: string; base64: string; next_offset: number; total: number; }
 
@@ -45,6 +45,9 @@ export class PhoneChatClient {
   private nextSync: number = 0;
   private nextPush: number = 0;
   private pushBusy: boolean = false;
+  private focusRouting: boolean = false;
+  private interaction: string = '';
+  private interactionAt: number = 0;
 
   constructor(context: common.UIAbilityContext, nodeId: string, config: () => WorkConfig | null,
     notify: (view: ChatView) => void) {
@@ -63,6 +66,9 @@ export class PhoneChatClient {
     this.reachable = false;
     if (this.timer !== -1) { clearInterval(this.timer); this.timer = -1; }
     if (foreground) {
+      this.interaction = util.generateRandomUUID();
+      this.interactionAt = AppStorage.get<number>('amitaInteractionAt') ?? 0;
+      this.focusRouting = false;
       this.lastProbe = 0;
       this.nextSync = 0;
       this.nextPush = 0;
@@ -241,6 +247,7 @@ export class PhoneChatClient {
         const payload: ChatRequest = { session_id: this.sessionId() };
         const raw: string = await this.exchange('mesh_chat_status', payload, timeout, expected);
         const status: ChatAvailability = JSON.parse(raw) as ChatAvailability;
+        this.focusRouting = status.foreground_routing === true;
         this.reachable = true;
         if (status.available === true && status.mode === 'shared') {
           this.mode = 'shared';
@@ -263,6 +270,14 @@ export class PhoneChatClient {
 
   private async syncEvents(expected: number): Promise<void> {
     const payload: EventsRequest = { session_id: this.sessionId(), after: this.journal.cursor, limit: 32 };
+    if (this.focusRouting) {
+      const touched = AppStorage.get<number>('amitaInteractionAt') ?? 0;
+      if (touched !== this.interactionAt) {
+        this.interaction = util.generateRandomUUID();
+        this.interactionAt = touched;
+      }
+      payload.interaction_id = this.interaction;
+    }
     const raw: string = await this.exchange('mesh_chat_events', payload, 4000, expected);
     const page: ChatEvents = JSON.parse(raw) as ChatEvents;
     const next: ChatJournal = this.copyJournal();

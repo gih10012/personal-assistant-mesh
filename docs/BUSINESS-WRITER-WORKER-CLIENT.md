@@ -3,10 +3,33 @@
 Use this adapter with a rolling core Worker for polls, task reports and
 explicitly enabled Codex session storage. The receiver needs the
 [Worker intake policy](../deploy/raft-voter/README.md#enroll-workers-for-new-claims-and-reports)
-and the matching activated database. The standard native Worker also needs
-steering and agent coordination. Those routes are unavailable here.
-The native CLI and rolling launcher reject this
-mode before claiming any work. Keep native Workers on their qualified route.
+and the matching activated database. The rolling launcher supports one
+explicitly assigned, independent Codex turn with session storage, a children
+query and original-ID steering. The normal CLI uses this launcher when the
+local supervisor supplies the original runner identity. It rejects a direct
+unsupervised start before any claim.
+
+### Single-turn native execution
+
+Enroll the same Worker ID in `codex_session_workers` and in `codex_native_tasks`
+on the receiver. The latter maps that ID to `native_digest(task)` from
+`assistant_mesh.business_writer_worker_native`. It pins the exact original
+ID, instruction, capability list and context. The context contains just
+`session_scope`, which must have no prior tasks or sessions. The task has no
+parent, children, prior attempt or checkpoint. In the Worker's
+`activated_worker` object, set `codex_sessions` to true and
+`native_task_sha256` to the same digest. Use one owned Codex Unix process
+with `native_transport=unix`, read-only sandbox and approval policy `never`.
+Do not configure an automatic Goal, a second account or Pi on this route.
+The Worker must observe the original turn, native quiescence, clean process
+exit, reader EOF and a saved artifact before reporting completion.
+
+Submit a steering instruction to `POST /v1/activated-task/steer` as operator
+with `activation_sha256`, `id`, `epoch`, `request_id` and `text`. For an
+uncertain result use `/v1/task/status` with the same ID and epoch and put the
+original request ID in both `operation_id` and `update_id`. Settle only the
+same committed operation through `/v1/task/settle`. A missing acknowledgment
+does not authorize another instruction or execution.
 
 ## Opt in
 
@@ -81,8 +104,7 @@ in an owner-only mode 0700 directory. Its pinned manifest must include
 `native_sessions` and `session_chunks`. On the Worker, add
 `"codex_sessions": true` inside `activated_worker`. The pinned receiver
 checks the enrollment and private directory before accepting these polls.
-The native launcher remains blocked until the required coordination routes
-are available.
+Native execution additionally requires the single-turn enrollment described above.
 
 The ordinary `sessions.restore` and `sessions.save` calls use the guarded
 client unchanged. Reads require the original live assignment, Leader fence,

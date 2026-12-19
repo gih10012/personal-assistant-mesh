@@ -106,6 +106,19 @@ class OwnerPush:
         root = Path(authority.config_path).absolute().parent
         self.settings = root / 'owner-push.json'
         self.binding = root / 'owner-push-binding.json'
+        self._focus = {}
+        self._sequence = 0
+
+    def foreground(self, node, interaction):
+        """Called under the owner authority lock after an authenticated foreground poll."""
+        identity = node['node_id'], node['session_id']
+        previous = self._focus.get(identity)
+        if not previous or previous[0] != interaction:
+            self._sequence += 1
+            order = self._sequence
+        else:
+            order = previous[1]
+        self._focus[identity] = interaction, order, self.store.clock()
 
     def _config(self):
         if not self.settings.exists() and not self.settings.is_symlink():
@@ -119,18 +132,41 @@ class OwnerPush:
         _identifier(value['node_id'], 'phone_push_node')
         return value
 
-    def _target(self, config):
+    def _targets(self, config):
         current = self.authority._config()
-        target = next((node for node in current['nodes'] if node['node_id'] == config['node_id']), None)
-        if (not current['enabled'] or target is None or not target['enabled'] or 'phone:chat' not in target['scope']
-                or not any(node == target for node in self.authority.installed['nodes'])):
+        owner = getattr(self.store, 'entrance_policy', {}).get('owner_ref')
+        if not current['enabled'] or not self.authority.installed['enabled'] or not owner:
             raise PermissionError('phone_push_original_owner_required')
-        return target
+        return [n for n in current['nodes'] if n['enabled'] and 'phone:chat' in n['scope']
+                and n.get('chat_owner_ref') == owner
+                and n in self.authority.installed['nodes']]
+
+    def _file(self, config, node):
+        if node['node_id'] == config['node_id']:
+            return self.binding
+        suffix = hashlib.sha256(_json([node['node_id'], node['session_id']])).hexdigest()
+        return self.binding.with_name('owner-push-binding-' + suffix + '.json')
+
+    def _choose(self, config):
+        now = self.store.clock()
+        candidates = []
+        for node in self._targets(config):
+            seen = self._focus.get((node['node_id'], node['session_id']))
+            if seen and 0 <= now - seen[2] <= 15:
+                candidates.append((seen[1], node))
+            elif node['node_id'] == config['node_id']:
+                candidates.append((0, node))
+        for order, node in sorted(candidates, key=lambda item: -item[0]):
+            bound = self._binding(config, node)
+            if bound and bound.get('token'):
+                return node, bound, 'foreground' if order else 'primary'
+        raise Conflict('phone_push_owner_device_not_ready')
 
     def _binding(self, config, node):
-        if not self.binding.exists() and not self.binding.is_symlink():
+        path = self._file(config, node)
+        if not path.exists() and not path.is_symlink():
             return None
-        row = private_json(self.binding)
+        row = private_json(path)
         if (row.get('node_id'), row.get('session_id'), row.get('project_id')) != (
                 node['node_id'], node['session_id'], config['project_id']):
             return None
@@ -144,12 +180,11 @@ class OwnerPush:
         if set(arguments) != fields:
             raise ValueError('phone_push_arguments_required')
         config = self._config()
-        enabled = config is not None and config['node_id'] == node['node_id']
+        enabled = config is not None and any(
+            (n['node_id'], n['session_id']) == (node['node_id'], node['session_id'])
+            for n in self._targets(config))
         if not enabled:
             return {'format': FORMAT, 'enabled': False, 'bound': False}
-        target = self._target(config)
-        if target['session_id'] != node['session_id']:
-            raise PermissionError('phone_push_original_owner_required')
         row = self._binding(config, node)
         if action == BIND:
             token = arguments['token']
@@ -158,7 +193,7 @@ class OwnerPush:
             new_row = {'node_id': node['node_id'], 'session_id': node['session_id'],
                        'project_id': config['project_id'], 'token': token}
             if row != new_row:
-                atomic_private(self.binding, new_row)
+                atomic_private(self._file(config, node), new_row)
             row = new_row
         return {'format': FORMAT, 'enabled': True, 'bound': bool(row and row.get('token'))}
 
@@ -192,18 +227,18 @@ class OwnerPush:
             config = self._config()
             if config is None:
                 raise Conflict('phone_push_service_not_configured')
-            target = self._target(config)
-            bound = self._binding(config, target)
-            if bound is None or not bound.get('token'):
-                raise Conflict('phone_push_owner_device_not_ready')
+            target, bound, route = self._choose(config)
+            selected = {'target_node': target['node_id'], 'selection': route}
             auth = service_jwt(private_json(config['service_key_file']), int(self.store.clock()))
             with self.store.transaction() as db:
-                db.execute('INSERT INTO outbox(id,fingerprint,body,status,client_id,created,delivery_route) VALUES(?,?,?,?,?,?,?)',
-                           (identity, fingerprint, text, 'submitting', identity, self.store.clock(), DELIVERY))
+                db.execute('INSERT INTO outbox(id,fingerprint,body,status,client_id,created,delivery_route,detail) VALUES(?,?,?,?,?,?,?,?)',
+                           (identity, fingerprint, text, 'submitting', identity, self.store.clock(), DELIVERY,
+                            _json(selected).decode('utf-8')))
         try:
             status, detail = send_alert(config['project_id'], auth, bound['token'], text, config['test_message'])
         except (OSError, ValueError):
             status, detail = 'unknown', {}
+        detail = dict(detail, **selected)
         with self.store.transaction() as db:
             db.execute("UPDATE outbox SET status=?,detail=? WHERE id=? AND status='submitting'",
                        (status, _json(detail).decode('utf-8'), identity))

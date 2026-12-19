@@ -1,5 +1,6 @@
 import base64
 import io
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -14,6 +15,55 @@ from tests.test_enrollment_relay import owned
 
 
 class OwnerPhonePushTest(unittest.TestCase):
+    def test_focus_follows_real_interaction_and_original_send_survives_switch(self):
+        original = fixture.PhoneAuthorityTests()
+        original.setUp()
+        self.addCleanup(original.tearDown)
+        service = original.service
+        service.store.entrance_policy = {'owner_ref': 'owner-fixture'}
+        phone = original.config['nodes'][0]
+        phone['scope'].append('phone:chat')
+        phone['chat_owner_ref'] = 'owner-fixture'
+        second = 'tablet-' + 'c' * 48
+        tablet = dict(phone, node_id='tablet', subject='second-subject', session_id='tablet-session',
+                      token_sha256=hashlib.sha256(second.encode()).hexdigest())
+        original.config['nodes'].append(tablet)
+        owned(original.config_path, original.config)
+        service.installed = service._config()
+        push = service.owner_push
+        root = original.config_path.parent
+        owned(root / 'key.json', {})
+        owned(push.settings, {'format': FORMAT, 'node_id': phone['node_id'], 'project_id': '123456',
+            'service_key_file': str(root / 'key.json'), 'test_message': True})
+        def call(node, action, **args):
+            return service.node(second if node is tablet else fixture.NODE_TOKEN, {
+                'action': action, 'arguments': dict(args, session_id=node['session_id'])})
+        def submit(identity):
+            return push.dispatch('POST', ROUTE, {'request_id':identity, 'text':'AMITA'}, {'role':'operator'})
+        with patch.object(service, 'chat') as chat, patch.object(service.store, 'clock', return_value=100) as now, \
+                patch('assistant_mesh.phone_push.service_jwt', return_value='signed'), \
+                patch('assistant_mesh.phone_push.send_alert', return_value=('accepted', {})) as send:
+            for node in (phone, tablet):
+                self.assertTrue(call(node, BIND, token=node['node_id'] + '-synthetic-token')['bound'])
+            call(phone, 'mesh_chat_events', after=0, interaction_id='p1')
+            call(tablet, 'mesh_chat_events', after=0, interaction_id='t1')
+            call(phone, 'mesh_chat_events', after=0, interaction_id='p1')
+            self.assertNotIn('interaction_id', chat.request.call_args.args[-1])
+            first = submit('first')
+            self.assertEqual('tablet-synthetic-token', send.call_args.args[2])
+            call(phone, 'mesh_chat_events', after=0, interaction_id='p2')
+            self.assertEqual(first, submit('first'))
+            self.assertEqual(1, send.call_count)
+            self.assertEqual(phone['node_id'], submit('second')['provider']['target_node'])
+            call(tablet, 'mesh_chat_events', after=0, interaction_id='t2')
+            now.return_value = 116
+            self.assertEqual('primary', submit('idle')['provider']['selection'])
+            call(tablet, 'mesh_chat_events', after=0, interaction_id='t3')
+            tablet['enabled'] = False
+            owned(original.config_path, original.config)
+            self.assertEqual(phone['node_id'], submit('revoked')['provider']['target_node'])
+            self.assertEqual(4, send.call_count)
+
     def test_existing_phone_authenticator_and_at_most_one_push(self):
         original = fixture.PhoneAuthorityTests()
         original.setUp()

@@ -165,16 +165,21 @@ class PhoneControl:
                 raise Conflict('phone_control_identity_changed')
             saved = db.execute('SELECT value FROM meta WHERE key=?', (PREFIX + node['node_id'],)).fetchone()
             row = json.loads(saved['value']) if saved else None
-            if action == 'node_update' and row is None:
+            # A capability epoch change removes the old presence, but the
+            # phone may still owe the acknowledgement for its last withdrawal.
+            restore_offline = (row is None and action == 'node_update'
+                               and not value['online'] and not value['capabilities'])
+            if action == 'node_update' and row is None and not restore_offline:
                 raise PermissionError('phone_control_session_not_connected')
             now = self.store.clock()
-            if old is None:
+            if old is None or restore_offline:
                 row = {'session_id': node['session_id'], 'online': value['online'],
                        'capabilities': value['capabilities'], 'agent_state': value['agent_state'],
                        'model_state': value['model_state'], 'expires': now + self.service.sessions.ttl if value['online'] else now,
                        'generation': (row['generation'] if row else 0) + 1}
-                db.execute('INSERT INTO interactive_controls VALUES(?,?,?,?)',
-                           (node['node_id'], receipt_id, action, fingerprint))
+                if old is None:
+                    db.execute('INSERT INTO interactive_controls VALUES(?,?,?,?)',
+                               (node['node_id'], receipt_id, action, fingerprint))
             elif action == 'connect':
                 # A connect retry renews the latest retained service observation,
                 # preserving later local capability withdrawal after a lost ACK.

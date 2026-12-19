@@ -1,3 +1,4 @@
+import hashlib
 import tempfile
 from pathlib import Path
 import time
@@ -91,6 +92,20 @@ class PhoneShareAcceptanceTests(unittest.TestCase):
         self.assertFalse(self.run.path.exists())
         self.assertEqual([], self.operator.calls)
         self.assertEqual(['describe'], [body['action'] for _, body in self.worker.calls])
+
+    def test_wechat_launch_is_bound_to_original_operation_and_target(self):
+        adapter = self.phone.config['nodes'][0]['installed_control_adapter']
+        adapter.update(epoch=2, screen_share_launch_enabled=True)
+        owned(self.phone.config_path, self.phone.config)
+        self.service.reload_installed(hashlib.sha256(self.phone.config_path.read_bytes()).hexdigest())
+        self.connect()
+        target = acceptance.share_request.WECHAT_TARGET
+        self.assertEqual('reserved', self.run.dispatch('cloud', 0, 30000, target)['state'])
+        restored = self.new_run()
+        selection = restored.selection()
+        self.assertEqual('action', selection['action'])
+        self.assertEqual(target, selection['scope']['target'])
+        self.assertEqual(2, restored.state['capability_epoch'])
 
     def test_lost_reserve_reply_reconciles_then_observes_original_private_frame_and_finishes(self):
         self.connect()

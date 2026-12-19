@@ -57,12 +57,13 @@ remote commit, verify that its tree and parent match the local reviewed change.
 The Leader owns ordering and cross-lane integration. A published branch is
 not a merge into main, a deployment, or final acceptance. Leave those separate.
 
-2026-11-24 Claw routing. Local wechat-personal bot notifications go directly to
-the original iLink transport through its authorized channel endpoint. The host
-can be the Mesh carrier while the operation remains one direct notification.
-AMITA agents may explicitly hand a conversation or notification to the dedicated
-Claw entrance agent. Direct transport failure recovery uses the original
-request receipt, never a new model prompt or a new notification ID.
+2026-12-03 Claw routing. A standalone local `codex-official` session sends to
+the owner directly through `wechat-personal` local iLink. Use `clawbot_send`,
+`clawbot_send_media`, or `bot send --transport local`. AMITA-managed agents
+use the AMITA Claw entrance, including those running on the same computer.
+The entrance can call the registered native WeChat refresh capability on the
+owner's computer. Reconcile previous sends on their original transport and
+request ID, and preserve unknown outcomes. See [Claw operations](docs/CLAW-ENTRANCE-AGENT.md#claw-调用路径与电脑刷新能力).
 
 
 2026-11-24 owner policy. Managed Mesh inference uses the authorized VPS egress
@@ -190,6 +191,13 @@ cash cost, with quota/privacy/latency separate. Never call a model just to grade
 or budget every task. Keep the 3–5 day official frontier/update cadence.
 
 ## Interfaces and entrances
+
+2026-12-04 owner requirement for HarmonyOS. Receive and perform assigned work
+with the main AMITA app in the background. Acceptance starts with another app
+or the home screen visible. Use each capability's real system-authorized
+execution window. Invoke the system permission request when the active API
+requires it. Pause the original device action and show continue or stop in the
+Live View capsule only on observed physical input conflict.
 
 Chat is an interactive node and entrance. Add mesh_connect, mesh_discover,
 mesh_node_update, mesh_work_pull and mesh_work_report while preserving old

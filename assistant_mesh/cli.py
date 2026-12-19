@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -9,6 +10,33 @@ from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
 
 from .config import discover_codex_auth, private_json
+
+
+def _control_read(client, config, route, payload=None):
+    fallback = config.get('status_read_fallback')
+    try:
+        return client.request(route, payload, timeout=4) if fallback else client.request(route, payload)
+    except HTTPError:
+        raise
+    except (URLError, ConnectionError, TimeoutError) as error:
+        reason = error.reason if isinstance(error, URLError) else error
+        if not fallback or not isinstance(reason, (ConnectionError, TimeoutError, socket.gaierror)):
+            raise
+        settings = private_json(fallback)
+        identity = payload.get('id', payload.get('request_id')) if payload is not None else None
+        if 'replica_database' in settings:
+            from .business_recovery_read import local_replica_lookup, local_replica_status
+            report = (local_replica_status(settings) if payload is None
+                      else local_replica_lookup(settings, route, identity))
+        else:
+            from .worker import Client
+            report = Client(settings).request(route, payload, timeout=4)
+        if (not isinstance(report, dict) or report.get('live') is not False
+                or report.get('source') != 'observed_business_replica'
+                or (payload is None and report.get('leader') is not None)
+                or (payload is not None and report.get('id') != identity)):
+            raise ValueError('observed_recovery_status_invalid')
+        return report
 
 
 def _reserved_task_reply(value, identity, format, mutation_sha256=None):
@@ -422,7 +450,7 @@ def main():
     os.umask(0o077)
     parser = _CLIParser(description='Durable personal-assistant mesh')
     parser.add_argument('--config', help='Required private configuration except for local network-inventory')
-    parser.add_argument('command', choices=['serve', 'worker', 'recovery', 'status', 'task-pause', 'task-create', 'task-status', 'submit', 'notify', 'doctor', 'probe-codex',
+    parser.add_argument('command', choices=['serve', 'worker', 'recovery', 'status', 'task-status', 'task-pause', 'task-create', 'notify-status', 'submit', 'notify', 'doctor', 'probe-codex',
                                           'notify-phone', 'notify-phone-status',
                                           'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph', 'node',
                                           'mesh-hello', 'mesh-links', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export', 'provider', 'tool-release', 'network-inventory',
@@ -487,7 +515,7 @@ def main():
     if args.owner_config is not None or args.max_cycles is not None:
         parser.error('provider_options_require_provider_command')
     config = private_json(args.config)
-    if args.command in ('task-pause', 'task-create', 'task-status'):
+    if args.command in ('task-pause', 'task-create') or (args.command == 'task-status' and args.operation_id is not None):
         return _reserved_task_command(args, parser, config)
     if args.command == 'serve':
         from .server import serve
@@ -495,7 +523,11 @@ def main():
     if args.command == 'worker':
         from .worker import Worker
         if 'activated_worker' in config:
-            parser.error('activated_worker_native_history_and_coordination_unavailable')
+            from .rolling_worker import run_worker
+            if not all(os.environ.get(k) for k in ('AMITA_RUNTIME_SOCKET', 'AMITA_RUNNER_ID', 'AMITA_RUNNER_TOKEN')):
+                parser.error('activated_worker_requires_local_supervisor')
+            path = str(Path(args.config).expanduser().resolve())
+            return run_worker(lambda: Worker(config, config_path=path))
         return Worker(config, config_path=str(Path(args.config).expanduser().resolve())).run()
     if args.command == 'node':
         from .node import run
@@ -503,7 +535,7 @@ def main():
     if args.command == 'recovery':
         from .recovery import run
         return run(config)
-    if args.command in ('status', 'submit', 'notify', 'notify-phone', 'notify-phone-status', 'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph',
+    if args.command in ('status', 'task-status', 'notify-status', 'submit', 'notify', 'notify-phone', 'notify-phone-status', 'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph',
                         'mesh-hello', 'mesh-links', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export'):
         from .worker import Client
         client = Client(config)
@@ -563,9 +595,21 @@ def main():
                                call_id=args.task_id + ':' + args.call_id)
             value = client.request('/v1/mesh/' + args.command[5:], payload)
         elif args.command == 'status':
-            value = client.request('/v1/status')
+            value = _control_read(client, config, '/v1/status')
+        elif args.command in ('task-status', 'notify-status'):
+            task = args.command == 'task-status'
+            identity = args.task_id if task else args.request_id
+            if not identity or len(identity) > 200 or (args.request_id if task else args.task_id) is not None:
+                parser.error('receipt lookup requires its original --task-id or --request-id')
+            if any(getattr(args, name) is not None for name in ('payload_file', 'text', 'action', 'id', 'epoch')):
+                parser.error('receipt lookup accepts only the original identifier')
+            value = (_control_read(client, config, '/v1/task/status', {'id': identity}) if task
+                     else _control_read(client, config, '/v1/notify/status', {'request_id': identity}))
         elif args.command == 'submit':
-            value = client.request('/v1/tasks', {'input': args.text})
+            payload = {'input': args.text}
+            if args.id is not None:
+                payload['id'] = args.id
+            value = client.request('/v1/tasks', payload)
         elif args.command == 'notify':
             if not args.request_id:
                 parser.error('notify requires --request-id')

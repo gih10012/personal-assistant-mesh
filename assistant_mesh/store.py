@@ -21,6 +21,31 @@ class Conflict(ValueError):
     pass
 
 
+def send_status_view(row, relay=None):
+    value = {key: row[key] for key in ('id', 'status', 'delivery_route')}
+    value['detail'] = json.loads(row['detail'])
+    if row['delivery_route'] == 'private':
+        value.update(status='recorded_private', delivery_verified=False)
+    elif row['delivery_route'] == 'relay':
+        if relay is None:
+            raise ValueError('notification_relay_record_missing')
+        value.update(status=relay['state'], delivery_verified=False,
+                     detail={'receipt': json.loads(relay['receipt']) if relay['receipt'] else None,
+                             'error': relay['error'], 'delivery_verified': False})
+    return value
+
+
+def task_status_view(row, interactions):
+    value = {key: row[key] for key in ('id', 'status', 'node', 'epoch', 'leader_epoch', 'result', 'scope')}
+    checkpoint = json.loads(row['checkpoint'])
+    if isolation.writer_handoff_held(checkpoint):
+        value['review_reason'] = 'writer_handoff_original_attempt'
+    value['native'] = {k: checkpoint.get(k) for k in ('thread_id', 'turn_id', 'harness', 'mode', 'goal', 'plan')}
+    value['interactions'] = [dict(id=q['id'], kind=q['kind'], params=json.loads(q['params']))
+                             for q in interactions]
+    return value
+
+
 class Store:
     _operation_isolation_version = 1
     _phone_workspace_wait_version = 1
@@ -1175,35 +1200,19 @@ class Store:
             row = db.execute('SELECT id,status,detail,delivery_route FROM outbox WHERE id=?', (request_id,)).fetchone()
             if not row:
                 raise ValueError('send_not_found')
-            value = dict(row)
-            value['detail'] = json.loads(value['detail'])
-            if row['delivery_route'] == 'private':
-                value['status'] = 'recorded_private'
-                value['delivery_verified'] = False
-            elif row['delivery_route'] == 'relay':
+            relay = None
+            if row['delivery_route'] == 'relay':
                 relay = db.execute('SELECT state,receipt,error FROM notification_relays WHERE request_id=?', (request_id,)).fetchone()
-                if not relay:
-                    raise ValueError('notification_relay_record_missing')
-                value['status'] = relay['state']
-                value['detail'] = {'receipt': json.loads(relay['receipt']) if relay['receipt'] else None,
-                                   'error': relay['error'], 'delivery_verified': False}
-                value['delivery_verified'] = False
-            return value
+            return send_status_view(row, relay)
 
     def task_status(self, task_id):
         with self.transaction() as db:
             row = db.execute('SELECT id,status,node,epoch,leader_epoch,result,checkpoint,scope FROM tasks WHERE id=?', (task_id,)).fetchone()
             if not row:
                 raise ValueError('task_not_found')
-            value = dict(row)
-            checkpoint = json.loads(value.pop('checkpoint'))
-            if isolation.writer_handoff_held(checkpoint):
-                value['review_reason'] = 'writer_handoff_original_attempt'
-            value['native'] = {k: checkpoint.get(k) for k in ('thread_id', 'turn_id', 'harness', 'mode', 'goal', 'plan')}
-            value['interactions'] = [dict(q) for q in db.execute('SELECT id,kind,params FROM interactions WHERE task_id=? AND epoch=? AND answer IS NULL', (task_id, row['epoch']))]
-            for question in value['interactions']:
-                question['params'] = json.loads(question['params'])
-            return value
+            return task_status_view(row, db.execute(
+                'SELECT id,kind,params FROM interactions WHERE task_id=? AND epoch=? AND answer IS NULL',
+                (task_id, row['epoch'])))
 
     def claim_renewal(self, node):
         from .claw_delivery import claim_renewal

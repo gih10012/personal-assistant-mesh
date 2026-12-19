@@ -93,7 +93,7 @@ class Acceptance:
     def save(self):
         atomic_private(self.path, self.state)
 
-    def checked_capability(self, capability, wait):
+    def checked_capability(self, capability, wait, target=None):
         until = time.monotonic() + wait
         while True:
             cap = action(self.worker, 'resource', 'describe', id=capability)
@@ -104,19 +104,23 @@ class Acceptance:
                     and spec.get('screen_share', {}).get('command') == 'screen_share'
                     and spec.get('local_approval_required') is True,
                     'original_phone_screen_share_adapter_required')
+            if target is not None:
+                require(spec.get('screen_share_launch', {}).get('command') == 'screen_share_open_app',
+                        'original_phone_launch_adapter_required')
             if cap['available'] is True:
                 return cap
             remaining = until - time.monotonic()
             require(remaining > 0, 'waiting_for_authenticated_phone_control_presence')
             time.sleep(min(2, remaining))
 
-    def initialize(self, cap, duration):
+    def initialize(self, cap, duration, target=None):
         task = 'phone-acceptance-' + uuid.uuid4().hex
         self.state = dict(format=FORMAT, identity=self.identity,
                           task_id=task, scope='manual:' + task, claim_id=exact_claim_id(task),
                           request_id='request-' + task, grant_id='grant-' + task,
                           operation_id='operation-' + task, capability_id=cap['id'],
-                          capability_epoch=cap['epoch'], duration_ms=duration, pending=None, confirmed={})
+                          capability_epoch=cap['epoch'], duration_ms=duration, target=target,
+                          pending=None, confirmed={})
         self.save()
 
     def source_pool(self):
@@ -228,7 +232,7 @@ class Acceptance:
                 and response['principal'] == self.worker_principal
                 and response['capability_id'] == state['capability_id']
                 and response['capability_epoch'] == state['capability_epoch']
-                and response['action'] == 'inspect' and response['scope'] == self.selection()['scope'],
+                and response['action'] == self.selection()['action'] and response['scope'] == self.selection()['scope'],
                 'original_grant_scope_unconfirmed')
         if approved:
             require(response['request_id'] == state['request_id'] and response['available'] is True
@@ -240,7 +244,8 @@ class Acceptance:
     def selection(self):
         state = self.state
         return share_request.selection_for(state['task_id'], self.done['claim'], state['capability_id'],
-                                           state['capability_epoch'], state['grant_id'], state['duration_ms'])
+                                           state['capability_epoch'], state['grant_id'], state['duration_ms'],
+                                           target=state.get('target'))
 
     def bindings(self):
         return {'task_id': self.state['task_id'], 'task_epoch': self.done['claim'],
@@ -267,18 +272,20 @@ class Acceptance:
         return self.operation(action(self.worker, 'allocation', 'inspect',
                                      operation_id=self.state['operation_id']))
 
-    def dispatch(self, phone_node, wait, duration):
+    def dispatch(self, phone_node, wait, duration, target=None):
         if self.state is not None:
             require(self.state['pending'] is None, 'reconcile_original_pending_write_first')
             require('reserve' not in self.done, 'original_operation_already_dispatched')
             require(self.state['duration_ms'] == duration, 'original_duration_required')
             capability = self.state['capability_id']
             require(phone_node is None or capability == phone_node + ':ui-control-v1', 'original_phone_required')
+            require(target is None or target == self.state.get('target'), 'original_phone_target_required')
+            target = self.state.get('target')
         else:
             capability = _identifier(phone_node, 'phone_node') + ':ui-control-v1'
-        cap = self.checked_capability(capability, wait)
+        cap = self.checked_capability(capability, wait, target)
         if self.state is None:
-            self.initialize(cap, duration)
+            self.initialize(cap, duration, target)
         state = self.state
         require(cap['epoch'] == state['capability_epoch'], 'original_capability_epoch_changed')
         if 'claim' not in self.done:
@@ -294,9 +301,9 @@ class Acceptance:
             'context': {'session_scope': state['scope']}}),
             lambda reply: self.verify_task(reply, created=True))
         self.write('claim', self.new_claim, lambda task: self.claim_epoch(task['id'], task['epoch']))
-        scope = self.selection()['scope']
+        selection = self.selection()
         self.write('request_grant', lambda: action(self.worker, 'resource', 'request_grant', id=capability,
-                   action='inspect', scope=scope, request_id=state['request_id']),
+                   action=selection['action'], scope=selection['scope'], request_id=state['request_id']),
                    lambda response: self.grant_receipt(response, approved=False))
         self.write('grant', lambda: action(self.operator, 'resource', 'grant', request_id=state['request_id'],
                    grant_id=state['grant_id'], expires_seconds=100),
@@ -375,7 +382,7 @@ class Acceptance:
             value = self.claim_epoch(receipt['task_id'], receipt['task_epoch'])
         elif step in ('request_grant', 'grant'):
             event = self.audit_event(self.worker_principal, 'request_grant', 'request_id', state['request_id'])
-            require(event['detail']['action'] == 'inspect'
+            require(event['detail']['action'] == self.selection()['action']
                     and event['detail']['scope'] == self.selection()['scope'], 'original_grant_scope_unconfirmed')
             if step == 'grant':
                 event = self.audit_event('operator', 'grant', 'grant_id', state['grant_id'], after=event['sequence'])
@@ -443,6 +450,7 @@ def main(argv=None):
     dispatch.add_argument('--phone-node', help='Original enrolled phone node ID for a fresh acceptance')
     dispatch.add_argument('--wait-ready', type=int, default=0, choices=range(121), metavar='0..120')
     dispatch.add_argument('--duration-ms', type=int, metavar='1000..30000')
+    dispatch.add_argument('--wechat', action='store_true', help='Open the original WeChat entry Ability during capture')
     observe = commands.add_parser('observe')
     observe.add_argument('--wait', type=int, default=30, choices=range(61), metavar='0..60')
     commands.add_parser('reconcile')
@@ -468,7 +476,8 @@ def main(argv=None):
                 duration = args.duration_ms
                 if duration is None:
                     duration = run.state['duration_ms'] if run.state is not None else 30000
-                result = run.dispatch(args.phone_node, args.wait_ready, duration)
+                result = run.dispatch(args.phone_node, args.wait_ready, duration,
+                                      share_request.WECHAT_TARGET if args.wechat else None)
             else:
                 require(run.state is not None, 'original_local_journal_required')
                 result = run.observe(args.wait) if args.command == 'observe' else getattr(run, args.command)()

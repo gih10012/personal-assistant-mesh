@@ -220,6 +220,14 @@ class SingleTurn:
             raise ValueError('activated_worker_native_close_unconfirmed')
         return self.rollout
 
+    def seal_native_lifecycle(self, *, plain=False):
+        # The single-turn adapter checked the owning process and reader EOF
+        # during finish(). Do not consume EOF twice on a plain-turn Worker.
+        if (plain is not True or not self.sealed
+                or self.agent.native_lifecycle.get('runtime_closed') is not True
+                or self.agent.native_lifecycle.get('settled') is not True):
+            raise ValueError('activated_worker_native_close_unconfirmed')
+
     def goal(self):
         if not self.sealed:
             raise ValueError('activated_worker_native_close_unconfirmed')

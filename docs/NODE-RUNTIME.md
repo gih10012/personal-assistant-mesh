@@ -109,6 +109,17 @@ python3 -m assistant_mesh --config /absolute/private/node.json node
 
 ### 云端访问 laptop：私有 Unix reverse endpoint
 
+2026-12-03，`assistant-mesh-reverse-tunnel.service` 已迁到 `amita-tokyo`。
+东京原受信调用身份通过用户私有目录中的 `laptop-client.json` 访问此套接字。
+实测东京发出的磁盘查询返回原 `laptop` 节点数据，原 A2A 鉴权握手也通过。
+电脑上运行的 Leader 和 Claw 用相同的设备权限直连本机。它们处理磁盘和电池
+查询时可直接返回结果。
+
+原 `cloud` 对端可以通过独立的 `report_client_config` 接收设备任务结果。
+电脑仍用原任务 ID 和报告 ID，通过东京的私有转发验证逻辑节点身份与回报协议，
+再提交同一回报。该资格只提供 A2A 回报和对应握手。原委派、结果查询和通知路径
+继续根据各自的原始身份运行。旧主路径故障时，报告端独立退避，原未确认回执会保留。
+
 反向入口不开放 TCP。cloud `laptop-client.json` 结构如下，替换为 cloud 本人绝对路径：
 
 ```json

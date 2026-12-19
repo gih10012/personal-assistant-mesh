@@ -5,7 +5,7 @@ import hashlib
 import json
 import unittest
 
-from assistant_mesh.phone_control import CONTRACT, validate_adapter
+from assistant_mesh.phone_control import CONTRACT, PREFIX, validate_adapter
 from assistant_mesh.store import Conflict
 from tests import test_phone_authority as fixtures
 from tests.test_enrollment_relay import owned
@@ -88,6 +88,21 @@ class PhoneControlTests(unittest.TestCase):
         self.assertTrue(self.f.registry.describe(self.gui)['available'])
         self.f.now += 61
         self.assertFalse(self.f.registry.describe(self.gui)['available'])
+
+    def test_original_offline_update_recovers_when_epoch_change_clears_presence(self):
+        self.connect()
+        self.call('mesh_node_update', control_id='original-offline', online=False, capabilities=[])
+        with self.f.store.transaction() as db:
+            db.execute('DELETE FROM meta WHERE key=?', (PREFIX + self.node['node_id'],))
+        with self.assertRaises(PermissionError):
+            self.call('mesh_node_update', control_id='unbound-online', online=True, capabilities=[self.gui])
+        receipt = self.call('mesh_node_update', control_id='original-offline', online=False, capabilities=[])
+        self.assertEqual('original-offline', receipt['control_id'])
+        self.assertEqual('offline', receipt['session']['network']['state'])
+        self.assertFalse(self.f.registry.describe(self.gui)['available'])
+        self.call('mesh_node_update', control_id='real-screen-returned', online=True, capabilities=[self.gui])
+        self.call('mesh_node_update', control_id='original-offline', online=False, capabilities=[])
+        self.assertTrue(self.f.registry.describe(self.gui)['available'])
 
     def test_original_dispatch_start_receipt_and_full_result_with_session_boundary(self):
         self.connect(); self.reserve()
