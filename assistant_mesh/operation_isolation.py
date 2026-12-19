@@ -257,6 +257,7 @@ def make_store_class(base, methods_class):
              '_control_task', 'retry_waiting', '_assert_continuation_quiescent')
     namespace = {name: _bind(getattr_static(methods_class, name), conflict) for name in names}
     namespace.update(__module__=__name__, _operation_isolation_version=1,
+        _control_task_in_db=staticmethod(_bind(methods_class._control_task_in_db, conflict)),
         _yielded_active_goal_checkpoint=getattr_static(methods_class, '_yielded_active_goal_checkpoint'),
         _yielded_goal_reserves_scope=getattr_static(methods_class, '_yielded_goal_reserves_scope'),
         _conversation_final_hook_version=1)

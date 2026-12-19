@@ -129,7 +129,9 @@ class ReservedCommitTests(unittest.TestCase):
                     run('original')
             finally:
                 os._exit(74)
-        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 73)
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFEXITED(status))
+        self.assertEqual(os.WEXITSTATUS(status), 73)
         with patch.object(commit, 'confirm_replica_mutation', side_effect=AssertionError('unknown was retried')), \
                 patch.object(Store, '_control_task_in_db', side_effect=AssertionError('unknown reran the mutation')):
             self.assertEqual(run('original'), dict(status='unknown', operation_id='original-pause-original'))

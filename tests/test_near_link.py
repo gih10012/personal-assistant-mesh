@@ -249,7 +249,12 @@ class NearLinkTest(unittest.TestCase):
                 with self._listener('127.0.0.1', '--forward-peers', rules, config='relay') as (_, port):
                     result = self._client('source', 'send', port, '--via', 'relay', '--file', payload,
                                           '--request-id', operation_id)
-                    if destination == 'decoy':
+                    if sys.version_info < (3, 11):
+                        # Without StreamWriter.start_tls even the real target must be refused.
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn('relay_requires_python_311', result.stderr)
+                        self.assertFalse(output.exists())
+                    elif destination == 'decoy':
                         self.assertEqual(result.returncode, 1, result.stderr)
                         self.assertIn('target_certificate_mismatch', result.stderr)
                         self.assertFalse(output.exists())

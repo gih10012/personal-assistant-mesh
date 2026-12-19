@@ -325,7 +325,7 @@ class LegacyChannelOwnerTests(unittest.TestCase):
         def make_api(config):
             observed['store_factory_scoped'] = server.Store is not original_store
             return SimpleNamespace(store=server.Store(config['database']),
-                                   ilink=self.transport, channel_authority=None)
+                                   ilink=self.transport, channel_authority=None, activated_ledger_guard=None)
 
         def capture(control, http_server, api, channel):
             original_attach(control, http_server, api, channel)
