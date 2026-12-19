@@ -1,6 +1,6 @@
 # AMITA 开发登记簿
 
-**Dot / Astra 已暂停，等本人明确恢复。** 本地 Codex 正在移交说明。定时检查和额度恢复不能解除暂停。
+**Dot / Astra 已暂停，等本人明确恢复。** 本地 Codex 已完成文档交接，开发看护关闭。时间到点和额度恢复不解除暂停。恢复时先接原协调者，再把本行和对应任务状态一起更新。
 两仓共用本文件。时区为北京时间。只记录公开的开发进度，工作树填短名或分支名，私有路径、账号、业务内容和运行回执留在原节点。
 
 ## 先登记，再动手
@@ -14,19 +14,21 @@
 
 | 编号和原任务 | 负责人 | 仓库 · 基线 · 分支 / 工作树 | 开始 / 最近更新 | 状态 | 结果或验收条件 | 下一步或恢复条件 |
 |---|---|---|---|---|---|---|
-| 1219-M · PAM-007 | 本地 Codex | Mesh · 9d62f63 · `docs/amita-swarm-handoff-20261219` | 12-19 21:05 / 12-19 22:26 | 待合并 | [Mesh #12](https://github.com/gih10012/personal-assistant-mesh/pull/12) · `97d8021` · 任务图及登记簿链接已核对 | 核对 CI 和合并结果 |
-| 1219-W · PAM-008 | 本地 Codex | Workspace · 3b0347f · `docs/swarm-workspace-20261219` | 12-19 21:02 / 12-19 22:26 | 已合并 | [Workspace #18](https://github.com/gih10012/personal-assistant-workspace/pull/18) · `3e82d36` → `23076aa` · 已核对主干文档 | 文档交接完成，无应用部署 |
 | WS-INTEGRATE · PAM-008 | 原 Astra 协调，网内 Leader 负责产品 | Workspace · 恢复时读 main · 尚未建树 | 未开始 / 12-19 22:22 | 等本人恢复 | 登录后可按 ID 读取真实任务和获准计划、文档，失权清空 | 先核对同源入口、单项目授权和已有后端 |
 | PAM-005 · 平板 | 设备接入负责人 | Mesh · 沿用原操作 · 无新树 | 原记录 / 12-19 22:22 | 等原回执 | 独立成员可见，手机身份不变 | 有新证据再核对，禁止重新提交 |
 
 ## 已结开发记录
 
-| 编号和原任务 | 负责人 | 分支与结果 | 后续 |
-|---|---|---|---|
-| 1219-I · PAM-007 | 本地 Codex | `merge/amita-main-20261219` · [Mesh #11](https://github.com/gih10012/personal-assistant-mesh/pull/11) · 12-19 22:22 合入 `9d62f63` | 源码合入，未部署。不重复合并。 |
+| 编号和原任务 | 负责人 | 仓库 · 基线 · 分支 / 工作树 | 开始 / 最近更新 | 状态 | 结果或验收条件 | 下一步或恢复条件 |
+|---|---|---|---|---|---|---|
+| 1219-M · PAM-007 | 本地 Codex | Mesh · 9d62f63 · `docs/amita-swarm-handoff-20261219` | 12-19 21:05 / 12-19 22:31 | 已合并 | [Mesh #12](https://github.com/gih10012/personal-assistant-mesh/pull/12) · `97d8021` → `49d8f31` · CI 通过，主干回读完成 | Dot 已读回并复述规则，等待本人恢复 |
+| 1219-W · PAM-008 | 本地 Codex | Workspace · 3b0347f · `docs/swarm-workspace-20261219` | 12-19 21:02 / 12-19 22:26 | 已合并 | [Workspace #18](https://github.com/gih10012/personal-assistant-workspace/pull/18) · `3e82d36` → `23076aa` · 已核对主干文档 | 文档交接完成，无应用部署 |
+| 1219-I · PAM-007 | 本地 Codex | Mesh · 77394bb · `merge/amita-main-20261219` | 12-19 16:01 / 12-19 22:22 | 已合并 | [Mesh #11](https://github.com/gih10012/personal-assistant-mesh/pull/11) · `e8d061d` → `9d62f63` | 源码合入，未部署。不重复合并。 |
 
 ## 新行模板
 
 `编号 · PAM/WS | 负责人 | 仓库 · 基线 SHA · 拟用分支 / 工作树 | 开始 / 最近更新时间 | 预登记 | 完成时用户能做什么 | 下一步或阻塞解除条件`
 
 [Mesh 目标](https://github.com/gih10012/personal-assistant-mesh/blob/main/docs/GOAL.md) · [任务与依赖](https://github.com/gih10012/personal-assistant-mesh/blob/main/docs/TASKS.json) · [工作台计划](https://github.com/gih10012/personal-assistant-workspace/blob/main/PLAN.md)
+
+[Dot 接手卡](https://github.com/gih10012/personal-assistant-mesh/blob/main/docs/SWARM.md) · [Mesh 历史分支核对](https://github.com/gih10012/personal-assistant-mesh/blob/main/docs/SWARM-BRANCHES-2026-12-19.md) · [Workspace 历史分支核对](https://github.com/gih10012/personal-assistant-workspace/blob/main/docs/BRANCHES-2026-12-19.md)
