@@ -2,9 +2,62 @@
   "schema": 1,
   "project": "personal-assistant-mesh",
   "goal_status": "active",
-  "updated_at": "2026-12-14",
+  "updated_at": "2026-12-19",
   "plan": "docs/PLAN.md",
   "effective_owner_goal": "docs/GOAL.md",
+  "latest_owner_status": "2026-12-19 开发交接，当前派工见 current_work。",
+  "current_work": {
+    "as_of": "2026-12-19",
+    "phase": "交接后等待本人明确恢复 Dot 开发",
+    "whole_goal_completed": false,
+    "run_state": "paused_by_owner",
+    "resume_when": "本人明确要求恢复后，接续原 Astra 并更新本字段。额度恢复、时间到点、原进程空闲均不触发。",
+    "coordinator": "原 Astra 负责拆分与集成，Dot 负责转述和结果跟进。共享环境每次只由一位已授权的集成人操作。",
+    "guide": "docs/SWARM.md",
+    "work_log": "https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md",
+    "work_log_rule": "开新工作树前查重、登记拟用分支与目标、确认远端可见。所有状态变化立即回写同一行，收尾保留原编号、证据和下一步。",
+    "integration": "Mesh #11 已合入 9d62f63，部署和验收独立记录。",
+    "branch_inventory": "docs/SWARM-BRANCHES-2026-12-19.md",
+    "next": "PAM-008 / WS-INTEGRATE，完成登录后按 ID 读取真实授权任务，查看获准计划和文档，并确认退出清空。",
+    "streams": [
+      {
+        "ids": [
+          "PAM-008"
+        ],
+        "owner": "Workspace Leader",
+        "state": "next_on_resume",
+        "source": "https://github.com/gih10012/personal-assistant-workspace/blob/main/PLAN.md",
+        "action": "复用现有后端、CLI、宿主面板和脱敏投影，确认同源入口和项目只读授权。",
+        "done_when": "同一授权 ID 可从真实宿主读回，失权不残留；后续写入按原操作号单独验收。"
+      },
+      {
+        "ids": [
+          "PAM-005",
+          "PAM-006",
+          "PAM-009"
+        ],
+        "owner": "设备接入负责人",
+        "state": "waiting_original_evidence",
+        "action": "沿原平板操作核对，保护手机身份和历史。",
+        "resume_when": "有新的原始操作回执或可验证的安全恢复路径。",
+        "done_when": "两个独立成员分别在线，跨端打开同一任务且无重复执行。"
+      },
+      {
+        "ids": [
+          "PAM-002",
+          "PAM-003",
+          "PAM-004",
+          "PAM-007",
+          "PAM-010"
+        ],
+        "owner": "Mesh Leader",
+        "state": "retained",
+        "action": "按原依赖推进不同可达路径、模型资格和接管。",
+        "done_when": "真实链路切换和角色变化后同一任务可追溯，未知效果未重放。"
+      }
+    ],
+    "history_rule": "tasks 保留原 43 项及其依赖。早期配置、执行状态和报告按原日期追溯。每轮只更新当前交接和真实发生变化的任务。"
+  },
   "owner_direction_20261214": {
     "goal": "docs/GOAL.md#2026-12-14-可达子网模型资源与鸿蒙多端",
     "status": "in_progress",
@@ -46,7 +99,7 @@
     ],
     "native_goal_created_at": 1795086591
   },
-  "latest_owner_status": "Phone0.3 covered-installed on retail7.0.0.111; original membership retained, app-owned loopback HDC authenticated and real shell identity read. Laptop maintenance-role worker active with effective capability; old retained unknowns preserved. Screenshot/input/unplugged execution/background/real cognition/LiveView/native wireless upgrade remain separately pending.",
+  "archived_owner_status_20261111": "Phone0.3 covered-installed on retail7.0.0.111; original membership retained, app-owned loopback HDC authenticated and real shell identity read. Laptop maintenance-role worker active with effective capability; old retained unknowns preserved. Screenshot/input/unplugged execution/background/real cognition/LiveView/native wireless upgrade remain separately pending.",
   "phone_v03_delivery_20261111": {
     "document": "docs/PHONE-STATUS-2026-11-11.md",
     "commercial_sdk_build": "passed; original signing key and real device Profile",
@@ -3407,7 +3460,7 @@
       "acceptance": "模型能力目录与实际账户/协议/工具续接一致；零新增费用和隐私数据范围可核对；不是永久模型排名或无限免费承诺"
     }
   ],
-  "current_work": {
+  "archived_work_20261027": {
     "phase": "owner explicitly resumed entire AMITA development",
     "goal_status": "active",
     "whole_goal_completed": false,
