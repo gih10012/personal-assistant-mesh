@@ -29,3 +29,23 @@ Actual acceptance is one separately approved phone run using a fixed nonprivate
 text prompt without a network connection. Record model/revision, observed backend,
 elapsed time and memory. Do not count this preflight as that observation or claim
 Pad or NPU support. Do not put the model or runtime in the shipping package.
+
+## Verified upstream runtime option
+
+The [Alibaba MNN 3.6.0 Harmony ARM64 CPU asset](https://github.com/alibaba/MNN/releases/expanded_assets/3.6.0)
+is a small alternative to building MNN for the first isolated diagnostic.
+The release archive is `mnn_3.6.0_harmony_arm64_cpu.zip`, with GitHub's
+published SHA-256
+`6c0a30b21eb05e250e2f2a896e14b6102220735bce9d1b7b1a67d12ed62836f2`.
+The downloaded archive matched this digest. Static ELF inspection of
+`libMNN.so` confirmed AArch64 ELF64 and exported `Llm::createLLM` and
+`Llm::response`; no library code was executed.
+Its direct dependencies are `libhilog_ndk.z.so`, `libc++_shared.so`
+(which was not in the archive), and `libc.so`. Use the matching
+OpenHarmony C++ runtime supplied by the appropriate SDK/packaging flow;
+do not copy Android's runtime into a HarmonyOS HAP.
+
+The archive does not provide a matching text model, an AMITA bridge,
+or an installable diagnostic HAP. It does not establish runtime/device
+compatibility. Keep the upstream release and licenses outside the
+shipping app until the packaging and release scope are reviewed.
