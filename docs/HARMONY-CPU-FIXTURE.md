@@ -49,3 +49,18 @@ The archive does not provide a matching text model, an AMITA bridge,
 or an installable diagnostic HAP. It does not establish runtime/device
 compatibility. Keep the upstream release and licenses outside the
 shipping app until the packaging and release scope are reviewed.
+
+## Standalone diagnostic source
+
+`apps/harmonyos/diagnostics/mnn-cpu` is not imported by the app or its build
+profiles. Configure that directory with the official Harmony ARM64 CMake
+toolchain, `OHOS_ARCH=arm64-v8a`, the exact 3.6.0 source headers, and the verified
+runtime path via `MNN_SOURCE` and `MNN_LIBRARY`. Preserve the matching SDK
+C++ runtime. The executable is for a separately authorized developer diagnostic,
+not a distributable app. Build/link and run it only in the approved environment.
+The sole argument is the local model config in the preflight-verified fixture.
+The fixed public prompt runs once; requested backend, elapsed wall time and peak
+RSS are reported without including generated text. A requested CPU setting is
+not board telemetry. Acceptance also checks externally that the device was
+offline, that runtime provenance matches, and that the output marker passed.
+Do not use shell or debugger access that was not already authorized.
