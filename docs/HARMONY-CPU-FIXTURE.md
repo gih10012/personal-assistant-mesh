@@ -102,3 +102,26 @@ SHA-256 for this export is
 `ba39c9e859e99d7041bdfd827f7c6d3ad93a8ee37dea071ae049bacc282b7eed`.
 Provenance logs and generated model files were not committed. No device
 loaded the model; offline output and resource measurements remain unverified.
+
+### App-native alternative after retail shell denial
+
+The single approved retail phone shell launch was denied (126); no model
+ran. Do not repeat it or change device policy. The standalone diagnostic
+directory now has an opt-in CMake target: `-DAMITA_DIAG_APP_ADDON=ON`
+builds `libamita_mnn_diag.so`, not an executable. It was linked with the
+official ARM64 OpenHarmony NDK against N-API, MNN 3.6.0 and matching shared
+C++; static inspection verified no host RUNPATH. This does not prove app
+loading, installability, phone inference, or device entitlement.
+
+Use this only in a separately built, signed, unprivileged diagnostic app
+with its own identity/profile. No shipping AMITA target imports it. The
+separate app must verify the pinned five files (size, SHA-256, known names,
+no symlinks) before atomically staging them under its own
+`context.filesDir/mnn-fixture`. Invoke `runVerifiedFixture(context.filesDir)`
+from trusted app code, not with a path supplied by a picker, a web page, or
+task input. Only the signed app is responsible for preflight and owning the
+sandbox. There is no general user prompt, shell, networking, or write API.
+The native addon serializes runs and returns fixed-result metadata only.
+`processPeakRssKiB` is the app process high-water mark, not a model-only sample.
+On leaving the view, ignore a stale result; do not claim that running inference
+was cancelled or remove fixture files until the worker has exited.
