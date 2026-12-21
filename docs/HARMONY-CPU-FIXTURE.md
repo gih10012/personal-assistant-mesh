@@ -64,3 +64,22 @@ RSS are reported without including generated text. A requested CPU setting is
 not board telemetry. Acceptance also checks externally that the device was
 offline, that runtime provenance matches, and that the output marker passed.
 Do not use shell or debugger access that was not already authorized.
+
+### Verified target link
+
+The standalone executable was cross-linked with the official OpenHarmony
+5.0.0.71 Linux native SDK and inspected MNN 3.6.0 monolithic library. The
+official SDK archive matched its published SHA-256. Use
+`-DOHOS_ARCH=arm64-v8a -DOHOS_STL=c++_shared`. If using a separately
+qualified split MNN build, pass its matching LLM library explicitly as
+`MNN_LLM_LIBRARY`; the official monolithic package doesn't need it.
+Static inspection verified AArch64 ELF64, musl target loader, MNN/shared
+C++ linkage, and no embedded build-host library path. The build output
+SHA-256 was
+`e487d6b6239003888067286af532127ed088f8b6adac462a87821234e8b64f5c`.
+That hash records the inspected artifact, not universal reproducibility.
+
+Remaining acceptance inputs are a compatible local text-model export,
+a separately approved device diagnostic launch route, and one actual
+offline execution. Target linking alone does not prove installation,
+CPU execution, correct output, or supported real-device policy.
