@@ -21,7 +21,9 @@ if(NOT EXISTS "${MNN_SOURCE}/transformers/llm/engine/include/llm/llm.hpp"
 endif()
 add_library(amita_diag_mnn SHARED IMPORTED)
 set_target_properties(amita_diag_mnn PROPERTIES IMPORTED_LOCATION "${MNN_LIBRARY}")
+# Never carry a build-host library path into the target artifact.
 add_executable(amita_mnn_cpu_smoke smoke.cpp)
+set_target_properties(amita_mnn_cpu_smoke PROPERTIES SKIP_BUILD_RPATH TRUE)
 target_compile_features(amita_mnn_cpu_smoke PRIVATE cxx_std_17)
 target_include_directories(amita_mnn_cpu_smoke PRIVATE
   "${MNN_SOURCE}/include" "${MNN_SOURCE}/transformers/llm/engine/include")
