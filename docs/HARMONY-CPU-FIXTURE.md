@@ -83,3 +83,22 @@ Remaining acceptance inputs are a compatible local text-model export,
 a separately approved device diagnostic launch route, and one actual
 offline execution. Target linking alone does not prove installation,
 CPU execution, correct output, or supported real-device policy.
+
+### Verified same-version model export
+
+Qwen2-0.5B-Instruct revision `c540970f9e29518b1d8f06ab8b24cba66ad77b6d`
+was verified against the publisher's safetensors SHA-256 and exported offline
+with MNN 3.6.0 at `cc20f672af9e177e2fa338c332dc097de2fc9264`. The target
+was MNN, HQQ 4-bit, block 64. The same-tag standalone converter was built
+from source using `-DMNN_BUILD_CONVERTER=ON -DCMAKE_CXX_EXTENSIONS=OFF`;
+its Linux executable reported version 3.6.0 and a non-executable GNU stack.
+No executable-stack settings were changed. The independently pinned
+PyTorch CPU / ONNX / Transformers conversion ran in a scratch Python 3.12
+environment, not the system interpreter.
+
+The actual five deployment files total 282,846,651 bytes. Their manifest and
+the inspected ARM64 runtime passed the preflight command above. The manifest
+SHA-256 for this export is
+`ba39c9e859e99d7041bdfd827f7c6d3ad93a8ee37dea071ae049bacc282b7eed`.
+Provenance logs and generated model files were not committed. No device
+loaded the model; offline output and resource measurements remain unverified.
