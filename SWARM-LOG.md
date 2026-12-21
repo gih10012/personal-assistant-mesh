@@ -17,7 +17,7 @@
 | WS-INTEGRATE · PAM-008 | 原 Astra 协调，网内 Leader 负责产品 | Workspace · `8472a07` 后端 / `23076aa` 面板 · 两条独立树 | 12-20 12:34 / 12-20 15:56 | 前端已推送；私有后端本机；真实宿主待接 | `b34273f` 后端适配与 `6b22df3` 接线文档，前端 `9d038ed` 固定同源读取及 401/403 清空；各自定向验证通过；前端 `astra/ws-integrate-host-reader` 已回读 `9d038ed`，私有后端未外传。尚未部署，未完成真实授权验收 | 核对专用受信宿主及单项目只读授权后，同源联合验证；不公开私有历史、不自行创建或扩大线上访问 |
 | PAM-005 · 平板 | 设备接入负责人 | Mesh · 沿用原操作 · 无新树 | 原记录 / 12-19 22:22 | 等原回执 | 独立成员可见，手机身份不变 | 有新证据再核对，禁止重新提交 |
 
-| HOS-LOCAL-INFERENCE · PAM-010 | 原 Astra | Mesh · `49d8f31` · `astra/harmony-offline-inference-preflight` 独立树 | 12-20 21:16 / 12-20 21:24 | 独立原生诊断源码已推送；目标链接和真机待验证 | `03896a0` 固定公开文字、强制请求 CPU、有限输出和耗时/内存回执；真实 MNN 3.6.0 头文件宿主语法检查通过。`44d9f31` 官方 ARM64 库实际哈希与 ELF 已核；未安装执行 | 缺可用 Harmony ARM64 NDK/C++ 链接环境和已核模型 export；发布模型 3.6.2/x64 验证不可当 3.6.0/ARM 验收。获取前置后只做一次授权手机断网验证；不动 Pad、正式包或路由 |
+| HOS-LOCAL-INFERENCE · PAM-010 | 原 Astra | Mesh · `49d8f31` · `astra/harmony-offline-inference-preflight` 独立树 | 12-20 21:16 / 12-21 13:19 | 官方 SDK ARM64 链接通过；未真机 | `e0d0f4c` 已推送回读，官方 OpenHarmony 5.0.0.71 NDK 和 MNN 3.6.0 已实际交叉链接，确认 AArch64/musl、依赖和无构建机 RUNPATH，产物摘要 `e487d6b6…`；未执行/发布二进制 | 同版模型 export、明确授权的手机诊断入口和一次离线运行。暂不改 Pad、正式包、任务执行或能力路由 |
 
 | HOS-XIAOYI-COMPARE · PAM-006 | 原 Astra | Mesh · 既有小艺只读实验 · 无新树 | 12-20 21:34 / 12-20 21:35 | 对照完成，不改平台接入 | AMITA 是 InsightIntent，只回状态/计数，不等于 A2A。第三方源码记录真机回包及未收尾，后来改 Task → Artifact → Completed，最终打通未证实 | 先核现有 InsightIntent 的正式发现和一次只读前后台验收；仅若确需 A2A 且应用具备官方权限，再用无业务内容的答复验证同一请求、三帧及客户端完成态 |
 
