@@ -17,7 +17,7 @@
 | WS-INTEGRATE · PAM-008 | 原 Astra 协调，网内 Leader 负责产品 | Workspace · `8472a07` 后端 / `23076aa` 面板 · 两条独立树 | 12-20 12:34 / 12-20 15:56 | 前端已推送；私有后端本机；真实宿主待接 | `b34273f` 后端适配与 `6b22df3` 接线文档，前端 `9d038ed` 固定同源读取及 401/403 清空；各自定向验证通过；前端 `astra/ws-integrate-host-reader` 已回读 `9d038ed`，私有后端未外传。尚未部署，未完成真实授权验收 | 核对专用受信宿主及单项目只读授权后，同源联合验证；不公开私有历史、不自行创建或扩大线上访问 |
 | PAM-005 · 平板 | 设备接入负责人 / 本机 Codex | Mesh · 运行配置 · 无新树 | 原记录 / 12-21 16:31 | 已独立入网 | 原执行中断已核对，获授权后完成配对。补齐入网转发路径并按节点绑定字节能力，真机验证、登记及重启上线通过，手机身份未变。 | 只读共享策略已对齐。系统辅助服务未启用，远程操作和双机接续待验，不重复配对。 |
 
-| HOS-LOCAL-INFERENCE · PAM-010 | 原 Astra | Mesh · `astra/harmony-offline-inference-preflight`；`888cc42` → `astra/harmony-offline-inference-hap` 独立树 | 12-20 21:16 / 12-21 17:15 | 独立无权限工程已实际生成；未编 HAP 或实测 | `888cc42` 同版模型；保留原 USB 拒绝 126，不重试。`be432f0` 推送回读：应用内原生库针对已验固定物料，实际生成独立 phone-only 工程，签名配置为空、无请求权限；本地 ARM64 链接与源码结构通过。未发布模型/库 | 缺商业 API26 DevEco/SDK/Hvigor 环境编译验证，以及独立包名的合法调试 Profile；待真实条件成熟时单次手机验收，不动 Pad、正式包或线上 |
+| HOS-LOCAL-INFERENCE · PAM-010 | 原 Astra | Mesh · `astra/harmony-offline-inference-preflight`；`888cc42` → `astra/harmony-offline-inference-hap` 独立树 | 12-20 21:16 / 12-21 17:35 | 商业 API26 未签 HAP 编译与内容核验通过 | `72ba932` 推送回读：空 HOME/隔离网络/JDK21/官方 CLT 实编 34 项，未签 HAP 288,507,403 B，摘要 `6aad2c5a…`；已核手机独立包名、零权限、五模型哈希与三库。无生成资产上传；原 USB 126 保留未重试 | 只在独立包名的合法调试 Profile 与显式范围具备后再签名；安装及单次离线验收另行协调。不动 Pad、原 AMITA 或线上。 |
 
 | HOS-XIAOYI-COMPARE · PAM-006 | 原 Astra | Mesh · 既有小艺只读实验 · 无新树 | 12-20 21:34 / 12-20 21:35 | 对照完成，不改平台接入 | AMITA 是 InsightIntent，只回状态/计数，不等于 A2A。第三方源码记录真机回包及未收尾，后来改 Task → Artifact → Completed，最终打通未证实 | 先核现有 InsightIntent 的正式发现和一次只读前后台验收；仅若确需 A2A 且应用具备官方权限，再用无业务内容的答复验证同一请求、三帧及客户端完成态 |
 
