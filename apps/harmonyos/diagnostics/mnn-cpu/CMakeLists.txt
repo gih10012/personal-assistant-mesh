@@ -25,7 +25,7 @@ set_target_properties(amita_diag_mnn PROPERTIES IMPORTED_LOCATION "${MNN_LIBRARY
 option(AMITA_DIAG_APP_ADDON "Build independent diagnostic addon, not a shell executable" OFF)
 if(AMITA_DIAG_APP_ADDON)
   add_library(amita_mnn_diag SHARED app_napi.cpp smoke_core.cpp)
-  target_link_libraries(amita_mnn_diag PRIVATE libace_napi.z.so)
+  target_link_libraries(amita_mnn_diag PRIVATE libace_napi.z.so librawfile.z.so)
   set(AMITA_DIAG_TARGET amita_mnn_diag)
 else()
   add_executable(amita_mnn_cpu_smoke smoke.cpp smoke_core.cpp)

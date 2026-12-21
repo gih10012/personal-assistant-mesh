@@ -1,3 +1,5 @@
+import { resourceManager } from '@kit.LocalizationKit';
+
 interface DiagnosticResult {
   ok: boolean;
   reason: string;
@@ -5,5 +7,6 @@ interface DiagnosticResult {
   processPeakRssKiB: number;
 }
 
-/** Only after the diagnostic app has verified and staged the fixed five-file fixture. */
-export function runVerifiedFixture(appPrivateFilesDir: string): Promise<DiagnosticResult>;
+/** Internal: load the pinned files packaged as immutable signed raw resources. */
+export function runBundledFixture(appPrivateFilesDir: string,
+  appResources: resourceManager.ResourceManager): Promise<DiagnosticResult>;

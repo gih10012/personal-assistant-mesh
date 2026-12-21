@@ -114,14 +114,28 @@ C++; static inspection verified no host RUNPATH. This does not prove app
 loading, installability, phone inference, or device entitlement.
 
 Use this only in a separately built, signed, unprivileged diagnostic app
-with its own identity/profile. No shipping AMITA target imports it. The
-separate app must verify the pinned five files (size, SHA-256, known names,
-no symlinks) before atomically staging them under its own
-`context.filesDir/mnn-fixture`. Invoke `runVerifiedFixture(context.filesDir)`
-from trusted app code, not with a path supplied by a picker, a web page, or
-task input. Only the signed app is responsible for preflight and owning the
-sandbox. There is no general user prompt, shell, networking, or write API.
-The native addon serializes runs and returns fixed-result metadata only.
+with its own identity/profile. No shipping AMITA target imports it.
+`stage_debug_app.py --help` lists the inputs for generating the standalone
+project. Supply the already reviewed five-file model manifest, exact model
+license, addon and matching C++ runtime by independently trusted SHA-256.
+The tool verifies pins and AArch64 headers before staging; it requires an
+unused output path and never opens a real app or device.
+
+The only app entry reads the packaged fixed model files as raw resources.
+It streams the exact allowed filenames with a cumulative 300 MB bound
+into a fresh app-private directory for the duration of the single fixed
+prompt. A signed HAP protects the packaged model bytes. The input
+`context.filesDir` and `context.resourceManager` come from the diagnostic
+app, never a task or an external URI. There is no shell, network permission,
+device-control or generic text inference API. The native work queue is
+single-flight and normally removes only its uniquely created fixture
+directory on return. On abrupt app termination, that cleanup is not proven.
 `processPeakRssKiB` is the app process high-water mark, not a model-only sample.
-On leaving the view, ignore a stale result; do not claim that running inference
-was cancelled or remove fixture files until the worker has exited.
+Leaving the view discards the result; it does not cancel running inference.
+
+Staging was exercised with the actual 282,846,651-byte model and the
+ARM64 addon was linked against the public raw-resource API. The resulting
+standalone staging tree had phone-only target, empty signing and no
+requested runtime permissions. Commercial API 26 ArkTS/Hvigor build,
+independent signing eligibility and authorized phone execution are still
+unverified. No HAP, libraries or model files are committed here.
