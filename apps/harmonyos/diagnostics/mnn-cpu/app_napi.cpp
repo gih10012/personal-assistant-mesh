@@ -20,8 +20,13 @@ struct Job {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
     std::string root;
+    napi_env env = nullptr;
+    napi_ref resourcesRef = nullptr;
     NativeResourceManager* resources = nullptr;
-    ~Job() { if (resources) OH_ResourceManager_ReleaseNativeResourceManager(resources); }
+    ~Job() {
+        if (resources) OH_ResourceManager_ReleaseNativeResourceManager(resources);
+        if (resourcesRef) napi_delete_reference(env, resourcesRef);
+    }
     DiagnosticResult result{false, "not_run", 0, -1};
 };
 
@@ -123,6 +128,11 @@ napi_value Start(napi_env env, napi_callback_info info) {
     } catch (...) {
         busy.store(false);
         return Fail(env, "scheduler_unavailable");
+    }
+    job->env = env;
+    if (napi_create_reference(env, args[1], 1, &job->resourcesRef) != napi_ok) {
+        busy.store(false);
+        return Fail(env, "resource_manager_unavailable");
     }
     job->resources = OH_ResourceManager_InitNativeResourceManager(env, args[1]);
     if (!job->resources) {
