@@ -139,3 +139,24 @@ standalone staging tree had phone-only target, empty signing and no
 requested runtime permissions. Commercial API 26 ArkTS/Hvigor build,
 independent signing eligibility and authorized phone execution are still
 unverified. No HAP, libraries or model files are committed here.
+
+### Commercial API 26 unsigned package
+
+The isolated diagnostic project was built using the official commercial
+Linux CLT 26.0.0.851 (archive SHA-256
+`ab604bd92721d5cbcafd154e6461d46b9f1b105e7b89eab04a9d046681198082`),
+bundled Node/Hvigor, and JDK 21. The build used an empty HOME, a separate
+network namespace, local dependencies, and `enableSignTask=false`.
+All 34 work items executed with no cached up-to-date tasks; compiled ArkTS,
+packaging and the packaging check passed. The compiler warned about the
+deprecated context accessor and potentially throwing window launch call.
+
+The unsigned package was 288,507,403 bytes, SHA-256
+`6aad2c5aeca1d7aeaf4ddc05a0af7af1f7799b8d512405b2ec52c9d9845590f2`.
+ZIP integrity, the compiled ArkTS module, the exact three ARM64 libraries,
+and all five model hashes were checked in the actual package.
+The packaged module has the independent bundle identity
+`org.personalassistant.mesh.offlinediagnostic`, phone only, no requested
+OS permissions. No certificate, provisioning profile, signing operation,
+distribution, installation or device execution was performed. The artifact
+stays private; only this record and source belong in the repository.
