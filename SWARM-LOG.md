@@ -17,7 +17,7 @@
 | WS-INTEGRATE · PAM-008 | 原 Astra 协调，网内 Leader 负责产品 | Workspace · `8472a07` 后端 / `23076aa` 面板 · 两条独立树 | 12-20 12:34 / 12-20 15:56 | 前端已推送；私有后端本机；真实宿主待接 | `b34273f` 后端适配与 `6b22df3` 接线文档，前端 `9d038ed` 固定同源读取及 401/403 清空；各自定向验证通过；前端 `astra/ws-integrate-host-reader` 已回读 `9d038ed`，私有后端未外传。尚未部署，未完成真实授权验收 | 核对专用受信宿主及单项目只读授权后，同源联合验证；不公开私有历史、不自行创建或扩大线上访问 |
 | PAM-005 · 平板 | 设备接入负责人 | Mesh · 沿用原操作 · 无新树 | 原记录 / 12-19 22:22 | 等原回执 | 独立成员可见，手机身份不变 | 有新证据再核对，禁止重新提交 |
 
-| HOS-LOCAL-INFERENCE · PAM-010 | 原 Astra | Mesh · `49d8f31` · `astra/harmony-offline-inference-preflight` 独立树 | 12-20 21:16 / 12-21 13:30 | ARM64 链接通过；准备同版模型转换 | `e0d0f4c` ARM64 实际链接；官方固定 Qwen 输入已校验 SHA，隔离云端 CPU PyTorch/ONNX/Transformers 已导入。官方 CP312 wheel 需可执行栈未加载；从固定官方源编的本机 converter 为 3.6.0、栈不可执行，仍不兼容云端较旧 glibc | 云端用相同官方源码重编，完成同版离线 export 后再验证手机，不降安全、不动 Pad 或生产 |
+| HOS-LOCAL-INFERENCE · PAM-010 | 原 Astra | Mesh · `49d8f31` · `astra/harmony-offline-inference-preflight` 独立树 | 12-20 21:16 / 12-21 14:13 | 同版导出及 ARM64 预检通过；待授权手机实测 | `888cc42` 推送回读：官方固定 Qwen 输入校验并由 MNN 3.6.0 同版离线 4-bit 导出，实际部署 5 文件 282,846,651 bytes，配套 ARM64 库预检通过。仅源码和证据入库；未执行推理。 | 指定手机的官方调试入口授权，断网时只跑一次无业务数据诊断，结束删除本次手机暂存；不动 Pad、正式包、权限或线上。 |
 
 | HOS-XIAOYI-COMPARE · PAM-006 | 原 Astra | Mesh · 既有小艺只读实验 · 无新树 | 12-20 21:34 / 12-20 21:35 | 对照完成，不改平台接入 | AMITA 是 InsightIntent，只回状态/计数，不等于 A2A。第三方源码记录真机回包及未收尾，后来改 Task → Artifact → Completed，最终打通未证实 | 先核现有 InsightIntent 的正式发现和一次只读前后台验收；仅若确需 A2A 且应用具备官方权限，再用无业务内容的答复验证同一请求、三帧及客户端完成态 |
 
