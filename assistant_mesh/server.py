@@ -59,6 +59,8 @@ class API:
         self.peers = [(read_secret(peer['token_file']), peer) for peer in config['peers']]
         for index, (secret, peer) in enumerate(self.peers):
             for previous_secret, previous_peer in self.peers[:index]:
+                if 'rescue' in config and hmac.compare_digest(secret, previous_secret):
+                    raise ValueError('ambiguous_rescue_credential')
                 if ('native_maintenance' in (peer.get('role'), previous_peer.get('role'))
                         and hmac.compare_digest(secret, previous_secret)):
                     raise ValueError('ambiguous_native_maintenance_credential')
@@ -93,6 +95,9 @@ class API:
                                   trusted_verifiers=resource_config.get('trusted_verifiers', ()))
         self.allocations = Allocations(self.store, self.resources)
         self.network = Network(self.store, config['node_id']) if config.get('node_id') else None
+        if self.rescue is not None:
+            from .rescue_operations import RescueOperations
+            self.rescue_calls = RescueOperations(self.network, self.rescue, config.get('rescue_routes', {}))
         federation = config.get('federation', {})
         if (not isinstance(federation, dict) or set(federation) - {'export_enabled', 'projection_enabled'}
                 or any(type(value) is not bool for value in federation.values())):
@@ -351,6 +356,9 @@ class API:
             if (not isinstance(payload, dict) or set(payload) not in
                     ({'action', 'arguments'}, {'action', 'arguments', 'task_id', 'epoch'})):
                 raise ValueError('invalid_rescue_command')
+            from .rescue_operations import ACTIONS
+            if isinstance(payload['action'], str) and payload['action'] in ACTIONS:
+                return self.rescue_calls.dispatch(peer=peer, **payload)
             return self.rescue.dispatch(peer=peer, **payload)
         if path == '/v1/mesh/device-query':
             if method != 'POST' or query:

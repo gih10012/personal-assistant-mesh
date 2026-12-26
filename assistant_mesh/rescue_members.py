@@ -76,15 +76,17 @@ class RescueMembers:
         with self.store.transaction() as db:
             return {m['device_id']: m['node_id'] for m in self._all(db)}
 
-    def guard(self, db, node_id, generation):
+    def guard(self, db, node_id, generation, *, settling=None):
         """Fence stale callbacks and reconnect attempts in their writer transaction."""
         row = self._get(db, node_id)
-        if type(generation) is not int or row['generation'] != generation or row['state'] != 'active':
+        settlement = row['state'] == 'draining' and settling in row['in_flight']
+        if (type(generation) is not int or row['generation'] != generation
+                or (row['state'] != 'active' and not settlement)):
             raise PermissionError('rescue_inactive_or_stale')
         return row
 
-    def require(self, db, node_id, generation, capability_id, action):
-        row = self.guard(db, node_id, generation)
+    def require(self, db, node_id, generation, capability_id, action, *, settling=None):
+        row = self.guard(db, node_id, generation, settling=settling)
         cap = row['capabilities'].get(digest([_identity(capability_id), _identity(action)]))
         if not cap or min(cap['verified_until'], cap['granted_until']) <= self.store.clock():
             raise PermissionError('rescue_capability_not_granted')

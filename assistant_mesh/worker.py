@@ -318,34 +318,9 @@ class Worker:
         request = query_request(source, peer, operation_id, query, status_only)
         endpoint = binding[link]
         try:
-            if link == 'control':
-                if not isinstance(endpoint, str) or not Path(endpoint).is_absolute():
-                    raise ValueError('device_query_requires_absolute_client_config')
-                output = Client(private_json(endpoint)).request(ROUTE, request)
-            else:
-                from .near_link import DEFAULT_PORT, NearIdentity, exchange
-                if (not isinstance(endpoint, dict) or not {'config', 'address'} <= set(endpoint)
-                        or set(endpoint) - {'config', 'address', 'port'}
-                        or not isinstance(endpoint['config'], str) or not Path(endpoint['config']).is_absolute()
-                        or not isinstance(endpoint['address'], str)):
-                    raise ValueError('invalid_near_device_query_binding')
-                identity = NearIdentity.load(endpoint['config'])
-                if identity.node_id != source:
-                    raise ValueError('device_query_near_source_mismatch')
-                receipt = asyncio.run(exchange(
-                    identity, endpoint['address'], peer, port=endpoint.get('port', DEFAULT_PORT),
-                    request_id=operation_id, device_query=query, status_only=status_only,
-                ))
-                output = (receipt['result'] if receipt['status'] == 'device_query'
-                          else query_receipt(request, 'unhandled'))
-            state, sample = output['state'], output['sample']
-            if (state not in ('finished', 'missing', 'unknown', 'unhandled', 'rejected')
-                    or output != query_receipt(request, state, sample)
-                    or (state == 'finished' and (
-                        not isinstance(sample, dict) or sample.get('format') != FORMAT
-                        or sample.get('node_id') != peer or sample.get('query') != query))
-                    or (state != 'finished' and sample is not None)):
-                raise ValueError('device_query_original_target_unconfirmed')
+            from .device_query import transmit_query
+            output = transmit_query(request, link, endpoint)
+            state = output['state']
         except (OSError, ValueError, TypeError, KeyError, asyncio.IncompleteReadError) as exc:
             denied = isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 409)
             state = 'rejected' if denied else 'unknown'
@@ -397,6 +372,16 @@ class Worker:
                     or not isinstance(arguments.get('arguments', {}), dict)):
                 return result({'error': 'invalid_mesh_gateway_arguments'}, False)
             action, nested = arguments['action'], arguments.get('arguments', {})
+            if action == 'rescue':
+                if (not self.current or set(nested) != {'action', 'arguments'}
+                        or not isinstance(nested.get('arguments'), dict)):
+                    return result({'error': 'rescue_runtime_binding_required'}, False)
+                payload = dict(nested, task_id=self.current['id'], epoch=self.current['epoch'])
+                try:
+                    value = self.client.request('/v1/mesh/rescue', payload)
+                except (OSError, ValueError) as exc:
+                    return self._mesh_tool_failure(exc, 'rescue', True)
+                return result(value, value.get('state') not in ('not_submitted', 'unknown', 'missing'))
             if action in ('capability_call', 'capability_status', 'capability_result'):
                 allowed = ({'operation_id', 'decision_id', 'selection', 'candidates', 'rationale', 'lease_seconds'}
                            if action == 'capability_call' else {'operation_id'})

@@ -190,11 +190,13 @@ class RescuePaths:
                         proofs={k: v for k, v in path['proofs'].items() if k in capabilities})
             return _view(path, now)
 
-    def failed(self, node_id, generation, path_id, *, claim=None):
+    def failed(self, node_id, generation, path_id, *, claim=None, revision=None):
         """Count failures for backoff without extending the all-path loss window."""
         with self._state(node_id, generation, write=True) as (record, now):
             path = self._path(record, path_id)
             self._check_claim(path, now, claim)
+            if revision is not None and path['revision'] != revision:
+                raise Conflict('rescue_path_changed')
             failures = path['failures'] + 1
             jitter = int(digest([node_id, generation, path_id, failures])[:4], 16) % 1000 / 1000
             if path['deadline'] is not None:
@@ -204,14 +206,15 @@ class RescuePaths:
                         retry_at=now + 2 ** min(8, failures) + jitter)
             return _view(path, now)
 
-    def claim_probe(self, node_id, generation):
+    def claim_probe(self, node_id, generation, *, allowed_paths=None):
         """Atomically reserve one due probe. A crash leaves a bounded retry delay."""
         with self._state(node_id, generation, write=True) as (record, now):
             mode, _, until = _recovery(record, now)
             if mode in ('passive', 'undiscovered'):
                 return None
             due = [p for p in record['paths'].values()
-                   if not p['released_to'] and p['retry_at'] <= now]
+                   if not p['released_to'] and p['retry_at'] <= now
+                   and (allowed_paths is None or p['path_id'] in allowed_paths)]
             if not due:
                 return None
             path = min(due, key=lambda p: (p['retry_at'], p['path_id']))
@@ -220,9 +223,9 @@ class RescuePaths:
             path['retry_at'] = min(now + 30, until) if until is not None else now + 30
             return dict(_view(path, now), claim=path['claim'])
 
-    def probe_once(self, node_id, generation, probe):
+    def probe_once(self, node_id, generation, probe, *, allowed_paths=None):
         """Supervisor tick. Resolve only approved aliases in probe(path); never dispatch tasks."""
-        path = self.claim_probe(node_id, generation)
+        path = self.claim_probe(node_id, generation, allowed_paths=allowed_paths)
         if path is None:
             return None
         path_id, claim = path['path_id'], path['claim']
@@ -245,7 +248,7 @@ class RescuePaths:
                 raise PermissionError('rescue_capability_not_verified_on_path')
             return _view(path, now)
 
-    def select(self, node_id, generation, capability, *, db=None, bytes_to_send=0):
+    def select(self, node_id, generation, capability, *, db=None, bytes_to_send=0, allowed_paths=None):
         """Prefer measured time for this payload, weighted by observed success rate."""
         _alias(capability)
         if type(bytes_to_send) is not int or not 0 <= bytes_to_send <= 2**63 - 1:
@@ -260,16 +263,19 @@ class RescuePaths:
 
         with self._state(node_id, generation, db=db) as (record, now):
             eligible = (_view(p, now) for p in record['paths'].values()
-                        if _live(p, now) and capability in p['capabilities'])
+                        if _live(p, now) and capability in p['capabilities']
+                        and (allowed_paths is None or p['path_id'] in allowed_paths))
             return min(eligible, key=rank, default=None)
 
-    def record_receipt(self, node_id, generation, path_id, capability, operation_id, receipt):
+    def record_receipt(self, node_id, generation, path_id, capability, operation_id, receipt, *, revision=None):
         """Trusted adapter: call only for work actually performed on this path, never a status read."""
         proof = _receipt_digest(node_id, path_id, capability, operation_id, receipt)
         with self._state(node_id, generation, write=True) as (record, now):
             path = self._path(record, path_id)
             if not _live(path, now) or _alias(capability) not in path['capabilities']:
                 raise PermissionError('rescue_capability_not_verified_on_path')
+            if revision is not None and revision != path['revision']:
+                raise Conflict('rescue_path_changed')
             for other in record['paths'].values():
                 previous = other['proofs'].get(capability)
                 if previous and previous['operation_id'] == operation_id:

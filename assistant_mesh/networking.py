@@ -4,6 +4,7 @@ Two deliberately different channels: durable agent messages (mesh-a2a/1),
 and journaled remote execution. This is NOT an A2A-standard implementation.
 Peer identities and privileges come from private deployment configuration.
 """
+from contextlib import nullcontext
 import hashlib
 import json
 import re
@@ -313,10 +314,10 @@ class Network:
             peer, request_id, digest({'device_query': query}), reserve=reserve,
         )
 
-    def _execution_record(self, peer, request_id, fingerprint, *, reserve):
+    def _execution_record(self, peer, request_id, fingerprint, *, reserve, db=None):
         identifier(peer)
         identifier(request_id)
-        with self.store.transaction() as db:
+        with (self.store.transaction() if db is None else nullcontext(db)) as db:
             previous = db.execute('SELECT * FROM mesh_executions WHERE peer=? AND request_id=?', (peer, request_id)).fetchone()
             if previous:
                 if previous['fingerprint'] != fingerprint:
@@ -336,8 +337,8 @@ class Network:
     def finish_device_query(self, peer, request_id, sample):
         return self._finish_execution(peer, request_id, sample)
 
-    def _finish_execution(self, peer, request_id, result):
-        with self.store.transaction() as db:
+    def _finish_execution(self, peer, request_id, result, *, db=None):
+        with (self.store.transaction() if db is None else nullcontext(db)) as db:
             row = db.execute('SELECT state FROM mesh_executions WHERE peer=? AND request_id=?', (peer, request_id)).fetchone()
             if not row or row['state'] != 'unknown':
                 raise Conflict('execution_not_open')
