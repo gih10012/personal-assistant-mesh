@@ -16,7 +16,7 @@ from assistant_mesh.ingress_results import IngressResults
 from assistant_mesh.mcp_http import LocalIngressBackend, dispatch_conversation_sync
 from assistant_mesh.mcp_http_auth import OwnerTokenVerifier, validate_policy
 from assistant_mesh.store import Store
-from tests.test_mcp_http import Delegate, SDK_AVAILABLE, policy, token
+from tests.test_mcp_http import Delegate, EXPECTED_CONVERSATION_TOOLS, SDK_AVAILABLE, policy, token
 
 
 BINDING = {'request_id': 'fixture-original', 'conversation_id': 'fixture-conversation'}
@@ -172,7 +172,7 @@ class ConversationSyncTests(SyncFixture, unittest.TestCase):
 
 @unittest.skipUnless(SDK_AVAILABLE, 'isolated real MCP 2.3 required; absence is not a passed SDK check')
 class SyncMCPTests(SyncFixture, unittest.TestCase):
-    def test_authenticated_eighth_tool_metadata_strict_scope_pending_claim_and_receipt_only(self):
+    def test_authenticated_sync_metadata_strict_scope_pending_claim_and_receipt_only(self):
         import httpx2
         from assistant_mesh.mcp_http import create_server
         from mcp.server.auth.provider import AccessToken
@@ -203,7 +203,10 @@ class SyncMCPTests(SyncFixture, unittest.TestCase):
                     async def call(name, arguments, raw='SYNTHETIC_FULL'):
                         return await rpc('tools/call', {'name': name, 'arguments': arguments}, raw)
                     listed = (await rpc('tools/list'))['result']['tools']
-                    self.assertEqual(8, len(listed))
+                    self.assertCountEqual(EXPECTED_CONVERSATION_TOOLS, [item['name'] for item in listed])
+                    status = next(item for item in listed if item['name'] == 'mesh_task_status')
+                    self.assertTrue(status['annotations']['readOnlyHint'])
+                    self.assertEqual([{'type': 'oauth2', 'scopes': ['tasks:read']}], status['securitySchemes'])
                     descriptor = next(item for item in listed if item['name'] == 'mesh_conversation_sync')
                     self.assertFalse(descriptor['annotations']['readOnlyHint'])
                     self.assertEqual([{'type': 'oauth2', 'scopes': ['tasks:read', 'tasks:submit']}], descriptor['securitySchemes'])
@@ -223,7 +226,10 @@ class SyncMCPTests(SyncFixture, unittest.TestCase):
                     self.claim()
                     await call('mesh_conversation_receive', BINDING, 'SYNTHETIC_READ')
                     await call('mesh_conversation_receipt', arguments, 'SYNTHETIC_READ')
-                    await call('mesh_task_status', {'request_id': BINDING['request_id']}, 'SYNTHETIC_READ')
+                    receipt = await call('mesh_task_status', {'request_id': BINDING['request_id']}, 'SYNTHETIC_READ')
+                    hint = receipt['result']['structuredContent']['follow_up']
+                    self.assertEqual(BINDING['request_id'], hint['request_id'])
+                    self.assertEqual('mesh_task_status', hint['next_read'])
                     self.assertEqual(0, self.client.deliveries)
                     synced = await call('mesh_conversation_sync', arguments)
                     self.assertEqual('queued_for_native', synced['result']['structuredContent']['runtime']['state'])

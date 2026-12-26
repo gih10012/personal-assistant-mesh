@@ -139,6 +139,126 @@ class ClawCliTests(unittest.TestCase):
         self.assertEqual([], self.fixture.rows('outbox'))
         self.assertEqual(1, len(self.uploads))
 
+    def test_optional_delivery_evidence_keeps_original_wire_and_uncertain_upload(self):
+        req = 'original-message'
+        accepted = {'request_id': req, 'status': 'accepted', 'outcome_unknown': False,
+                    'send_observation': {'request_id': req, 'outcome': 'accepted', 'completed_at': 1}}
+        uncertain = {'request_id': req, 'status': 'not_enqueued', 'outcome_unknown': True,
+                     'upload_state': 'unknown'}
+
+        def run(value, *options):
+            with mock.patch.object(claw_cli, 'private_json', return_value={}), \
+                    mock.patch('assistant_mesh.worker.Client') as client, contextlib.redirect_stdout(io.StringIO()) as out:
+                request = client.return_value.request
+                request.return_value = value
+                self.assertEqual(0, claw_cli.main(['--config', 'fixture', '--task-id', 'task',
+                    '--epoch', '1', '--call-id', 'original-call', 'send-status', '--request-id', req, *options]))
+                request.assert_called_once()
+                return request.call_args, json.loads(out.getvalue())
+
+        wire, base = run(accepted)
+        self.assertEqual(accepted, base)
+        alternate, result = run(accepted, '--evidence')
+        self.assertEqual(wire, alternate)
+        self.assertEqual({'request_id': req}, wire[0][1]['arguments']['arguments'])
+        self.assertEqual('accepted', result['delivery_evidence']['transport_outcome'])
+        self.assertFalse(result['delivery_evidence']['delivery_verified'])
+        uncertain_wire, result = run(uncertain, '--evidence')
+        self.assertEqual(wire, uncertain_wire)
+        self.assertEqual({'transport_outcome': 'not_observed', 'delivery_verified': False,
+                          'upload_effect': 'unknown', 'outcome_unknown': True, 'automatic_retry': False,
+                          'reconcile_with_original_request_id': True}, result['delivery_evidence'])
+        drift = dict(accepted, send_observation=dict(accepted['send_observation'], request_id='different'))
+        _, result = run(drift, '--evidence')
+        self.assertEqual('not_observed', result['delivery_evidence']['transport_outcome'])
+        self.assertTrue(result['delivery_evidence']['outcome_unknown'])
+        self.assertNotIn('different', json.dumps(result))
+        for status in ('unknown', 'rejected', 'waiting_auth'):
+            observation = dict(accepted['send_observation'], outcome=status)
+            value = dict(accepted, status=status, send_observation=observation)
+            _, result = run(value, '--evidence')
+            evidence = result['delivery_evidence']
+            self.assertEqual(status, evidence['transport_outcome'])
+            self.assertEqual(status == 'unknown', evidence['outcome_unknown'])
+            self.assertFalse(evidence['automatic_retry'])
+            self.assertFalse(evidence['delivery_verified'])
+        for observation in (None, dict(accepted['send_observation'], completed_at=True),
+                            dict(accepted['send_observation'], completed_at=-1),
+                            dict(accepted['send_observation'], outcome='rejected')):
+            _, result = run(dict(accepted, send_observation=observation), '--evidence')
+            self.assertEqual('not_observed', result['delivery_evidence']['transport_outcome'])
+            self.assertTrue(result['delivery_evidence']['reconcile_with_original_request_id'])
+
+    def test_evidence_reads_original_upload_and_transport_without_mutating_the_outbox(self):
+        args = self.media_args('media-with-receipt')
+        req = args['request_id']
+        self.command('send-media', args)
+
+        def read():
+            with mock.patch.object(claw_cli, 'private_json', return_value={}), \
+                    mock.patch('assistant_mesh.worker.Client') as client, contextlib.redirect_stdout(io.StringIO()) as out:
+                def request(path, body):
+                    self.assertEqual(path, '/v1/agent/action')
+                    self.assertEqual(body['arguments'], {'command': 'send-status', 'arguments': {'request_id': req}})
+                    return self.store.agent_action(body['task_id'], 'entry', body['epoch'],
+                                                   body['call_id'], body['action'], body['arguments'])
+                client.return_value.request.side_effect = request
+                self.assertEqual(0, claw_cli.main(['--config', 'fixture', '--task-id', self.task['id'],
+                    '--epoch', str(self.task['epoch']), '--call-id', 'status-call',
+                    'send-status', '--request-id', req, '--evidence']))
+                client.return_value.request.assert_called_once()
+            self.assertNotIn('private-upload', out.getvalue())
+            return json.loads(out.getvalue())['delivery_evidence']
+
+        def snapshot():
+            tables = ('outbox', 'claw_uploads', 'claw_calls', 'entrance_send_observations')
+            return [self.fixture.rows(table) for table in tables]
+
+        before = snapshot()
+        pending = read()
+        self.assertEqual(before, snapshot())
+        self.assertEqual('upload_recorded', pending['upload_effect'])
+        self.assertEqual('not_observed', pending['transport_outcome'])
+        self.assertTrue(pending['reconcile_with_original_request_id'])
+        self.assertEqual(req, self.store.next_send()['id'])
+        self.assertTrue(read()['outcome_unknown'])
+        self.store.finish_send(req, 'accepted', {'message_id': 1234})
+        before = snapshot()
+        sent = read()
+        self.assertEqual('upload_recorded', sent['upload_effect'])
+        self.assertEqual('accepted', sent['transport_outcome'])
+        self.assertFalse(sent['delivery_verified'])
+        self.assertFalse(sent['automatic_retry'])
+        self.assertEqual(before, snapshot())
+        self.assertEqual(1, len(self.uploads))
+
+    def test_entrance_advertises_the_original_receipt_read_without_dispatching_it(self):
+        client = mock.Mock()
+        client.request.return_value = {'capabilities': []}
+        config = {'node_id': 'entry', 'entrance': entrance_fixtures.POLICY,
+                  'capabilities': [self.fixture.policy['capability']],
+                  'codex': {'auth_home': str(self.fixture.root / 'unused'), 'strict_auth_home': True,
+                            'workspace': str(self.fixture.root)}}
+        worker = entrance_fixtures.EntranceWorker(config, client=client)
+        worker.current = self.task
+        reference = worker.resource_reference()['claw_cli']
+        self.assertEqual('send-status --request-id ORIGINAL_SEND --evidence', reference['send_receipt'])
+        self.assertEqual(self.task['id'], reference['task_id'])
+        client.request.assert_called_once_with('/v1/resources?limit=10')
+
+    def test_evidence_never_prints_a_different_requests_receipt(self):
+        with mock.patch.object(claw_cli, 'private_json', return_value={}), \
+                mock.patch('assistant_mesh.worker.Client') as client, \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            client.return_value.request.return_value = {'request_id': 'foreign', 'status': 'accepted'}
+            self.assertEqual(2, claw_cli.main(['--config', 'fixture', '--task-id', 'task', '--epoch', '1',
+                '--call-id', 'status-call', 'send-status', '--request-id', 'original', '--evidence']))
+            client.return_value.request.assert_called_once()
+        self.assertEqual('', out.getvalue())
+        self.assertNotIn('foreign', err.getvalue())
+        self.assertEqual('original', json.loads(err.getvalue())['original_request_id'])
+        self.assertFalse(json.loads(err.getvalue())['automatic_retry'])
+
     def test_download_uses_original_private_membership_and_never_returns_media_key(self):
         self.fixture.receive(self.fixture.message('image-input', items=[{'type': 2, 'image_item': {
             'media': {'aes_key': 'private-source-key', 'encrypt_query_param': 'private-source-cdn'}}}]))

@@ -12,7 +12,7 @@ from assistant_mesh.ingress_results import IngressResults
 from assistant_mesh.mcp_events import MCPEvents
 from assistant_mesh.mcp_http import LocalIngressBackend, create_server
 from assistant_mesh.store import Store
-from tests.test_mcp_http import ISSUER, RESOURCE, policy
+from tests.test_mcp_http import EXPECTED_CONVERSATION_TOOLS, ISSUER, RESOURCE, policy
 from tests.test_mcp_events import SECRET, URL, Transport
 
 try:
@@ -76,7 +76,7 @@ class EventExtensionTests(unittest.IsolatedAsyncioTestCase):
             json={'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': value})
         return response
 
-    async def test_real_extension_modern_discover_methods_challenge_and_eight_tools(self):
+    async def test_real_extension_modern_discover_methods_challenge_and_conversation_tools(self):
         async with self.client() as client:
             discovered = await self.rpc(client, 'server/discover')
             self.assertEqual(200, discovered.status_code, discovered.text)
@@ -85,7 +85,8 @@ class EventExtensionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({'task.completed', 'leader.attention_required'},
                              {entry['name'] for entry in listed.json()['result']['events']})
             tools = await self.rpc(client, 'tools/list')
-            self.assertEqual(8, len(tools.json()['result']['tools']))
+            self.assertCountEqual(EXPECTED_CONVERSATION_TOOLS,
+                                  [item['name'] for item in tools.json()['result']['tools']])
             params = {'name': 'task.completed', 'arguments': {'project_id': 'project-one'},
                       'delivery': {'mode': 'webhook', 'url': URL, 'secret': SECRET}}
             subscribed = await self.rpc(client, 'events/subscribe', params)

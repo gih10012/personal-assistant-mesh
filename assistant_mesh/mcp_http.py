@@ -20,7 +20,9 @@ INSTRUCTIONS = (
     'and approved result; never change it or replay automatically after unknown. '
     'Only this authenticated source can read its tasks. Project/agent labels do '
     'not choose authorization or native sessions. Completed status is not independent '
-    'execution proof. mesh_approved_result contains only separately owner-approved publications. '
+    'execution proof. A status follow_up suggests an optional read on the same request_id. '
+    'A recorded task result leaves publication approval unknown. Only mesh_approved_result '
+    'supplies separately owner-approved publications. '
     'Ordinary task-agent progress, questions and final replies are separate conversation '
     'messages: they do not require per-answer owner review, do not imply human_reviewed=true, '
     'and do not upgrade execution verification. Never expose whole native histories as replies.'
@@ -53,8 +55,29 @@ def dispatch(backend, verifier, token, action, payload):
             return {'schema': 1, 'ok': False, 'error': 'insufficient_scope',
                     'outcome': 'not_attempted', 'retry_with_new_id': False}
         _, arguments = native.validate_message({'schema': 1, 'action': action, 'payload': payload})
+        request_id = arguments['request_id']
         response = backend.request(principal, action, arguments)
-        return native.project_response(action, arguments['request_id'], response)
+        if action in ('status', 'result') and verifier.principal(token) != principal:
+            # A delayed authority read can outlive its source binding.
+            raise PermissionError('mcp_http_read_binding_changed')
+        projected = native.project_response(action, request_id, response)
+        if action == 'status' and projected.get('ok') is True:
+            # The closed authority bit only describes a stored task result.
+            # Publication is a separate same-request read, never presumed here.
+            status = projected['data']['status']
+            if status == 'completed' and projected['data']['result_available']:
+                state, next_read = 'task_result_recorded', 'mesh_approved_result'
+            elif status == 'completed':
+                state, next_read = 'completed_without_task_result', None
+            elif status == 'failed':
+                state, next_read = 'failed', None
+            else:
+                state, next_read = 'status_only', 'mesh_task_status'
+            projected['follow_up'] = {
+                'state': state, 'request_id': request_id, 'next_read': next_read,
+                'approved_publication_checked': False,
+            }
+        return projected
     except PermissionError:
         return {'schema': 1, 'ok': False, 'error': 'not_authorized_or_not_visible',
                 'outcome': 'rejected', 'retry_with_new_id': False}
@@ -263,7 +286,7 @@ def create_server(config, *, token_verifier=None, backend=None, conversation_ser
             arguments['agent_id'] = agent_id
         return await call('submit', arguments)
 
-    @server.tool(name='mesh_task_status', description='Read only this authenticated entrance original request metadata; no task/global/history lookup.',
+    @server.tool(name='mesh_task_status', description='Read original request metadata and optional follow-up guidance. Only mesh_approved_result checks publication approval.',
                  annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False,
                                              idempotent_hint=True, open_world_hint=False),
                  meta={'securitySchemes': [{'type': 'oauth2', 'scopes': ['tasks:read']}]})

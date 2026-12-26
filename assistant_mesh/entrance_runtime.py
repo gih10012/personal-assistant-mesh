@@ -224,6 +224,8 @@ class EntranceWorker(Worker):
             'arguments': '--config CONFIG --task-id TASK --epoch EPOCH --call-id ORIGINAL_CALL COMMAND',
             'commands': ['status', 'history', 'context', 'send-status', 'send-text', 'send-media',
                          'download', 'recover-context'],
+            'send_receipt': 'send-status --request-id ORIGINAL_SEND --evidence',
+            'receipt_scope': '按原 ID 核对上传、出箱和传输。accepted 无法证明终端送达，未知时仅查原回执。',
             'backend': 'owner-enabled original authority; no operator bearer, new poller or local fallback',
             'same_execution_node_files': True, 'native_features_restricted': False}
         return reference

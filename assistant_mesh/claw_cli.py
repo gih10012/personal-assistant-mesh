@@ -6,6 +6,7 @@ Only owner-installed entrance Store composition exposes entrance_claw actions.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -215,6 +216,37 @@ def claw_store_class(base, uploader=None, max_bytes=MAX_BYTES, recovery_configur
     return ClawStore
 
 
+def _delivery_evidence(value, request_id):
+    """Interpret the existing original-ID projection without exposing new data."""
+    if (not isinstance(value, dict) or value.get('ok', True) is not True
+            or value.get('request_id') != request_id):
+        raise ValueError('claw_original_receipt_required')
+    status = value.get('status')
+    observation = value.get('send_observation')
+    completed = observation.get('completed_at') if isinstance(observation, dict) else None
+    terminal = status in ('accepted', 'rejected', 'unknown', 'waiting_auth')
+    recorded = (terminal and isinstance(observation, dict)
+                and observation.get('request_id') == request_id
+                and observation.get('outcome') == status
+                and (type(completed) is int or (type(completed) is float and math.isfinite(completed)))
+                and completed >= 0)
+    # Upload completion precedes the transition to enqueued. Neither state
+    # proves that the sender ran, even when the outbox has a client ID.
+    upload = value.get('upload_state')
+    if upload in ('uploaded', 'enqueued'):
+        effect = 'upload_recorded'
+    elif upload is None:
+        effect = 'not_observed'
+    else:
+        effect = 'unknown'
+    uncertain = (value.get('outcome_unknown') is not False or effect == 'unknown'
+                 or status == 'unknown' or (not recorded and status not in ('pending', 'not_enqueued')))
+    return {'transport_outcome': status if recorded else 'not_observed',
+            'delivery_verified': False, 'upload_effect': effect,
+            'outcome_unknown': uncertain, 'automatic_retry': False,
+            'reconcile_with_original_request_id': uncertain or not recorded}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('config', 'task-id', 'call-id'):
@@ -225,6 +257,9 @@ def main(argv=None):
         command = commands.add_parser(name)
         if name in ('send-status', 'send-text', 'send-media', 'recover-context'):
             command.add_argument('--request-id', required=True)
+        if name == 'send-status':
+            command.add_argument('--evidence', action='store_true',
+                                 help='separate recorded transport outcome from proven delivery')
         if name == 'history':
             command.add_argument('--source', choices=('events', 'inbox', 'outbox'), default='events')
             command.add_argument('--after', type=int, default=0); command.add_argument('--limit', type=int, default=50)
@@ -253,6 +288,13 @@ def main(argv=None):
         from .worker import Client
         result = Client(config).request('/v1/agent/action', {'task_id': args.task_id, 'epoch': args.epoch,
             'call_id': args.call_id, 'action': 'entrance_claw', 'arguments': {'command': args.command, 'arguments': value}})
+        if args.command == 'send-status' and args.evidence:
+            # CLI-only annotation: the authority request, receipt and cache are unchanged.
+            result = dict(result, delivery_evidence=_delivery_evidence(result, args.request_id))
+            observation = result.get('send_observation')
+            if observation is not None and (not isinstance(observation, dict)
+                                            or observation.get('request_id') != args.request_id):
+                result['send_observation'] = None
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except Exception:

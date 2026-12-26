@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from assistant_mesh.ingress import Ingress
 from assistant_mesh.ingress_results import IngressResults
@@ -30,6 +31,10 @@ RESOURCE = 'https://mesh.example.test/mcp'
 EXPECTED_HTTP_TOOLS = {
     'mesh_submit_task', 'mesh_task_status', 'mesh_approved_result',
     'mesh_connect', 'mesh_discover', 'mesh_node_update', 'mesh_work_pull', 'mesh_work_report',
+}
+EXPECTED_CONVERSATION_TOOLS = EXPECTED_HTTP_TOOLS | {
+    'mesh_conversation_open', 'mesh_conversation_receive', 'mesh_conversation_reply',
+    'mesh_conversation_receipt', 'mesh_conversation_sync',
 }
 
 
@@ -153,12 +158,28 @@ class PolicyAndBusinessTests(unittest.TestCase):
             self.assertEqual(0, db.execute('SELECT COUNT(*) FROM tasks').fetchone()[0])
 
     def test_only_owner_approved_publication_not_raw_results_is_returned(self):
-        receipt = self.call('submit', {'request_id': 'request-one', 'input': 'new task'})
+        original = {'request_id': 'request-one'}
+        receipt = self.call('submit', dict(original, input='new task'))
+        self.assertNotIn('follow_up', receipt)
+        waiting = self.call('status', original, token(scopes=['tasks:read']))
+        self.assertEqual(dict(original, state='status_only', next_read='mesh_task_status',
+                              approved_publication_checked=False), waiting['follow_up'])
         self.store.heartbeat('fixture-worker', ['leader'])
         task = self.store.claim('fixture-worker')
         self.store.update_task(task['id'], 'fixture-worker', task['epoch'],
                                {'side_effect_started': False}, 'PRIVATE_RAW_NATIVE_RESULT', 'completed')
-        self.assertFalse(self.call('result', {'request_id': 'request-one'})['ok'])
+        completed = self.call('status', original, token(scopes=['tasks:read']))
+        self.assertEqual(dict(original, state='task_result_recorded', next_read='mesh_approved_result',
+                              approved_publication_checked=False), completed['follow_up'])
+        self.assertFalse(completed['data']['execution_verified'])
+        self.assertFalse(completed['retry_with_new_id'])
+        self.assertNotIn('PRIVATE_RAW', json.dumps(completed))
+        for rejected in (self.call('status', original, token(subject='subject-other')),
+                         self.call('status', original, token(scopes=['tasks:submit']))):
+            self.assertFalse(rejected['ok'])
+            self.assertNotIn('follow_up', rejected)
+            self.assertNotIn(original['request_id'], json.dumps(rejected))
+        self.assertFalse(self.call('result', original)['ok'])
         self.results.publish({'role': 'operator'}, {
             'publication_id': 'owner-review-one', 'source': 'chatgpt-chat', 'subject': 'owner-main-chat',
             'request_id': 'request-one', 'task_id': receipt['data']['task_id'], 'task_epoch': task['epoch'],
@@ -166,8 +187,63 @@ class PolicyAndBusinessTests(unittest.TestCase):
             'result': {'summary': 'Owner approved public summary', 'artifacts': []}})
         approved = self.call('result', {'request_id': 'request-one'})
         self.assertTrue(approved['ok'])
+        self.assertNotIn('follow_up', approved)
         self.assertNotIn('PRIVATE_RAW', json.dumps(approved))
         self.assertFalse(approved['data']['execution_verified'])
+        self.assertFalse(approved['data']['artifact_content_verified'])
+        self.assertEqual(completed, self.call('status', original))
+        with mock.patch.object(self.verifier, 'clock', side_effect=[1, 5]):
+            expired = self.call('result', original, token(expires_at=5))
+        self.assertEqual('rejected', expired['outcome'])
+        self.assertNotIn('data', expired)
+        self.assertNotIn('Owner approved', json.dumps(expired))
+
+    def test_status_hints_never_make_an_extra_request_or_suggest_publication_for_missing_results(self):
+        original = {'request_id': 'read-once'}
+        task = self.call('submit', dict(original, input='new task'))['data']['task_id']
+        for status, result, state, next_read in (
+                ('completed', None, 'completed_without_task_result', None),
+                ('failed', 'PRIVATE_FAILURE', 'failed', None),
+                ('future_state', 'PRIVATE_RESULT', 'status_only', 'mesh_task_status')):
+            with self.subTest(status=status):
+                with self.store.transaction() as db:
+                    db.execute('UPDATE tasks SET status=?,result=? WHERE id=?', (status, result, task))
+                with mock.patch.object(self.backend, 'request', wraps=self.backend.request) as request:
+                    response = self.call('status', original)
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[1:], ('status', original))
+                self.assertEqual(dict(original, state=state, next_read=next_read,
+                                      approved_publication_checked=False), response['follow_up'])
+                self.assertNotIn('PRIVATE_', json.dumps(response))
+
+    def test_status_rejects_late_or_untrusted_replies_without_hint_or_retry(self):
+        original = {'request_id': 'read-once'}
+        self.call('submit', dict(original, input='new task'))
+        receipt = self.call('status', original)['data']
+        for change in (dict(receipt, request_id='other-request'), dict(receipt, extra='PRIVATE_RESULT')):
+            with mock.patch.object(self.backend, 'request', return_value=change) as request:
+                failed = self.call('status', original)
+            request.assert_called_once()
+            self.assertEqual(failed['outcome'], 'unknown')
+            self.assertFalse(failed['retry_with_new_id'])
+            self.assertNotIn('follow_up', failed)
+            self.assertNotIn('data', failed)
+            self.assertNotIn('PRIVATE_', json.dumps(failed))
+        def drift(principal, action, arguments):
+            arguments['request_id'] = 'other-request'
+            return dict(receipt, request_id='other-request')
+        with mock.patch.object(self.backend, 'request', side_effect=drift) as request:
+            self.assertEqual(self.call('status', original)['outcome'], 'unknown')
+            request.assert_called_once()
+        error = dict(schema=1, ok=False, error='no_visible_result', retry_with_new_id=False)
+        with mock.patch('assistant_mesh.mcp_http.native.project_response', return_value=error):
+            self.assertEqual(error, self.call('status', original))
+        with mock.patch.object(self.verifier, 'clock', side_effect=[1, 5]):
+            expired = self.call('status', original, token(expires_at=5))
+        self.assertEqual(expired['outcome'], 'rejected')
+        self.assertNotIn('data', expired)
+        self.assertNotIn('follow_up', expired)
+        self.assertNotIn(original['request_id'], json.dumps(expired))
 
     def test_bad_or_lost_authority_reply_never_retries_or_echoes_secrets(self):
         calls = []
@@ -293,6 +369,8 @@ class ActualSDKHTTPTests(unittest.TestCase):
         status = self.http(payload=self.rpc('tools/call', {'name': 'mesh_task_status',
             'arguments': {'request_id': args['request_id']}}))[2]['result']['structuredContent']
         self.assertEqual(receipt['task_id'], status['data']['task_id'])
+        self.assertEqual(status['follow_up'], {'request_id': args['request_id'],
+            'state': 'status_only', 'next_read': 'mesh_task_status', 'approved_publication_checked': False})
         self.assertFalse(self.http(payload=self.rpc('tools/call', {'name': 'mesh_submit_task', 'arguments': args}))[2]
                          ['result']['structuredContent']['data']['task_created'])
         self.store.heartbeat('fixture-worker', ['leader'])

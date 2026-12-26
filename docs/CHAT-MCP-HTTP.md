@@ -2,10 +2,12 @@
 
 普通 Chat 的直接办理、交接前实况与原会话回传遵循 [统一入口规则](ENTRANCE-AGENTS.md)。
 
-此片是现代 MCP resource-server 侧车，不是另一个 Leader。只暴露既有
-`mesh_submit_task`、`mesh_task_status`、`mesh_approved_result` 三个工具；
-原 [stdio 入口](../assistant_mesh/mcp_entrypoint.py)、核心 Store/Worker、
-原生 Shell/文件/网络/MCP 和旧来源身份均未更改。
+这个 MCP resource-server 侧车注册三项任务工具
+`mesh_submit_task`、`mesh_task_status`、`mesh_approved_result`，以及五项
+[会话节点工具](../assistant_mesh/session_node_mcp.py)。节点状态依赖已配置的
+服务。受信宿主接入 `ConversationService` 后，另有五项
+[双向会话工具](REMOTE-CONVERSATION-PLUGIN.md#small-authenticated-surface)。
+下文介绍三项任务工具，不改变原 [stdio 入口](../assistant_mesh/mcp_entrypoint.py)。
 
 源码见 [mcp_http.py](../assistant_mesh/mcp_http.py)、
 [认证适配](../assistant_mesh/mcp_http_auth.py) 和
@@ -62,7 +64,7 @@ iss/aud/exp/sub/client_id 或 azp。token 自带的 URL/role/owner 字段不
 决定路由。JWT 不保证即时 IdP 撤销：应使用短 TTL/撤销映射，或接现有
 introspection verifier；不能声称无条件即时撤销或完整 OAuth 生命周期。
 
-公开三个工具都有 top-level `securitySchemes` 和 `_meta` 兼容镜像。
+这些工具都有 top-level `securitySchemes` 和 `_meta` 兼容镜像。
 owner 已允许写入但当前 access token 仅 read 时，写工具返回
 `_meta["mcp/www_authenticate"]`，包含 resource metadata、scope 和标准
 error/description，以提示 OAuth 重新同意。它不会替 owner 批准新权限。
@@ -84,6 +86,14 @@ token 不被转发到后端；不能用全 operator token 或 path 名当角色�
 | `mesh_submit_task` | `/v1/ingress/tasks` | 原 request/task 接受回执 |
 | `mesh_task_status` | `/v1/ingress/task/status` | 自身来源的有界状态元数据 |
 | `mesh_approved_result` | `/v1/ingress/task/result` | 独立 owner 发布的 summary/public references |
+
+成功的 `mesh_task_status` 在 `data` 之外返回 `follow_up`，只提示可选的下一次
+只读查询。它沿用原 `request_id`，不会自动调用工具。任务仍在处理中时可查原
+状态。任务完成且保存了结果时，`state=task_result_recorded`，可通过
+`mesh_approved_result` 单独核对发布许可。状态读取本身始终标明
+`approved_publication_checked=false`，不能据此转述原生结果或认定工件内容
+已获验证。任务失败或完成后没有结果时，`next_read` 为空。拒绝或未知响应
+不包含此提示。
 
 原 request ID 和内容依靠 Ingress 持久一次绑定；HTTP/MCP session/模型
 变化不会改变它。掉网或不可信回执只记 unknown，不自动 retry、更换 ID
