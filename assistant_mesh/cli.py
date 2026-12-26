@@ -453,7 +453,7 @@ def main():
     parser.add_argument('command', choices=['serve', 'worker', 'recovery', 'status', 'task-status', 'task-pause', 'task-create', 'notify-status', 'submit', 'notify', 'doctor', 'probe-codex',
                                           'notify-phone', 'notify-phone-status',
                                           'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph', 'node',
-                                          'mesh-hello', 'mesh-links', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export', 'provider', 'tool-release', 'network-inventory',
+                                          'mesh-hello', 'mesh-links', 'mesh-rescue', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export', 'provider', 'tool-release', 'network-inventory',
                                           'capability-call', 'capability-status', 'capability-result'])
     parser.add_argument('--text')
     parser.add_argument('--request-id')
@@ -536,7 +536,7 @@ def main():
         from .recovery import run
         return run(config)
     if args.command in ('status', 'task-status', 'notify-status', 'submit', 'notify', 'notify-phone', 'notify-phone-status', 'resources', 'resource', 'allocation', 'routing', 'route-decisions', 'ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish', 'capability-events', 'resource-graph',
-                        'mesh-hello', 'mesh-links', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export'):
+                        'mesh-hello', 'mesh-links', 'mesh-rescue', 'mesh-local', 'mesh-queue', 'mesh-task', 'mesh-delegate', 'mesh-capabilities', 'mesh-capability-export'):
         from .worker import Client
         client = Client(config)
         if args.command in ('ingress-submit', 'ingress-status', 'ingress-result', 'ingress-publish'):
@@ -566,6 +566,18 @@ def main():
                 parser.error(str(exc))
             payload.update(task_id=args.task_id, epoch=args.epoch)
             value = client.request('/v1/routing/action', payload)
+        elif args.command == 'mesh-rescue':
+            if (not args.action or (args.task_id is None) != (args.epoch is None)
+                    or args.principal or args.request_id or args.text or args.id):
+                parser.error('mesh-rescue requires action and optional paired task-id/epoch')
+            try:
+                payload = resource_payload(args.payload_file, args.action)
+            except ValueError as exc:
+                parser.error(str(exc))
+            payload.setdefault('arguments', {})
+            if args.task_id is not None:
+                payload.update(task_id=args.task_id, epoch=args.epoch)
+            value = client.request('/v1/mesh/rescue', payload)
         elif args.command in ('mesh-hello', 'mesh-links'):
             value = client.request('/v1/mesh/' + args.command[5:])
         elif args.command in ('mesh-capabilities', 'mesh-capability-export'):

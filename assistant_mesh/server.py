@@ -75,6 +75,14 @@ class API:
         self.store = Store(config['database'],
                            notification_policy=config.get('notification_policy'),
                            node_id=config.get('node_id'))
+        self.rescue = None
+        if 'rescue' in config:
+            from .rescue_members import RescueMembers
+            rescue = config['rescue']
+            if (not isinstance(rescue, dict) or set(rescue) != {'mesh_id', 'owner_binding'}
+                    or not config.get('node_id')):
+                raise ValueError('invalid_rescue_config')
+            self.rescue = RescueMembers(self.store, authority_id=config['node_id'], **rescue)
         self.ingress = Ingress(self.store, config['node_id'], ingress_config) if ingress_config is not None else None
         self.ingress_results = IngressResults(self.store, config['node_id'], ingress_config) if ingress_config is not None else None
         self.session_nodes = None
@@ -337,6 +345,13 @@ class API:
     def mesh_dispatch(self, method, path, query, payload, peer, member):
         role, node = peer.get('role'), peer.get('node')
         grants = peer.get('capabilities', [])
+        if path == '/v1/mesh/rescue':
+            if self.rescue is None or method != 'POST' or query:
+                raise PermissionError('rescue_not_enabled')
+            if (not isinstance(payload, dict) or set(payload) not in
+                    ({'action', 'arguments'}, {'action', 'arguments', 'task_id', 'epoch'})):
+                raise ValueError('invalid_rescue_command')
+            return self.rescue.dispatch(peer=peer, **payload)
         if path == '/v1/mesh/device-query':
             if method != 'POST' or query:
                 raise PermissionError('device_query_original_route_required')
