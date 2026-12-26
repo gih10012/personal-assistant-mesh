@@ -19,8 +19,8 @@
 | 1226-C · PAM-002/003 | Cloud Codex · 网络 | Mesh · `49d8f31` · `cloud/multipath-recovery` | 12-26 14:07 / 12-26 18:53 | 已推送回读 · 树 C | 多条认证路径独立验证，断链切换、两小时探测与原身份恢复 `c533a02` 10 项通过，含原 RPC、并发退避及撤权。 | D 复用路径选择及回执证明，真机留待后验。 |
 | 1226-D · PAM-004d | Cloud Codex · 协调 | Mesh · `49d8f31` · `cloud/operation-continuity` | 12-26 14:07 / 12-26 18:54 | 开发中 · 树 D | 受管执行与设备查询跨路径按原操作对账，撤权后不再执行 B 依赖 `b610b19`。 `a5cb0fd` 仅汇合 B 与 C 依赖，待实现。 | 接已验证路径到实际设备查询与受限执行。 |
 | 1226-E1 · PAM-005/009 | Cloud Codex · 服务端 | Mesh · `49d8f31` · `cloud/phone-chat-feed-recovery` | 12-26 14:07 / 12-26 18:53 | 开发中 · 树 E1 | 对话增量、回执同会话过滤及大响应分页，续读不漏不重 | 隔离复现跨会话回执、超大页面及原游标恢复。 |
-| 1226-E2 · PAM-005/009 | Cloud Codex · 鸿蒙 | Mesh · `49d8f31` · `cloud/harmony-chat-offline-recovery` | 12-26 14:07 / 12-26 14:07 | 开发中 · 树 E2 | 鸿蒙离线队列及存储错误恢复，保留原消息与草稿 | 定向实现和隔离回归；未部署 |
-| 1226-F · PAM-005/006 | Cloud Codex · 双端 | Mesh · `49d8f31` · `cloud/harmony-device-continuity` | 12-26 14:07 / 12-26 14:14 | 已建树 F | 双端同任务、审批、焦点路由与近缘证据接续，保留独立身份 | 待 E1 与 E2 描述边界，接原审批及近缘。 |
+| 1226-E2 · PAM-005/009 | Cloud Codex · 鸿蒙 | Mesh · `49d8f31` · `cloud/harmony-chat-offline-recovery` | 12-26 14:07 / 12-26 18:56 | 已推送回读 · 树 E2 | 鸿蒙离线队列及存储错误恢复，保留原消息与草稿 `8dc1c67` 11 项 Node 隔离用例通过，存储、草稿、附件、原回执及迟到响应。 | F 复用；SDK 编译与真机验收待后续。 |
+| 1226-F · PAM-005/006 | Cloud Codex · 双端 | Mesh · `49d8f31` · `cloud/harmony-device-continuity` | 12-26 14:07 / 12-26 18:56 | 开发中 · 树 F | 双端同任务、审批、焦点路由与近缘证据接续，保留独立身份 引入客户端依赖 `8dc1c67`。 | 核对同会话多端接续、审批和焦点路由，未接真机。 |
 | 1226-G · PAM-005 | Cloud Codex · 维护 | Mesh · `49d8f31` · `cloud/harmony-maintenance-recovery` | 12-26 14:07 / 12-26 14:14 | 已建树 G | 复用 b7a248d5 增量，调度恢复不重建登记，核对已有原型边界 | 复用原调度增量，核实原型入口。 |
 | 1226-I · PAM-006/009 | Cloud Codex · 回执 | Mesh · `49d8f31` · `cloud/chat-origin-followup` | 12-26 14:07 / 12-26 14:14 | 已建树 I | 对照 f175913d 与 f5ff84e3，原请求只读查询与传输证据分离 | 核对未并增量和真实消费者。 |
 | 1226-J · PAM-005/004d/009 | Cloud Codex · 协调 | Mesh · `49d8f31` · `cloud/rescue-harmony-integration` | 12-26 14:07 / 12-26 14:14 | 已建树 J | 集成各路源码和脱敏说明，跨模块隔离验证，不合主干、不部署 | 串行引入已验证分支，补跨端用例和接手记录。 |
