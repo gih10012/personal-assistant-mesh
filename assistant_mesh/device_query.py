@@ -141,3 +141,45 @@ def near_query_handler(identity, path):
             raise
 
     return query
+
+
+def transmit_query(request, link, endpoint, *, timeout=15):
+    """One authenticated exchange through an owner-installed binding. No retries."""
+    from .worker import Client
+    if link not in ('near', 'control'):
+        raise ValueError('device_query_link_not_configured')
+    source, peer = request['source_node_id'], request['target_node_id']
+    operation_id, query = request['operation_id'], request['query']
+    status_only = request['status_only']
+    if link == 'control':
+        if not isinstance(endpoint, str) or not Path(endpoint).is_absolute():
+            raise ValueError('device_query_requires_absolute_client_config')
+        output = Client(private_json(endpoint)).request(ROUTE, request, timeout=timeout)
+    else:
+        from .near_link import DEFAULT_PORT, NearIdentity, exchange
+        if (not isinstance(endpoint, dict) or not {'config', 'address'} <= set(endpoint)
+                or set(endpoint) - {'config', 'address', 'port'}
+                or not isinstance(endpoint['config'], str) or not Path(endpoint['config']).is_absolute()
+                or not isinstance(endpoint['address'], str)):
+            raise ValueError('invalid_near_device_query_binding')
+        identity = NearIdentity.load(endpoint['config'])
+        if identity.node_id != source:
+            raise ValueError('device_query_near_source_mismatch')
+        receipt = asyncio.run(exchange(
+            identity, endpoint['address'], peer, port=endpoint.get('port', DEFAULT_PORT),
+            request_id=operation_id, device_query=query, status_only=status_only,
+        ))
+        output = (receipt['result'] if receipt['status'] == 'device_query'
+                  else query_receipt(request, 'unhandled'))
+    state, sample = output['state'], output['sample']
+    if (state not in ('finished', 'missing', 'unknown', 'unhandled', 'rejected')
+            or output != query_receipt(request, state, sample)
+            or (state == 'finished' and (
+                not isinstance(sample, dict) or sample.get('format') != FORMAT
+                or sample.get('node_id') != peer or sample.get('query') != query
+                or not isinstance(sample.get('value'), dict)
+                or type(sample.get('sampled_at')) not in (int, float)
+                or not 0 <= sample['sampled_at'] <= 2**53 - 1))
+            or (state != 'finished' and sample is not None)):
+        raise ValueError('device_query_original_target_unconfirmed')
+    return output

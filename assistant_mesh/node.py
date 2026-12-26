@@ -202,6 +202,14 @@ class Node:
         self.worker_legacy_unknown = False
         self._initialize_worker_observer()
         self.stop_event, self.server_ready = threading.Event(), threading.Event()
+        self.rescue_thread = None
+        if self.server_config.get('rescue') and self.server_config.get('rescue_routes'):
+            from .rescue_members import RescueMembers
+            from .rescue_operations import RescueOperations
+            members = RescueMembers(self.store, authority_id=self.node_id, **self.server_config['rescue'])
+            calls = RescueOperations(self.network, members, self.server_config['rescue_routes'])
+            self.rescue_thread = threading.Thread(target=calls.supervise, args=(self.stop_event,),
+                                                  name='rescue-path-observation', daemon=True)
         self.server, self.server_thread, self.worker, self.worker_thread = None, None, None, None
         self.server_error, self.runtime_config_path = None, None
         self.lock_file = None
@@ -731,6 +739,8 @@ class Node:
         self._ensure_worker()
         self._start_notification_relay()
         self._start_federation_sync()
+        if self.rescue_thread:
+            self.rescue_thread.start()
 
     def step(self):
         if not self.started or self.stop_event.is_set():
@@ -874,6 +884,8 @@ class Node:
 
     def stop(self):
         self.stop_event.set()
+        if self.rescue_thread and self.rescue_thread.is_alive() and self.rescue_thread is not threading.current_thread():
+            self.rescue_thread.join(timeout=6)
         if self.federation_thread and self.federation_thread is not threading.current_thread():
             self.federation_thread.join(timeout=5)
         if self.notification_thread and self.notification_thread is not threading.current_thread():
