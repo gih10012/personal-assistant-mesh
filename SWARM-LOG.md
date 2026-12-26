@@ -17,8 +17,8 @@
 | 1226-A · PAM-005 | Cloud Codex · 发现 | Mesh · `49d8f31` · `cloud/rescue-enrollment` | 12-26 14:07 / 12-26 14:07 | 开发中 · 树 A | 受限设备发现、复用原身份、明确决定后登记轻量成员与已验证能力 | 定向实现和隔离回归；未部署 |
 | 1226-B · PAM-005 | Cloud Codex · 协调 | Mesh · `49d8f31` · `cloud/member-lifecycle` | 12-26 14:07 / 12-26 14:13 | 已推送回读 · 树 B | 临时成员持久化、暂停排空、退网撤权、原身份转正，保留回执 `b610b19` 65 项通过，含隔离 CLI/API、到期、任期与撤销。 | 待合入集成候选，未合主干、未部署 |
 | 1226-C · PAM-002/003 | Cloud Codex · 网络 | Mesh · `49d8f31` · `cloud/multipath-recovery` | 12-26 14:07 / 12-26 14:07 | 开发中 · 树 C | 多条认证路径独立验证，断链切换、两小时探测与原身份恢复 | 定向实现和隔离回归；未部署 |
-| 1226-D · PAM-004d | Cloud Codex · 协调 | Mesh · `49d8f31` · `cloud/operation-continuity` | 12-26 14:07 / 12-26 14:13 | 待建树 | 受管执行与设备查询跨路径按原操作对账，撤权后不再执行 B 依赖 `b610b19`。 | 在原基线引入已回读 B，接 C 路径校验；不改变既有授权。 |
-| 1226-E1 · PAM-005/009 | Cloud Codex · 服务端 | Mesh · `49d8f31` · `cloud/phone-chat-feed-recovery` | 12-26 14:07 / 12-26 14:07 | 预登记 | 对话增量、回执同会话过滤及大响应分页，续读不漏不重 | 回读后分批建树，云端隔离验证 |
+| 1226-D · PAM-004d | Cloud Codex · 协调 | Mesh · `49d8f31` · `cloud/operation-continuity` | 12-26 14:07 / 12-26 14:13 | 开发中 · 树 D | 受管执行与设备查询跨路径按原操作对账，撤权后不再执行 B 依赖 `b610b19`。 | 接 B 成员权限和 C 路径，复用 mesh_executions，核原 ID。 |
+| 1226-E1 · PAM-005/009 | Cloud Codex · 服务端 | Mesh · `49d8f31` · `cloud/phone-chat-feed-recovery` | 12-26 14:07 / 12-26 14:13 | 已建树 E1 | 对话增量、回执同会话过滤及大响应分页，续读不漏不重 | 等待服务端执行位，合成双会话回执及长消息复现。 |
 | 1226-E2 · PAM-005/009 | Cloud Codex · 鸿蒙 | Mesh · `49d8f31` · `cloud/harmony-chat-offline-recovery` | 12-26 14:07 / 12-26 14:07 | 开发中 · 树 E2 | 鸿蒙离线队列及存储错误恢复，保留原消息与草稿 | 定向实现和隔离回归；未部署 |
 | 1226-F · PAM-005/006 | Cloud Codex · 双端 | Mesh · `49d8f31` · `cloud/harmony-device-continuity` | 12-26 14:07 / 12-26 14:07 | 预登记 | 双端同任务、审批、焦点路由与近缘证据接续，保留独立身份 | 回读后分批建树，云端隔离验证 |
 | 1226-G · PAM-005 | Cloud Codex · 维护 | Mesh · `49d8f31` · `cloud/harmony-maintenance-recovery` | 12-26 14:07 / 12-26 14:07 | 预登记 | 复用 b7a248d5 增量，调度恢复不重建登记，核对已有原型边界 | 回读后分批建树，云端隔离验证 |
