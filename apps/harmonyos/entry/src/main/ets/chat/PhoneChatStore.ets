@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { CHAT_MAX_FILE_BYTES, ChatAttachment, ChatJournal, freshChatJournal } from './ChatState';
+import { CHAT_MAX_FILE_BYTES, CHAT_MAX_FILES, ChatAttachment, ChatJournal, freshChatJournal } from './ChatState';
 
 const JOURNAL_LIMIT: number = 32 * 1024 * 1024;
 
@@ -49,6 +49,14 @@ export class PhoneChatStore {
           !Number.isSafeInteger(journal.cursor) || !Array.isArray(journal.approvals) ||
           typeof journal.session_id !== 'string' || typeof journal.branch_id !== 'string') {
         throw new Error('chat_journal_binding');
+      }
+      const draft = journal.draft;
+      if (draft !== undefined && (typeof draft.text !== 'string' || !Array.isArray(draft.attachments) ||
+          draft.attachments.length > CHAT_MAX_FILES || draft.attachments.some((item: ChatAttachment): boolean =>
+            !chatId(item.attachment_id) || !item.attachment_id.startsWith('phone-file-') ||
+            typeof item.name !== 'string' || typeof item.mime !== 'string' ||
+            !Number.isSafeInteger(item.bytes) || item.bytes <= 0 || item.bytes > CHAT_MAX_FILE_BYTES))) {
+        throw new Error('chat_journal_draft');
       }
       return journal;
     } finally { fileIo.closeSync(source); }
@@ -173,9 +181,12 @@ export class PhoneChatStore {
         this.writeFile(file.fd, bytes);
         fileIo.fsyncSync(file.fd);
       } finally { fileIo.closeSync(file); }
+      // A successful rename is the commit point. A later cleanup failure must
+      // never tell the composer to enqueue a second copy under a different ID.
       fileIo.renameSync(temporary, destination);
-    } finally {
-      if (fileIo.accessSync(temporary)) { fileIo.unlinkSync(temporary); }
+    } catch (error) {
+      try { if (fileIo.accessSync(temporary)) { fileIo.unlinkSync(temporary); } } catch (_) {}
+      throw error as Error;
     }
   }
 }

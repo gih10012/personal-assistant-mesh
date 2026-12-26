@@ -25,11 +25,14 @@ export interface ChatEvent {
   attachments: ChatAttachment[];
 }
 
-export interface ChatPending {
-  event_id: string;
-  created_at_ms: number;
+export interface ChatDraft {
   text: string;
   attachments: ChatAttachment[];
+}
+
+export interface ChatPending extends ChatDraft {
+  event_id: string;
+  created_at_ms: number;
   branch_id?: string;
   accepted?: boolean;
 }
@@ -53,6 +56,7 @@ export interface ChatJournal {
   cursor: number;
   events: ChatEvent[];
   queue: ChatPending[];
+  draft?: ChatDraft;
   branch_id: string;
   approvals: ChatApproval[];
 }
@@ -80,6 +84,42 @@ export interface ChatView {
   reachable: boolean;
 }
 
+export function chatProblem(message: string): string {
+  switch (message) {
+    case 'chat_journal_full': return 'storage_full';
+    case 'chat_journal_size': return 'storage_size';
+    case 'chat_journal_write': return 'storage_write';
+    case 'chat_outbox_storage': return 'storage_outbox';
+    case 'chat_attachment_read': return 'storage_attachment';
+    case 'chat_original_session_required':
+    case 'chat_original_credential_required':
+    case 'chat_original_route_changed':
+    case 'chat_original_receipt_changed': return 'session';
+    case 'chat_network_unavailable':
+    case 'chat_request_timeout': return 'offline';
+    default: return 'sync';
+  }
+}
+
+export function chatStatusLabel(view: ChatView): string {
+  switch (view.problem) {
+    case 'storage_read': return '无法读取本机聊天记录，已保留原文件';
+    case 'storage_size': return '本机聊天记录大小异常，已保留原文件';
+    case 'storage_full': return '本机聊天记录已达容量上限，无法保存';
+    case 'storage_write': return '无法写入聊天记录，请检查本机存储';
+    case 'storage_outbox': return '无法读写本机发件箱，原消息已保留';
+    case 'storage_attachment': return '无法读取本机附件，原消息已保留';
+    case 'session': return '请核对原设备身份、会话与授权';
+    case 'sync': return '同步未完成，稍后按原记录重试';
+    case 'offline': return '离线 · 已入队的消息保存在本机';
+  }
+  if (view.mode === 'unconfigured') { return '在设置中导入设备配置后连接'; }
+  if (view.mode === 'paused') { return '已暂停'; }
+  if (view.mode === 'connecting' || !view.reachable) { return '正在连接 AMITA'; }
+  if (view.mode === 'independent') { return '独立对话 · 恢复连接后同步'; }
+  return '已连接 · 与 Claw 共用对话';
+}
+
 // Display only the authority's known receipt states, never arbitrary wire text.
 export function chatReceiptLabel(state: string): string {
   switch (state) {
@@ -105,6 +145,8 @@ export function chatReceiptLabel(state: string): string {
     case 'failed': return '处理失败';
     case 'cancelled': return '已取消';
     case 'sent': return '已发送';
+    case 'awaiting_receipt': return '待核对原回执';
+    case 'accepted': return '已接收，待同步';
     default: return '';
   }
 }
@@ -122,7 +164,7 @@ function eventRow(event: ChatEvent): ChatRow {
     attachments: event.attachments, source: event.kind, sending: event.kind === 'delta', progress: '' };
 }
 
-export function chatRows(journal: ChatJournal): ChatRow[] {
+export function chatRows(journal: ChatJournal, uncertain?: Set<string>): ChatRow[] {
   const rows: ChatRow[] = [];
   const partials: Map<string, ChatRow> = new Map();
   const originalEvents: Set<string> = new Set();
@@ -144,9 +186,11 @@ export function chatRows(journal: ChatJournal): ChatRow[] {
   }
   for (const pending of journal.queue) {
     if (!originalEvents.has(pending.event_id)) {
+      const progress = pending.accepted === true ? 'accepted' :
+        uncertain?.has(pending.event_id) === true ? 'awaiting_receipt' : '';
       rows.push({ event_id: pending.event_id, role: 'user', text: pending.text,
         created_at_ms: pending.created_at_ms, attachments: pending.attachments, source: 'local',
-        sending: pending.accepted !== true, progress: pending.accepted === true ? 'sent' : '' });
+        sending: progress === '', progress: progress });
     }
   }
   for (const row of rows) {

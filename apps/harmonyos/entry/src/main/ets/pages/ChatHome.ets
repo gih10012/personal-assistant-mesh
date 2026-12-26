@@ -1,5 +1,5 @@
 import { CHAT_MAX_FILES, CHAT_MAX_TEXT_BYTES, ChatApproval, ChatAttachment, ChatRow, ChatView,
-  chatReceiptLabel, initialChatView } from '../chat/ChatState';
+  chatReceiptLabel, chatStatusLabel, initialChatView } from '../chat/ChatState';
 
 const INK: string = '#172923';
 const SECONDARY: string = '#536760';
@@ -44,15 +44,6 @@ export struct ChatHome {
     }, 60);
   }
 
-  private statusLabel(): string {
-    if (this.view.mode === 'unconfigured') { return '在设置中导入设备配置后连接'; }
-    if (this.view.mode === 'paused') { return '已暂停'; }
-    if (this.view.mode === 'connecting') { return '正在连接 AMITA'; }
-    if (!this.view.reachable) { return '离线 · 消息保存在本机'; }
-    if (this.view.mode === 'independent') { return '独立对话 · 恢复连接后同步'; }
-    return '已连接 · 与 Claw 共用对话';
-  }
-
   private fileSize(bytes: number): string {
     return bytes < 1024 ? bytes + ' B' : bytes < 1024 * 1024 ?
       (bytes / 1024).toFixed(1) + ' KB' : (bytes / (1024 * 1024)).toFixed(1) + ' MB';
@@ -71,7 +62,7 @@ export struct ChatHome {
     Row({ space: 12 }) {
       Column({ space: 3 }) {
         Text('AMITA').fontSize(26).fontWeight(FontWeight.Bold).fontColor(INK)
-        Text(this.statusLabel()).fontSize(12).fontColor(SECONDARY).maxLines(2)
+        Text(chatStatusLabel(this.view)).fontSize(12).fontColor(SECONDARY).maxLines(2)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       Button('设置').fontSize(14).height(40).fontColor(ACCENT).backgroundColor('#E5EEE7')
         .onClick((): void => { this.onSettings(); })
@@ -123,12 +114,13 @@ export struct ChatHome {
   @Builder
   private composer() {
     Column({ space: 8 }) {
-      if (this.view.queued > 0 || this.notice !== '') {
+      if (this.view.queued > 0 || this.notice !== '' || this.view.problem !== '') {
         Row({ space: 8 }) {
-          Text(this.notice !== '' ? this.notice : this.view.queued + ' 条消息待发送')
+          Text(this.notice !== '' ? this.notice : this.view.queued > 0 ? this.view.queued + ' 条消息已存本机' : '')
             .fontSize(12).fontColor(SECONDARY).layoutWeight(1)
-          if (this.view.queued > 0 && !this.view.reachable) {
-            Button('重连').fontSize(12).height(31).fontColor(ACCENT).backgroundColor('#E5EEE7')
+          if (this.view.problem !== '' || (this.view.queued > 0 && !this.view.reachable)) {
+            Button(this.ready ? '重试同步' : '重试读取').enabled(this.foreground)
+              .fontSize(12).height(31).fontColor(ACCENT).backgroundColor('#E5EEE7')
               .onClick((): void => { this.onRetry(); })
           }
         }.width('100%')
@@ -151,11 +143,12 @@ export struct ChatHome {
           .enabled(this.ready && this.foreground && !this.picking && this.attachments.length < CHAT_MAX_FILES)
           .onClick((): void => { this.onPick(); })
         TextArea({ text: this.draft, placeholder: '发消息给 AMITA' }).layoutWeight(1)
+          .enabled(this.ready)
           .fontSize(15).fontColor(INK).placeholderColor(SECONDARY).backgroundColor('#F0F5EF')
           .constraintSize({ minHeight: 43, maxHeight: 115 }).borderRadius(18).maxLength(CHAT_MAX_TEXT_BYTES)
           .onChange((value: string): void => { this.onDraft(value); })
         Button('发送').fontSize(14).backgroundColor(ACCENT).height(42)
-          .enabled(this.ready && this.foreground && (this.draft.trim().length > 0 || this.attachments.length > 0))
+          .enabled(this.ready && this.foreground && !this.picking && (this.draft.trim().length > 0 || this.attachments.length > 0))
           .onClick((): void => {
             this.following = true;
             this.onSend();
