@@ -85,9 +85,16 @@ export class MeshContinuation {
     return true;
   }
 
-  static take(meshId: string): ContinuationPosition | null {
+  static cancelPending(): void { MeshContinuation.incoming = ''; }
+
+  static take(meshId: string, visible?: (position: ContinuationPosition) => boolean): ContinuationPosition | null {
     if (!meshId || !MeshContinuation.incoming) { return null; }
     const position = decodePosition(MeshContinuation.incoming, Date.now());
+    // Let the receiving device catch up through its own authorized feed.
+    // Keep the original expiry while waiting, without fetching any remote ID.
+    if (position !== null && position.meshId === meshId && visible !== undefined && !visible(position)) {
+      return null;
+    }
     MeshContinuation.incoming = '';
     return position !== null && position.meshId === meshId ? position : null;
   }

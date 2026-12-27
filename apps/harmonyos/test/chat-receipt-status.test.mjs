@@ -29,3 +29,15 @@ test('the chat shows the original task receipt state without fabricating an outc
     assert.equal(chatReceiptLabel(rows[0].progress), label);
   }
 });
+
+test('a task card requires the original task and event, independently of message delivery', () => {
+  const journal = freshChatJournal('phone', 'original');
+  const message = { sequence: 1, event_id: 'event', task_id: 'task', kind: 'message', role: 'user',
+    text: 'request', attachments: [], created_at_ms: 1 };
+  const receipt = { ...message, sequence: 2, event_id: 'state', kind: 'receipt', state: 'running',
+    role: 'system', reply_to: 'event', text: '' };
+  mergeChatEvents(journal, { next_cursor: 4, approvals: [], events: [message, receipt,
+    { ...receipt, sequence: 3, event_id: 'unrelated', task_id: 'other', state: 'completed' },
+    { ...receipt, sequence: 4, event_id: 'transport', task_id: null, request_id: 'send', state: 'sent' }] });
+  assert.equal(chatRows(journal)[0].progress, 'running');
+});

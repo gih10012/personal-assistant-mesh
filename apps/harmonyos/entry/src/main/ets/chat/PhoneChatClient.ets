@@ -17,12 +17,13 @@ const PROBE_BUDGET_MS: number = 10000;
 const SHARED_RECHECK_MS: number = 10000;
 
 interface AttachmentRequest extends ChatRequest { attachment_id: string; offset: number; }
-interface DecisionRequest extends ChatRequest { interaction_id: string; decision: string; }
+interface ApprovalRequest extends ChatRequest { interaction_id: string; task_id: string; }
+interface DecisionRequest extends ApprovalRequest { decision: string; }
 interface OwnerPushRequest extends ChatRequest { token: string; }
 interface OwnerPushReply { format: string; enabled: boolean; bound: boolean; }
 interface EventsRequest extends ChatRequest { after: number; limit: number; interaction_id?: string; }
 interface ChatAvailability { mode: string; available: boolean; foreground_routing?: boolean; }
-interface ChatDecisionReceipt { interaction_id: string; decision: string; }
+interface ChatDecisionReceipt { interaction_id: string; task_id: string; decision?: string; status?: string; }
 interface ChatDownloadChunk { attachment_id: string; base64: string; next_offset: number; total: number; }
 
 export class PhoneChatClient {
@@ -51,6 +52,10 @@ export class PhoneChatClient {
   private focusRouting: boolean = false;
   private interaction: string = '';
   private interactionAt: number = 0;
+  private syncedRoute: string = '';
+  private approvalsIncomplete: boolean = false;
+  private approvalVersion: number = 0;
+  private deciding: boolean = false;
 
   constructor(context: common.UIAbilityContext, nodeId: string, config: () => WorkConfig | null,
     notify: (view: ChatView) => void) {
@@ -68,6 +73,7 @@ export class PhoneChatClient {
     this.generation++;
     this.busy = false;
     this.reachable = false;
+    this.syncedRoute = '';
     if (this.timer !== -1) { clearInterval(this.timer); this.timer = -1; }
     if (foreground) {
       this.checkOutbox = true;
@@ -171,22 +177,76 @@ export class PhoneChatClient {
     return this.store.exportAttachment(attachment);
   }
 
-  async decide(approval: ChatApproval, decision: string): Promise<void> {
-    if (!this.foreground || !this.reachable || (decision !== 'accept' && decision !== 'decline') ||
-        !this.journal.approvals.some((current: ChatApproval): boolean =>
-          current.interaction_id === approval.interaction_id && current.task_id === approval.task_id &&
-          current.prompt === approval.prompt)) { throw new Error('chat_original_approval_required'); }
-    const payload: DecisionRequest = { session_id: this.sessionId(), interaction_id: approval.interaction_id, decision: decision };
-    const raw: string = await this.exchange('mesh_chat_approve', payload, 8000, this.generation);
+  private originalApproval(approval: ChatApproval): ChatApproval {
+    const current = this.journal.approvals.find((item: ChatApproval): boolean =>
+      item.interaction_id === approval.interaction_id && item.task_id === approval.task_id && item.prompt === approval.prompt);
+    if (current === undefined) { throw new Error('chat_original_approval_required'); }
+    return current;
+  }
+
+  private async approvalStatus(payload: ApprovalRequest, expected: number): Promise<string> {
+    const raw = await this.exchange('mesh_chat_approval_status', payload, 4000, expected);
     const receipt: ChatDecisionReceipt = JSON.parse(raw) as ChatDecisionReceipt;
-    if (receipt.interaction_id !== approval.interaction_id || receipt.decision !== decision) {
-      throw new Error('chat_decision_unconfirmed');
+    if (receipt.interaction_id === payload.interaction_id && receipt.task_id === payload.task_id) {
+      if (receipt.status === 'resolved' && (receipt.decision === 'accept' || receipt.decision === 'decline')) {
+        return receipt.decision;
+      }
+      if (receipt.decision === undefined && (receipt.status === 'pending' || receipt.status === 'expired')) {
+        return receipt.status;
+      }
     }
-    const next: ChatJournal = this.copyJournal();
-    next.approvals = next.approvals.filter((current: ChatApproval): boolean => current.interaction_id !== approval.interaction_id);
-    this.save(next);
-    this.publish();
-    this.nextSync = 0;
+    throw new Error('chat_decision_unconfirmed');
+  }
+
+  async decide(approval: ChatApproval, decision: string): Promise<string> {
+    if (this.deciding || !this.reachable || !this.syncedRoute ||
+        (decision !== 'accept' && decision !== 'decline' && decision !== 'check')) {
+      throw new Error('chat_original_approval_required');
+    }
+    const expected = this.generation;
+    const route = this.syncedRoute;
+    this.assertRoute(expected, route);
+    const original = this.originalApproval(approval);
+    const lookup: ApprovalRequest = { session_id: this.sessionId(), interaction_id: original.interaction_id,
+      task_id: original.task_id };
+    this.deciding = true;
+    try {
+      // Another device may already have answered. An unknown outcome only
+      // authorizes the read path, including after process or session restore.
+      let outcome = await this.approvalStatus(lookup, expected);
+      this.assertRoute(expected, route);
+      if (outcome === 'pending') {
+        const current = this.originalApproval(original);
+        if (decision === 'check' || current.stale || current.attempted) { return 'pending'; }
+        const attempted = this.copyJournal();
+        attempted.approvals = attempted.approvals.map((item: ChatApproval): ChatApproval =>
+          item.interaction_id === original.interaction_id ? { interaction_id: original.interaction_id,
+            task_id: original.task_id, prompt: original.prompt, attempted: true } : item);
+        this.save(attempted);
+        this.approvalVersion++;
+        this.publish();
+        const payload: DecisionRequest = { session_id: lookup.session_id, interaction_id: lookup.interaction_id,
+          task_id: lookup.task_id, decision: decision };
+        try {
+          const raw = await this.exchange('mesh_chat_approve', payload, 8000, expected);
+          const receipt = JSON.parse(raw) as ChatDecisionReceipt;
+          if (receipt.interaction_id !== payload.interaction_id || receipt.task_id !== payload.task_id ||
+              receipt.decision !== decision) { throw new Error('chat_decision_unconfirmed'); }
+          outcome = decision;
+        } catch (_) {
+          this.assertRoute(expected, route);
+          outcome = await this.approvalStatus(lookup, expected);
+        }
+        this.assertRoute(expected, route);
+        if (outcome === 'pending') { return outcome; }
+      }
+      const next = this.copyJournal();
+      next.approvals = next.approvals.filter((item: ChatApproval): boolean => item.interaction_id !== original.interaction_id);
+      this.save(next);
+      this.approvalVersion++;
+      this.publish();
+      return outcome;
+    } finally { this.deciding = false; this.nextSync = 0; }
   }
 
   private async tick(): Promise<void> {
@@ -199,6 +259,7 @@ export class PhoneChatClient {
         this.problem = '';
         this.mode = 'unconfigured';
         this.reachable = false;
+        this.syncedRoute = '';
         return;
       }
       if (this.journal.session_id.length === 0) {
@@ -235,6 +296,7 @@ export class PhoneChatClient {
         this.problem = chatProblem((error as Error).message);
         if (this.problem.startsWith('storage')) { this.checkOutbox = true; }
         this.reachable = false;
+        this.syncedRoute = '';
         this.nextSync = Date.now() + 2500;
         if (this.mode === 'shared') { this.lastProbe = 0; }
       }
@@ -323,7 +385,11 @@ export class PhoneChatClient {
   }
 
   private async syncEvents(expected: number): Promise<void> {
+    const configuration = this.config();
+    if (configuration === null) { throw new Error('chat_original_session_required'); }
+    const route = this.routeIdentity(configuration);
     const payload: EventsRequest = { session_id: this.sessionId(), after: this.journal.cursor, limit: 32 };
+    const approvalVersion = this.approvalVersion;
     if (this.focusRouting) {
       const touched = AppStorage.get<number>('amitaInteractionAt') ?? 0;
       if (touched !== this.interactionAt) {
@@ -333,12 +399,16 @@ export class PhoneChatClient {
       payload.interaction_id = this.interaction;
     }
     const raw: string = await this.exchange('mesh_chat_events', payload, 4000, expected);
-    this.assertForeground(expected);
+    this.assertRoute(expected, route);
     const page: ChatEvents = JSON.parse(raw) as ChatEvents;
     const next: ChatJournal = this.copyJournal();
     mergeChatEvents(next, page);
+    // An older in-flight page cannot undo a decision or its attempted marker.
+    if (approvalVersion !== this.approvalVersion) { next.approvals = this.journal.approvals.slice(); }
     if (next.cursor !== this.journal.cursor || next.queue.length !== this.journal.queue.length ||
         JSON.stringify(next.approvals) !== JSON.stringify(this.journal.approvals)) { this.save(next); }
+    this.syncedRoute = route;
+    this.approvalsIncomplete = page.approvals_incomplete === true;
     this.problem = '';
     this.reachable = true;
     this.publish();
@@ -473,7 +543,11 @@ export class PhoneChatClient {
 
   private publish(): void {
     const pending: ChatPending[] = this.journal.queue.filter((item: ChatPending): boolean => item.accepted !== true);
+    const configuration = this.config();
     this.notify({ rows: chatRows(this.journal, this.uncertain), approvals: this.journal.approvals.slice(),
+      syncedMeshId: this.foreground && this.reachable && configuration !== null &&
+        this.routeIdentity(configuration) === this.syncedRoute ? configuration.mesh_id : '',
+      approvalsIncomplete: this.approvalsIncomplete,
       queued: pending.length, attempts: this.attempts, cursor: this.journal.cursor, mode: this.mode, problem: this.problem,
       reachable: this.reachable, queueDetails: pending.map((item: ChatPending): string =>
         item.event_id + ' · ' + new Date(item.created_at_ms).toLocaleString()).join('\n') });

@@ -60,7 +60,7 @@ test('a failed journal replacement leaves the original draft readable and a comm
   assert.throws(() => store.load('tablet'), /chat_journal_binding/);
 });
 
-function fixture(t) {
+function fixture(t, node = 'phone') {
   const sql = new DatabaseSync(':memory:');
   t.after(() => sql.close());
   const db = {
@@ -72,8 +72,9 @@ function fixture(t) {
     async close() {}
   };
   const relationalStore = { SecurityLevel: { S2: 2 }, async getRdbStore() { return db; } };
-  const disk = { journal: state.freshChatJournal('phone', 'session'), failure: '', writes: 0 };
-  const config = { node_id: 'phone', session_id: 'session', mesh_id: 'mesh', authority_id: 'test',
+  const session = node === 'phone' ? 'session' : node + '-session';
+  const disk = { journal: state.freshChatJournal(node, session), failure: '', writes: 0 };
+  const config = { node_id: node, session_id: session, mesh_id: 'mesh', authority_id: 'test',
     resource_url: 'https://example.test/phone/node' };
   let uuid = 0;
   const util = { Base64Helper: class {}, generateRandomUUID: () => 'id' + ++uuid,
@@ -106,17 +107,18 @@ function fixture(t) {
       destroy() {}
     };
   } };
+  const storage = new Map();
   const PhoneChatClient = load('PhoneChatClient', { ...state, PhoneChatOutbox, PhoneChatStore, http, util,
-    NodeCredentialStore: class { async load() { return { nodeId: 'phone', scope: ['phone:node'] }; } },
-    AppStorage: { get() { return 0; } }, deviceInfo: { sdkApiVersion: 26 }, validateWorkConfig() {},
+    NodeCredentialStore: class { async load() { return { nodeId: node, scope: ['phone:node'] }; } },
+    AppStorage: storage, deviceInfo: { sdkApiVersion: 26 }, validateWorkConfig() {},
     setInterval: () => 0, clearInterval() {} });
   function open() {
-    const client = new PhoneChatClient({}, 'phone', () => config, view => { disk.view = view; });
+    const client = new PhoneChatClient({}, node, () => config, view => { disk.view = view; });
     client.foreground = true;
     client.syncOwnerPush = async () => {};
     return client;
   }
-  return { open, disk, calls, replies, config, db, PhoneChatOutbox, PhoneChatClient };
+  return { open, disk, calls, replies, config, db, PhoneChatOutbox, PhoneChatClient, storage };
 }
 
 test('the composer retries the original journal and preserves an unsaved message on write failure', t => {
@@ -281,4 +283,133 @@ test('a session change during the request rejects the old page without advancing
   assert.equal(disk.journal.session_id, 'session');
   assert.equal(disk.journal.cursor, 0);
   assert.deepEqual(disk.view.rows, []);
+});
+
+const ids = { task_id: original.task_id, interaction_id: 'decision-one' };
+const approval = { ...ids, prompt: 'original request' };
+
+function approvalClient(device) {
+  device.replies.mesh_chat_events = args => ({ events: args.after ? [] : [original], next_cursor: 1,
+    approvals: [approval] });
+  device.replies.mesh_chat_approval_status = () => ({ ...ids, status: 'pending' });
+  return device.open();
+}
+
+test('two sessions locate one task and a late opposite decision reads the original result', async t => {
+  const phone = fixture(t);
+  const tablet = fixture(t, 'tablet');
+  const first = approvalClient(phone);
+  const second = approvalClient(tablet);
+  let outcome;
+  for (const device of [phone, tablet]) {
+    device.replies.mesh_chat_approval_status = () => outcome ? { ...ids, status: 'resolved', decision: outcome }
+      : { ...ids, status: 'pending' };
+    device.replies.mesh_chat_approve = args => { outcome = args.decision; return { ...ids, decision: outcome }; };
+  }
+  await Promise.all([first.tick(), second.tick()]);
+  assert.equal(await second.decide(approval, 'decline'), 'decline');
+  assert.equal(await first.decide(approval, 'accept'), 'decline');
+  assert.deepEqual([...phone.calls, ...tablet.calls].filter(([action]) => action === 'mesh_chat_approve'),
+    [['mesh_chat_approve', { ...ids, decision: 'decline', session_id: 'tablet-session' }]]);
+  for (const device of [phone, tablet]) {
+    assert.deepEqual(device.disk.view.approvals, []);
+    assert.equal(device.disk.view.rows[0].task_id, original.task_id);
+    assert.ok(device.calls.every(([, args]) => args.session_id === device.disk.journal.session_id));
+    assert.ok(device.calls.every(([action]) => action !== 'mesh_chat_send'));
+  }
+});
+
+test('unknown approval survives restart and a missing feed row only permits original status lookup', async t => {
+  const device = fixture(t);
+  const { replies, calls, disk } = device;
+  const client = approvalClient(device);
+  await client.tick();
+  replies.mesh_chat_approve = () => { throw new Error('lost acknowledgement'); };
+  assert.equal(await client.decide(approval, 'accept'), 'pending');
+  assert.equal(disk.journal.approvals[0].attempted, true);
+  replies.mesh_chat_events = () => ({ events: [], approvals: [], next_cursor: 1 });
+  const resumed = device.open();
+  await resumed.tick();
+  assert.equal(disk.view.approvals[0].attempted, true);
+  assert.equal(await resumed.decide(approval, 'decline'), 'pending');
+  replies.mesh_chat_approval_status = () => ({ ...ids, task_id: 'other', status: 'resolved', decision: 'accept' });
+  await assert.rejects(resumed.decide(approval, 'check'), /unconfirmed/);
+  assert.equal(disk.view.approvals[0].attempted, true);
+  replies.mesh_chat_approval_status = () => ({ ...ids, status: 'resolved', decision: 'accept' });
+  assert.equal(await resumed.decide(approval, 'check'), 'accept');
+  assert.deepEqual(disk.journal.approvals, []);
+  assert.equal(calls.filter(([action]) => action === 'mesh_chat_approve').length, 1);
+});
+
+test('approval writes require a saved attempt, an original route and one in-flight request', async t => {
+  const device = fixture(t);
+  const { replies, calls, disk } = device;
+  const client = approvalClient(device);
+  await client.tick();
+  disk.failure = 'chat_journal_full';
+  await assert.rejects(client.decide(approval, 'decline'), /journal_full/);
+  assert.equal(disk.journal.approvals[0].attempted, undefined);
+  disk.failure = '';
+  const resumed = device.open();
+  await resumed.tick();
+  const started = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  replies.mesh_chat_approval_status = () => { started.resolve(); return reply.promise; };
+  const decision = resumed.decide(approval, 'accept');
+  await started.promise;
+  await assert.rejects(resumed.decide(approval, 'decline'), /original_approval/);
+  device.config.authority_id = 'changed';
+  reply.resolve({ ...ids, status: 'pending' });
+  await assert.rejects(decision, /original_session/);
+  assert.equal(calls.filter(([action]) => action === 'mesh_chat_approve').length, 0);
+});
+
+test('a delayed feed cannot revive a confirmed approval and partial pages retain stale rows for lookup only', async t => {
+  const device = fixture(t);
+  const client = approvalClient(device);
+  const { disk, replies, calls } = device;
+  await client.tick();
+  replies.mesh_chat_events = () => ({ events: [], next_cursor: 7, approvals: [], approvals_incomplete: true });
+  await client.syncEvents(client.generation);
+  assert.equal(disk.journal.cursor, 7);
+  assert.equal(disk.view.approvalsIncomplete, true);
+  assert.equal(disk.view.approvals[0].stale, true);
+  assert.equal(await client.decide(approval, 'decline'), 'pending');
+  assert.equal(calls.filter(([action]) => action === 'mesh_chat_approve').length, 0);
+  replies.mesh_chat_events = () => ({ events: [{ ...original, event_id: 'big', sequence: 8,
+    kind: 'oversized', role: 'system', text: '未载入' }], next_cursor: 8, approvals: [approval] });
+  await client.syncEvents(client.generation);
+  assert.equal(disk.view.approvalsIncomplete, false);
+  assert.equal(disk.view.rows[1].source, 'oversized');
+  assert.equal(disk.view.rows[1].task_id, '');
+  const started = Promise.withResolvers();
+  const delayed = Promise.withResolvers();
+  replies.mesh_chat_events = () => { started.resolve(); return delayed.promise; };
+  const old = client.syncEvents(client.generation);
+  await started.promise;
+  replies.mesh_chat_approve = args => ({ ...ids, decision: args.decision });
+  assert.equal(await client.decide(approval, 'accept'), 'accept');
+  delayed.resolve({ events: [], next_cursor: 9, approvals: [approval] });
+  await old;
+  assert.equal(disk.journal.cursor, 9);
+  assert.deepEqual(disk.journal.approvals, []);
+});
+
+test('focus IDs rotate for local input while passive poll and background retain no new focus', async t => {
+  const { open, storage, calls, replies } = fixture(t);
+  replies.mesh_chat_status = () => ({ mode: 'shared', available: true, foreground_routing: true });
+  const client = open();
+  client.setForeground(false);
+  client.setForeground(true);
+  await new Promise(resolve => setImmediate(resolve));
+  await client.syncEvents(client.generation);
+  storage.set('amitaInteractionAt', Date.now());
+  await client.syncEvents(client.generation);
+  client.setForeground(false);
+  await client.tick();
+  const focus = calls.filter(([action]) => action === 'mesh_chat_events').map(([, args]) => args.interaction_id);
+  assert.equal(focus.length, 3);
+  assert.ok(focus[0] && focus[2]);
+  assert.equal(focus[0], focus[1]);
+  assert.notEqual(focus[2], focus[1]);
 });
