@@ -4,6 +4,9 @@ import io
 import json
 from pathlib import Path
 from queue import Queue
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -11,7 +14,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from assistant_mesh import cli
+from assistant_mesh import cli, rescue_observe
+from tests import test_near_link
 from assistant_mesh.enrollment import ENROLLMENT_FORMAT, document_sha256, result_envelope
 from assistant_mesh.enrollment_bootstrap import BootstrapError, EnrollmentBootstrap
 from assistant_mesh.server import API, serve
@@ -47,7 +51,7 @@ class RescueRuntimeTests(unittest.TestCase):
         raw = value if isinstance(value, str) else json.dumps(value)
         return owned_file(self.root / name, raw.encode())['path']
 
-    def verified(self, *, authority='owner'):
+    def verified(self, *, authority='owner', direct=False):
         # All inputs are synthetic. The executable pin points to inert fixture
         # bytes. The actual challenge runs once in process, before enrollment.
         doc = dict(format=ENROLLMENT_FORMAT, mesh_id='mesh', owner_binding='owner', node_id='peer',
@@ -57,6 +61,10 @@ class RescueRuntimeTests(unittest.TestCase):
                              trust_ref='private:trust', credential_ref='private:credential'),
                    continuation=dict(project_id='project', session_ref='private:session', state_ref='private:checkpoint'))
         via = dict(source_device='device', proxy_binding='usb-1')
+        if direct:
+            doc.update(node_id='laptop', mesh_id='near-link-fixture')
+            doc['join']['authority_id'] = 'phone'
+            via = dict(source_device=None, proxy_binding=None)
         cap = dict(id='device.query', actions=['disk'], **via)
         pin = owned_file(self.root / 'inert', b'no adapter installed')
         self.manifest = dict(schema=1, enabled=True, authority_kind=authority, enrollment=doc,
@@ -68,7 +76,7 @@ class RescueRuntimeTests(unittest.TestCase):
                                             action='disk', revision=1, ttl_seconds=120,
                                             input=owned_file(self.root / 'input', b'original input'),
                                             oracle=owned_file(self.root / 'oracle', b'original output'),
-                                            proxy=dict(via, revision=1, ttl_seconds=120)),
+                                            proxy=None if direct else dict(via, revision=1, ttl_seconds=120)),
                              inventory=dict(commands=[], network_metadata=False, candidates=[],
                                             harness=dict(name='test', version='1', command=None)))
 
@@ -98,6 +106,86 @@ class RescueRuntimeTests(unittest.TestCase):
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)
         return 'http://127.0.0.1:' + str(server.server_port), api
+
+    @unittest.skipUnless(shutil.which('openssl'), 'Disposable NearLink certificates require openssl')
+    def test_guided_cli_from_pinned_observation_through_query_and_leave(self):
+        """Two HTTP servers, a real mTLS listener, and a synthetic disk sample."""
+        fixture = test_near_link.NearLinkTest
+        fixture.setUpClass()
+        self.addCleanup(fixture.doClassCleanups)
+        link = fixture()
+        target_token = self.save('device-token', uuid4().hex)
+        target, _ = self.listen(dict(database=str(self.root / 'device'), node_id='laptop',
+                                     peers=[dict(SOURCE, node='phone', token_file=target_token)]))
+        bridge = self.save('bridge', {'phone': self.save('control', dict(
+            control_url=target, token_file=target_token))})
+        self.verified(direct=True)
+        with link._listener('127.0.0.1', '--device-query-peers', bridge) as (_, port):
+            near = dict(config=str(link.root / 'phone.json'), address='127.0.0.1', port=port)
+            observer = self.save('observer', dict(schema=1, mesh_id='near-link-fixture', owner_binding='owner',
+                observer_id='phone', authority_id='phone', transport='lan', ttl_seconds=100,
+                targets=[dict(label='工作电脑', path_id='local', device_type='computer',
+                              near=dict(near, peer_id='laptop'))]))
+            observed = subprocess.run([sys.executable, '-m', 'assistant_mesh.rescue_observe', '--config', observer],
+                                      timeout=15, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(observed.stdout)['authenticated'], 1)
+            owner = self.save('owner-token', uuid4().hex)
+            enrollment = dict(node_id='laptop', device_id='laptop', bootstrap=str(self.root / 'manifest'))
+            config = dict(database=str(self.root / 'phone-db'), node_id='phone',
+                          peers=[dict(OWNER, token_file=owner)],
+                          rescue=dict(mesh_id='near-link-fixture', owner_binding='owner'),
+                          rescue_enrollments={'check-1': enrollment},
+                          rescue_observers={'phone': {'lan': str(rescue_observe.snapshot_path(observer))}},
+                          rescue_routes={'laptop': dict(generation=1, paths={'local': dict(kind='lan', near=near)})})
+            url, service = self.listen(config)
+            client = self.save('client', dict(control_url=url, token_file=owner))
+
+            def command(action, arguments):
+                # Exercise raw files for prepare/join and an envelope for the grant's nested action.
+                body = dict(action=action, arguments=arguments) if 'action' in arguments else arguments
+                path = self.save('params', body)
+                proc = subprocess.run([sys.executable, '-m', 'assistant_mesh', '--config', client,
+                                       'mesh-rescue', '--action', action, '--payload-file', path],
+                                      timeout=15, text=True, capture_output=True, check=True)
+                for private in (str(link.root), str(self.root), link.pins['laptop'], 'original output'):
+                    self.assertNotIn(private, proc.stdout)
+                return json.loads(proc.stdout)
+
+            device = dict(node_id='laptop')
+            member = dict(device, generation=1)
+            hint = dict(description='局域网的工作电脑')
+            proposal = command('prepare', hint)
+            self.assertEqual(proposal['state'], 'ready', proposal.get('needs'))
+            self.assertEqual(command('overview', device)['state'], 'absent')
+            join = dict(proposal['join_arguments'], request_id='join-1', purpose='recover')
+            accepted = command('join', join)
+            self.assertEqual(accepted['state'], 'registered')
+            self.assertEqual(command('join', join), accepted)
+            overview = command('prepare', hint)['overview']
+            self.assertEqual(overview['needs'], ['owner_grant', 'verified_path'])
+            query = dict(member, query='disk', operation_id=uuid4().hex)
+            with patch('assistant_mesh.device_query.disk_usage', return_value={'available_bytes': 7}) as disk:
+                self.assertEqual(command('probe', member)['mode'], 'connected')
+                self.assertEqual(command('overview', device)['needs'], ['owner_grant'])
+                with self.assertRaises(PermissionError):
+                    service.rescue_calls.dispatch('query', query, peer=OWNER)
+                disk.assert_not_called()
+                grant = command('grant', dict(device, version=overview['version'], request_id='grant-1',
+                                capability_id='device.query', action='disk', expires_at=self.now + 60))
+                self.assertEqual(command('overview', device)['needs'], [])
+                receipt = command('query', query)
+                self.assertEqual(receipt['result']['sample']['value'], {'available_bytes': 7})
+                self.assertEqual(command('query', query), receipt)
+                command('leave', dict(device, version=grant['version'], request_id='leave-1'))
+                self.assertEqual(command('overview', device)['needs'], ['owner_rejoin'])
+                with self.assertRaises(PermissionError):
+                    service.rescue_calls.dispatch('probe', member, peer=OWNER)
+                with self.assertRaises(PermissionError):
+                    service.rescue_calls.dispatch('query', dict(query, operation_id=uuid4().hex), peer=OWNER)
+                self.assertEqual(command('operation', dict(device, operation_id=query['operation_id'])), receipt)
+                self.assertEqual(command('join', join), accepted)
+                self.assertEqual(command('prepare', hint)['overview']['state'], 'left')
+                disk.assert_called_once()
 
     def test_cli_from_description_to_original_receipt_and_retirement(self):
         self.verified()
