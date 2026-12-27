@@ -36,36 +36,56 @@ export class PhoneChatOutbox {
   private constructor(db: relationalStore.RdbStore, files: PhoneChatStore) { this.db = db; this.files = files; }
 
   static async open(context: common.Context, files: PhoneChatStore): Promise<PhoneChatOutbox> {
-    const db = await relationalStore.getRdbStore(context, {
-      name: 'amita_chat_outbox_v1.db', securityLevel: relationalStore.SecurityLevel.S2
-    });
+    let db: relationalStore.RdbStore | null = null;
     try {
+      db = await relationalStore.getRdbStore(context, {
+        name: 'amita_chat_outbox_v1.db', securityLevel: relationalStore.SecurityLevel.S2
+      });
       await db.executeSql('CREATE TABLE IF NOT EXISTS routes (event_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, session_id TEXT NOT NULL, branch TEXT NOT NULL, task TEXT NOT NULL DEFAULT \'\')');
       return new PhoneChatOutbox(db, files);
-    } catch (_) { await db.close(); throw new Error('chat_outbox_open_failed'); }
+    } catch (_) {
+      if (db !== null) { try { await db.close(); } catch (_) {} }
+      throw new Error('chat_outbox_storage');
+    }
   }
 
-  private async get(nodeId: string, sessionId: string, message: ChatPending): Promise<RouteReceipt | null> {
-    const rows = await this.db.querySql('SELECT node_id,session_id,branch,task FROM routes WHERE event_id=?', [message.event_id]);
+  // A scheduled delivery can finish while the UI is suspended. Reuse only
+  // receipts that still belong to this exact node, session, route and event.
+  async receipt(nodeId: string, sessionId: string, message: ChatPending): Promise<RouteReceipt | null> {
+    let node: string;
+    let session: string;
+    let branch: string;
+    let task: string;
     try {
-      if (!rows.goToFirstRow()) { return null; }
-      const branch = rows.getString(2);
-      if (rows.getString(0) !== nodeId || rows.getString(1) !== sessionId ||
-          (message.branch_id !== undefined && message.branch_id !== branch)) {
-        throw new Error('chat_original_route_changed');
-      }
-      return { branch: branch, task: rows.getString(3) };
-    } finally { rows.close(); }
+      const rows = await this.db.querySql('SELECT node_id,session_id,branch,task FROM routes WHERE event_id=?', [message.event_id]);
+      try {
+        if (!rows.goToFirstRow()) { return null; }
+        node = rows.getString(0);
+        session = rows.getString(1);
+        branch = rows.getString(2);
+        task = rows.getString(3);
+      } finally { rows.close(); }
+    } catch (_) { throw new Error('chat_outbox_storage'); }
+    if (node !== nodeId || session !== sessionId || (message.branch_id !== undefined && message.branch_id !== branch)) {
+      throw new Error('chat_original_route_changed');
+    }
+    if (task !== '' && task !== 'entrance-' + message.event_id) { throw new Error('chat_original_receipt_changed'); }
+    return { branch: branch, task: task };
+  }
+
+  private async write(sql: string, values: string[]): Promise<void> {
+    try { await this.db.executeSql(sql, values); }
+    catch (_) { throw new Error('chat_outbox_storage'); }
   }
 
   async deliver(nodeId: string, sessionId: string, message: ChatPending,
     route: () => Promise<string>, exchange: ChatExchange): Promise<boolean> {
-    let original = await this.get(nodeId, sessionId, message);
+    let original = await this.receipt(nodeId, sessionId, message);
     if (original === null) {
       const branch = message.branch_id === undefined ? await route() : message.branch_id;
-      await this.db.executeSql('INSERT OR IGNORE INTO routes(event_id,node_id,session_id,branch) VALUES(?,?,?,?)',
+      await this.write('INSERT OR IGNORE INTO routes(event_id,node_id,session_id,branch) VALUES(?,?,?,?)',
         [message.event_id, nodeId, sessionId, branch]);
-      original = await this.get(nodeId, sessionId, message);
+      original = await this.receipt(nodeId, sessionId, message);
       if (original === null) { throw new Error('chat_send_route_unconfirmed'); }
     }
     if (original.task.length > 0) { return false; }
@@ -80,9 +100,9 @@ export class PhoneChatOutbox {
         reply.mode !== (routes.branch.length > 0 ? 'independent' : 'shared')) {
       throw new Error('chat_send_unconfirmed');
     }
-    await this.db.executeSql('UPDATE routes SET task=? WHERE event_id=? AND (task=\'\' OR task=?)',
+    await this.write('UPDATE routes SET task=? WHERE event_id=? AND (task=\'\' OR task=?)',
       [reply.task_id, message.event_id, reply.task_id]);
-    if ((await this.get(nodeId, sessionId, message))?.task !== reply.task_id) {
+    if ((await this.receipt(nodeId, sessionId, message))?.task !== reply.task_id) {
       throw new Error('chat_original_receipt_changed');
     }
     return true;
@@ -92,7 +112,9 @@ export class PhoneChatOutbox {
     let offset = 0;
     while (offset < attachment.bytes) {
       const size = Math.min(CHAT_CHUNK_BYTES, attachment.bytes - offset);
-      const bytes = this.files.readAttachment(attachment, offset, size);
+      let bytes: Uint8Array;
+      try { bytes = this.files.readAttachment(attachment, offset, size); }
+      catch (_) { throw new Error('chat_attachment_read'); }
       const payload: UploadRequest = { session_id: sessionId, attachment_id: attachment.attachment_id,
         name: attachment.name, mime: attachment.mime, offset: offset, total: attachment.bytes,
         base64: this.codec.encodeToStringSync(bytes) };
@@ -104,5 +126,8 @@ export class PhoneChatOutbox {
     }
   }
 
-  async close(): Promise<void> { await this.db.close(); }
+  async close(): Promise<void> {
+    try { await this.db.close(); }
+    catch (_) { throw new Error('chat_outbox_storage'); }
+  }
 }

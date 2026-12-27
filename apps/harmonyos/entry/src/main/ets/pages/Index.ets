@@ -9,12 +9,16 @@ import { PhoneFeatures } from './PhoneFeatures';
 import { ComputerUsePanel } from '../control/ComputerUsePanel';
 import { ChatHome } from './ChatHome';
 import { PhoneChatClient } from '../chat/PhoneChatClient';
-import { CHAT_MAX_FILES, ChatApproval, ChatAttachment, ChatView, initialChatView } from '../chat/ChatState';
+import { CHAT_MAX_FILES, ChatApproval, ChatAttachment, ChatRow, ChatView, chatStatusLabel,
+  initialChatView, navigableRow } from '../chat/ChatState';
+import { MeshContinuation } from '../entryability/MeshContinuation';
+import { ContinuationPosition } from '../entryability/ContinuationPosition';
 
 @Entry
 @Component
 struct Index {
   @StorageLink('meshForeground') @Watch('onVisibilityChanged') foreground: boolean = false;
+  @StorageProp('meshContinuationReceived') @Watch('restorePosition') continuationSerial: number = 0;
   @StorageLink('meshUpdateStatus') updateStatus: string = '尚未配置维护';
   @StorageLink('meshPushState') pushState: string = '';
   @State nodeId: string = '正在读取应用私有身份';
@@ -37,9 +41,14 @@ struct Index {
   @State importedRelayReady: boolean = false;
   @State memberConfigured: boolean = false;
   @State memberMeshId: string = '';
-  @State settingsLevel: number = 0;
-  @State chatView: ChatView = initialChatView();
+  @State @Watch('publishPosition') settingsLevel: number = 0;
+  @State @Watch('restorePosition') chatView: ChatView = initialChatView();
+  @State selectedTask: string = '';
+  @State chatAnchor: string = '';
+  @State waitingForPosition: boolean = false;
+  private visibleEvent: string = '';
   @State chatDraft: string = '';
+  @State draftSaveFailed: boolean = false;
   @State chatAttachments: ChatAttachment[] = [];
   @State chatNotice: string = '';
   @State chatReady: boolean = false;
@@ -64,14 +73,7 @@ struct Index {
       this.work = new WorkClient(context, this.native, (value: string): void => { this.showWorkStatus(value); });
       await this.work.initialize();
       this.work.setForeground(this.foreground);
-      try {
-        const work: WorkClient = this.work;
-        this.chat = new PhoneChatClient(context, this.nodeId, () => work.chatConfiguration(), (view: ChatView): void => {
-          this.chatView = view;
-        });
-        this.chatReady = true;
-        this.chat.setForeground(this.foreground);
-      } catch (_) { this.chatNotice = '聊天记录暂不可读'; }
+      this.openChat();
       this.maintenance = new MaintenanceService(context);
       const maintenanceStatus = await this.maintenance.status();
       this.maintenanceEnabled = maintenanceStatus.enabled;
@@ -84,6 +86,7 @@ struct Index {
     const value: WorkStatus = JSON.parse(raw) as WorkStatus;
     this.memberConfigured = value.configured;
     this.memberMeshId = this.work?.chatConfiguration()?.mesh_id ?? '';
+    this.restorePosition();
     this.workStatus = '连接：' + value.connection + ' · 完成 ' + value.settled + '/' + value.tasks +
       ' · 待核对 ' + value.unknown + ' · 待回传 ' + value.pending_results;
     if (value.runtime_config_error.length > 0) { this.workStatus += ' · 新运行配置被拒绝，保留原路由'; }
@@ -103,13 +106,14 @@ struct Index {
     } catch (error) { this.status = '维护未确认；保留旧版本与原下载记录'; }
   }
   aboutToDisappear(): void {
+    MeshContinuation.publish('', '');
     this.clearImportedRelayToken();
     this.clearSetupText();
     if (this.chat !== null) {
       this.chat.setForeground(false);
-      for (const attachment of this.chatAttachments) {
-        try { this.chat.discard(attachment); } catch (_) {}
-      }
+      this.keepChatDraft();
+      this.chat = null;
+      this.chatReady = false;
     }
     if (this.work !== null) { this.work.close(); }
   }
@@ -117,10 +121,70 @@ struct Index {
     if (this.native !== null) { this.native.setForeground(this.foreground); }
     if (this.work !== null) { this.work.setForeground(this.foreground); }
     if (this.chat !== null) { this.chat.setForeground(this.foreground); }
+    this.restorePosition();
     if (!this.foreground) {
+      this.keepChatDraft();
       this.share = false; this.clearImportedRelayToken(); this.clearSetupText();
       this.status = '后台/熄屏暂停 Mesh 新调用；原请求与未知状态保留';
     }
+  }
+
+  private rememberInteraction(): void {
+    if (!this.foreground) { return; }
+    AppStorage.setOrCreate<number>('amitaInteractionAt', Date.now());
+    MeshContinuation.cancelPending();
+    this.waitingForPosition = false;
+  }
+
+  private syncedMember(): boolean {
+    return this.foreground && this.memberConfigured && this.memberMeshId !== '' &&
+      this.chatView.syncedMeshId === this.memberMeshId;
+  }
+
+  private selectedRow(taskId: string): ChatRow | undefined {
+    return this.chatView.rows.find((row: ChatRow): boolean => row.source === 'message' && row.task_id === taskId);
+  }
+
+  private viewTask(taskId: string): void {
+    const row = this.selectedRow(taskId);
+    if (taskId !== '' && row === undefined) { return; }
+    this.selectedTask = taskId;
+    if (taskId !== '' && row !== undefined) { this.chatAnchor = row.event_id; }
+    this.publishPosition();
+  }
+
+  publishPosition(): void {
+    if (!this.syncedMember() || this.settingsLevel !== 0) {
+      MeshContinuation.publish('', '');
+      return;
+    }
+    if (this.selectedTask && this.selectedRow(this.selectedTask) !== undefined) {
+      MeshContinuation.publish(this.memberMeshId, 'tasks', '', this.selectedTask);
+      return;
+    }
+    const visible = this.chatView.rows.find((row: ChatRow): boolean =>
+      row.event_id === this.visibleEvent && navigableRow(row));
+    MeshContinuation.publish(this.memberMeshId, 'chat', visible?.event_id ?? '');
+  }
+
+  restorePosition(): void {
+    if (!this.syncedMember()) { this.publishPosition(); return; }
+    if (this.selectedTask && this.selectedRow(this.selectedTask) === undefined) { this.selectedTask = ''; }
+    let waiting = false;
+    const position = MeshContinuation.take(this.memberMeshId, (hint: ContinuationPosition): boolean => {
+      waiting = hint.panel === 'tasks' ? !hint.taskId || this.selectedRow(hint.taskId) === undefined :
+        hint.eventId !== '' && !this.chatView.rows.some((row: ChatRow): boolean =>
+          row.event_id === hint.eventId && navigableRow(row));
+      return !waiting;
+    });
+    this.waitingForPosition = waiting;
+    if (position !== null) {
+      this.settingsLevel = 0;
+      this.selectedTask = position.taskId;
+      this.chatAnchor = position.panel === 'tasks' ? this.selectedRow(position.taskId)?.event_id ?? '' : position.eventId;
+      this.visibleEvent = this.chatAnchor;
+    }
+    this.publishPosition();
   }
   private setSharing(value: boolean): void {
     this.share = value;
@@ -272,23 +336,72 @@ struct Index {
   dynamicState(): void {
     if (this.native !== null) { this.output = JSON.stringify(this.native.dynamicState()); }
   }
+  private openChat(): void {
+    if (this.work === null || this.chat !== null) { return; }
+    const work: WorkClient = this.work;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      const client = new PhoneChatClient(context, this.nodeId, () => work.chatConfiguration(), (view: ChatView): void => {
+        this.chatView = view;
+      });
+      const draft = client.draft();
+      if (draft !== null && !this.draftSaveFailed) {
+        this.chatDraft = draft.text;
+        this.chatAttachments = draft.attachments;
+      }
+      this.chat = client;
+      this.chatReady = true;
+      client.setForeground(this.foreground);
+    } catch (error) {
+      const unavailable = initialChatView();
+      unavailable.problem = (error as Error).message === 'chat_journal_size' ? 'storage_size' : 'storage_read';
+      this.chatView = unavailable;
+    }
+  }
+
+  private keepChatDraft(): void {
+    if (this.chat === null) { return; }
+    try {
+      this.chat.saveDraft(this.chatDraft, this.chatAttachments);
+      this.draftSaveFailed = false;
+    } catch (_) { this.draftSaveFailed = true; }
+  }
+
+  private retryChat(): void {
+    if (this.chat === null) { this.openChat(); }
+    else {
+      this.keepChatDraft();
+      this.chat.refresh();
+    }
+  }
+
   private sendChat(): void {
     if (this.chat === null || this.chatPicking) { return; }
     try {
       this.chat.enqueue(this.chatDraft, this.chatAttachments);
+      this.draftSaveFailed = false;
       this.chatDraft = '';
       this.chatAttachments = [];
       this.chatNotice = '';
-    } catch (_) { this.chatNotice = '消息尚未保存，请检查内容长度或本机空间'; }
+    } catch (error) {
+      const message = (error as Error).message;
+      this.chatNotice = message === 'chat_queue_full' ? '本机队列已满，消息尚未入队' :
+        message === 'chat_message_too_long' ? '消息超过 16 KB，请缩短后再发送' :
+        '消息尚未入队，草稿和附件已保留';
+      this.keepChatDraft();
+    }
   }
 
   private async pickChatAttachments(): Promise<void> {
     if (this.chat === null || this.chatPicking) { return; }
     this.chatPicking = true;
     try {
-      const selected: ChatAttachment[] = await this.chat.pick(CHAT_MAX_FILES - this.chatAttachments.length);
+      const client = this.chat;
+      const selected: ChatAttachment[] = await client.pick(CHAT_MAX_FILES - this.chatAttachments.length);
+      if (client !== this.chat) { return; }
       this.chatAttachments = this.chatAttachments.concat(selected);
       this.chatNotice = '';
+      this.keepChatDraft();
     } catch (_) { this.chatNotice = '无法读取所选附件，每个附件最多 32 MB'; }
     finally { this.chatPicking = false; }
   }
@@ -296,9 +409,13 @@ struct Index {
   private discardChatAttachment(attachment: ChatAttachment): void {
     if (this.chat === null) { return; }
     try {
-      this.chat.discard(attachment);
-      this.chatAttachments = this.chatAttachments.filter((item: ChatAttachment): boolean =>
+      const retained = this.chatAttachments.filter((item: ChatAttachment): boolean =>
         item.attachment_id !== attachment.attachment_id);
+      if (retained.length === this.chatAttachments.length) { return; }
+      this.chat.saveDraft(this.chatDraft, retained);
+      this.draftSaveFailed = false;
+      this.chatAttachments = retained;
+      this.chat.discard(attachment);
     } catch (_) { this.chatNotice = '无法移除附件'; }
   }
 
@@ -316,14 +433,19 @@ struct Index {
     if (this.chat === null || this.chatDeciding) { return; }
     this.chatDeciding = true;
     try {
-      await this.chat.decide(approval, decision);
-      this.chatNotice = decision === 'accept' ? '允许已记录' : '拒绝已记录';
+      const outcome = await this.chat.decide(approval, decision);
+      this.chatNotice = outcome === 'accept' ? '原审批已记录允许' : outcome === 'decline' ? '原审批已记录拒绝' :
+        outcome === 'expired' ? '原审批已过期' : '原审批结果待核对，本次未确认';
     } catch (_) { this.chatNotice = '决定尚未确认，请核对当前请求'; }
     finally { this.chatDeciding = false; }
   }
 
   onBackPress(): boolean {
-    if (this.settingsLevel === 0) { return false; }
+    if (this.settingsLevel === 0) {
+      if (this.selectedTask === '') { return false; }
+      this.viewTask('');
+      return true;
+    }
     this.settingsLevel--;
     return true;
   }
@@ -379,13 +501,13 @@ struct Index {
         Text(this.nodeId).fontSize(12).copyOption(CopyOptions.LocalDevice)
         Text(this.status).fontSize(14)
         Text('聊天模式 ' + this.chatView.mode + ' · 探测 ' + this.chatView.attempts +
-          ' · 同步位置 ' + this.chatView.cursor + ' · 待发送 ' + this.chatView.queued).fontSize(13)
-        if (this.chatView.problem !== '') { Text('最近同步未完成（' + this.chatView.problem + '）').fontSize(13) }
+          ' · 同步位置 ' + this.chatView.cursor + ' · 本机队列 ' + this.chatView.queued).fontSize(13)
+        if (this.chatView.problem !== '') { Text(chatStatusLabel(this.chatView)).fontSize(13) }
         if (this.chatView.queueDetails !== '') {
           Text(this.chatView.queueDetails).fontSize(12).copyOption(CopyOptions.LocalDevice)
         }
-        Button('重新连接聊天').enabled(this.chatReady && this.foreground)
-          .onClick((): void => { if (this.chat !== null) { this.chat.refresh(); } })
+        Button('重新连接聊天').enabled(this.foreground && this.ready)
+          .onClick((): void => { this.retryChat(); })
         TextArea({ text: this.enrollment, placeholder: '导入原 mesh-enrollment/1（使用上方节点 ID、interactive 模式）' })
           .height(140).onChange((value: string) => {
             if (value !== this.enrollment) { this.enrollment = value; this.setSharing(false); }
@@ -472,11 +594,17 @@ struct Index {
       Stack() {
         if (this.settingsLevel === 0) {
           ChatHome({ view: this.chatView, foreground: this.foreground, ready: this.chatReady,
-            notice: this.chatNotice, picking: this.chatPicking, saving: this.chatSaving, deciding: this.chatDeciding,
+            notice: this.draftSaveFailed ? '草稿尚未保存，请保留当前页面并检查本机存储' :
+              this.waitingForPosition ? '接续位置尚未同步，操作本机可取消等待' : this.chatNotice,
+            taskId: this.selectedTask, anchor: this.chatAnchor,
+            onTask: (taskId: string): void => { this.viewTask(taskId); },
+            onAnchored: (): void => { this.chatAnchor = ''; },
+            onVisible: (eventId: string): void => { this.visibleEvent = eventId; this.publishPosition(); },
+            picking: this.chatPicking, saving: this.chatSaving, deciding: this.chatDeciding,
             attachments: this.chatAttachments, draft: this.chatDraft,
             onDraft: (value: string): void => { this.chatDraft = value; },
             onSettings: (): void => { this.settingsLevel = 1; },
-            onRetry: (): void => { if (this.chat !== null) { this.chat.refresh(); } },
+            onRetry: (): void => { this.retryChat(); },
             onSend: (): void => { this.sendChat(); },
             onPick: (): void => { this.pickChatAttachments(); },
             onDiscard: (value: ChatAttachment): void => { this.discardChatAttachment(value); },
@@ -488,5 +616,10 @@ struct Index {
         }
       }.width('100%').layoutWeight(1)
     }.width('100%').height('100%')
+      .onTouch((event: TouchEvent): void => { if (event.type === TouchType.Down) { this.rememberInteraction(); } })
+      .onKeyEvent((event: KeyEvent): boolean => {
+        if (event.type === KeyType.Down) { this.rememberInteraction(); }
+        return false;
+      })
   }
 }

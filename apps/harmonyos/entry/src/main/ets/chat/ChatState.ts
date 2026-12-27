@@ -25,11 +25,14 @@ export interface ChatEvent {
   attachments: ChatAttachment[];
 }
 
-export interface ChatPending {
-  event_id: string;
-  created_at_ms: number;
+export interface ChatDraft {
   text: string;
   attachments: ChatAttachment[];
+}
+
+export interface ChatPending extends ChatDraft {
+  event_id: string;
+  created_at_ms: number;
   branch_id?: string;
   accepted?: boolean;
 }
@@ -38,12 +41,16 @@ export interface ChatApproval {
   interaction_id: string;
   task_id: string;
   prompt: string;
+  // Local journal state. Neither flag can be supplied by the feed.
+  attempted?: boolean;
+  stale?: boolean;
 }
 
 export interface ChatEvents {
   events: ChatEvent[];
   next_cursor: number;
   approvals: ChatApproval[];
+  approvals_incomplete?: boolean;
   mode: string;
 }
 
@@ -53,12 +60,14 @@ export interface ChatJournal {
   cursor: number;
   events: ChatEvent[];
   queue: ChatPending[];
+  draft?: ChatDraft;
   branch_id: string;
   approvals: ChatApproval[];
 }
 
 export interface ChatRow {
   event_id: string;
+  task_id?: string;
   role: string;
   text: string;
   created_at_ms: number | null;
@@ -78,6 +87,48 @@ export interface ChatView {
   problem: string;
   queueDetails: string;
   reachable: boolean;
+  syncedMeshId: string;
+  approvalsIncomplete: boolean;
+}
+
+export function navigableRow(row: ChatRow): boolean {
+  return row.source === 'message' || row.source === 'reply' || row.source === 'history';
+}
+
+export function chatProblem(message: string): string {
+  switch (message) {
+    case 'chat_journal_full': return 'storage_full';
+    case 'chat_journal_size': return 'storage_size';
+    case 'chat_journal_write': return 'storage_write';
+    case 'chat_outbox_storage': return 'storage_outbox';
+    case 'chat_attachment_read': return 'storage_attachment';
+    case 'chat_original_session_required':
+    case 'chat_original_credential_required':
+    case 'chat_original_route_changed':
+    case 'chat_original_receipt_changed': return 'session';
+    case 'chat_network_unavailable':
+    case 'chat_request_timeout': return 'offline';
+    default: return 'sync';
+  }
+}
+
+export function chatStatusLabel(view: ChatView): string {
+  switch (view.problem) {
+    case 'storage_read': return '无法读取本机聊天记录，已保留原文件';
+    case 'storage_size': return '本机聊天记录大小异常，已保留原文件';
+    case 'storage_full': return '本机聊天记录已达容量上限，无法保存';
+    case 'storage_write': return '无法写入聊天记录，请检查本机存储';
+    case 'storage_outbox': return '无法读写本机发件箱，原消息已保留';
+    case 'storage_attachment': return '无法读取本机附件，原消息已保留';
+    case 'session': return '请核对原设备身份、会话与授权';
+    case 'sync': return '同步未完成，稍后按原记录重试';
+    case 'offline': return '离线 · 已入队的消息保存在本机';
+  }
+  if (view.mode === 'unconfigured') { return '在设置中导入设备配置后连接'; }
+  if (view.mode === 'paused') { return '已暂停'; }
+  if (view.mode === 'connecting' || !view.reachable) { return '正在连接 AMITA'; }
+  if (view.mode === 'independent') { return '独立对话 · 恢复连接后同步'; }
+  return '已连接 · 与 Claw 共用对话';
 }
 
 // Display only the authority's known receipt states, never arbitrary wire text.
@@ -105,12 +156,15 @@ export function chatReceiptLabel(state: string): string {
     case 'failed': return '处理失败';
     case 'cancelled': return '已取消';
     case 'sent': return '已发送';
+    case 'awaiting_receipt': return '待核对原回执';
+    case 'accepted': return '已接收，待同步';
     default: return '';
   }
 }
 
 export function initialChatView(): ChatView {
-  return { rows: [], approvals: [], queued: 0, attempts: 0, cursor: 0, mode: 'connecting', problem: '', queueDetails: '', reachable: false };
+  return { rows: [], approvals: [], queued: 0, attempts: 0, cursor: 0, mode: 'connecting', problem: '',
+    queueDetails: '', reachable: false, syncedMeshId: '', approvalsIncomplete: false };
 }
 
 export function freshChatJournal(nodeId: string, sessionId: string): ChatJournal {
@@ -119,19 +173,22 @@ export function freshChatJournal(nodeId: string, sessionId: string): ChatJournal
 
 function eventRow(event: ChatEvent): ChatRow {
   return { event_id: event.event_id, role: event.role, text: event.text, created_at_ms: event.created_at_ms,
+    task_id: event.kind === 'message' && event.role === 'user' ? event.task_id ?? '' : '',
     attachments: event.attachments, source: event.kind, sending: event.kind === 'delta', progress: '' };
 }
 
-export function chatRows(journal: ChatJournal): ChatRow[] {
+export function chatRows(journal: ChatJournal, uncertain?: Set<string>): ChatRow[] {
   const rows: ChatRow[] = [];
   const partials: Map<string, ChatRow> = new Map();
   const originalEvents: Set<string> = new Set();
   const answered: Set<string> = new Set();
   const progress: Map<string, string> = new Map();
+  const taskProgress: Map<string, ChatEvent> = new Map();
   for (const event of journal.events) {
     const group: string = event.reply_to || event.task_id || event.event_id;
     if (event.kind === 'receipt') {
       if (event.state) { progress.set(group, event.state); }
+      if (event.task_id && event.state) { taskProgress.set(event.task_id, event); }
       continue;
     }
     if (event.kind === 'delta') {
@@ -144,13 +201,18 @@ export function chatRows(journal: ChatJournal): ChatRow[] {
   }
   for (const pending of journal.queue) {
     if (!originalEvents.has(pending.event_id)) {
+      const progress = pending.accepted === true ? 'accepted' :
+        uncertain?.has(pending.event_id) === true ? 'awaiting_receipt' : '';
       rows.push({ event_id: pending.event_id, role: 'user', text: pending.text,
         created_at_ms: pending.created_at_ms, attachments: pending.attachments, source: 'local',
-        sending: pending.accepted !== true, progress: pending.accepted === true ? 'sent' : '' });
+        sending: progress === '', progress: progress });
     }
   }
   for (const row of rows) {
-    if (row.role === 'user' && progress.has(row.event_id)) { row.progress = progress.get(row.event_id) as string; }
+    if (row.task_id) {
+      const receipt = taskProgress.get(row.task_id);
+      if (receipt?.reply_to === row.event_id) { row.progress = receipt.state ?? ''; }
+    } else if (row.role === 'user' && progress.has(row.event_id)) { row.progress = progress.get(row.event_id) as string; }
   }
   partials.forEach((row: ChatRow, key: string): void => {
     if (!answered.has(key.slice(0, key.indexOf('|')))) { rows.push(row); }
@@ -158,16 +220,44 @@ export function chatRows(journal: ChatJournal): ChatRow[] {
   return rows.sort((left: ChatRow, right: ChatRow): number => (left.created_at_ms ?? 0) - (right.created_at_ms ?? 0));
 }
 
+function mergeApprovals(previous: ChatApproval[], page: ChatEvents): ChatApproval[] {
+  const items: Map<string, ChatApproval> = new Map();
+  for (const item of page.approvals) {
+    if (typeof item.interaction_id !== 'string' || !item.interaction_id || typeof item.task_id !== 'string' ||
+        !item.task_id || typeof item.prompt !== 'string' || items.has(item.interaction_id)) {
+      throw new Error('chat_invalid_approval');
+    }
+    items.set(item.interaction_id, { interaction_id: item.interaction_id, task_id: item.task_id, prompt: item.prompt });
+  }
+  for (const old of previous) {
+    const current = items.get(old.interaction_id);
+    if (current !== undefined && (current.task_id !== old.task_id || current.prompt !== old.prompt)) {
+      throw new Error('chat_original_receipt_changed');
+    }
+    // A missing row can mean a partial page, another device's decision or an
+    // ended lease. A write attempt stays read-only until its own receipt.
+    if (old.attempted === true) { items.set(old.interaction_id, old); }
+    else if (current === undefined && page.approvals_incomplete === true) {
+      items.set(old.interaction_id, { interaction_id: old.interaction_id, task_id: old.task_id,
+        prompt: old.prompt, stale: true });
+    }
+  }
+  return Array.from(items.values());
+}
+
 export function mergeChatEvents(journal: ChatJournal, page: ChatEvents): void {
   if (!Number.isSafeInteger(page.next_cursor) || page.next_cursor < journal.cursor ||
-      !Array.isArray(page.events) || !Array.isArray(page.approvals)) {
+      !Array.isArray(page.events) || !Array.isArray(page.approvals) ||
+      (page.approvals_incomplete !== undefined && typeof page.approvals_incomplete !== 'boolean')) {
     throw new Error('chat_invalid_event_page');
   }
+  const approvals = mergeApprovals(journal.approvals, page);
   const identities: Set<string> = new Set(journal.events.map((event: ChatEvent): string => event.event_id));
   let sequence: number = journal.cursor;
   for (const event of page.events) {
     if (!Number.isSafeInteger(event.sequence) || event.sequence <= sequence || event.sequence > page.next_cursor ||
         typeof event.event_id !== 'string' || typeof event.text !== 'string' || !Array.isArray(event.attachments) ||
+        (event.task_id !== undefined && event.task_id !== null && typeof event.task_id !== 'string') ||
         (event.created_at_ms !== null && !Number.isSafeInteger(event.created_at_ms))) {
       throw new Error('chat_invalid_event');
     }
@@ -188,5 +278,5 @@ export function mergeChatEvents(journal: ChatJournal, page: ChatEvents): void {
   journal.queue = journal.queue.filter((pending: ChatPending): boolean => !identities.has(pending.event_id));
   if (journal.events.length > 1000) { journal.events = journal.events.slice(-1000); }
   journal.cursor = page.next_cursor;
-  journal.approvals = page.approvals;
+  journal.approvals = approvals;
 }

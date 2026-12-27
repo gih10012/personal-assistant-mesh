@@ -7,7 +7,8 @@ import { ApprovalSurface } from '../control/ApprovalSurface';
 import { WorkConfig, validateWorkConfig } from '../core/WorkProtocol';
 import { NodeCredential, NodeCredentialStore } from '../security/NodeCredentialStore';
 import { CHAT_CHUNK_BYTES, CHAT_MAX_FILE_BYTES, CHAT_MAX_FILES, CHAT_MAX_LOCAL_MESSAGES, CHAT_MAX_TEXT_BYTES,
-  ChatApproval, ChatAttachment, ChatEvents, ChatJournal, ChatPending, ChatView, chatRows, mergeChatEvents } from './ChatState';
+  ChatApproval, ChatAttachment, ChatDraft, ChatEvent, ChatEvents, ChatJournal, ChatPending, ChatView,
+  chatProblem, chatRows, mergeChatEvents } from './ChatState';
 import { PhoneChatStore } from './PhoneChatStore';
 import { ChatRequest, PhoneChatOutbox } from './PhoneChatOutbox';
 
@@ -16,12 +17,13 @@ const PROBE_BUDGET_MS: number = 10000;
 const SHARED_RECHECK_MS: number = 10000;
 
 interface AttachmentRequest extends ChatRequest { attachment_id: string; offset: number; }
-interface DecisionRequest extends ChatRequest { interaction_id: string; decision: string; }
+interface ApprovalRequest extends ChatRequest { interaction_id: string; task_id: string; }
+interface DecisionRequest extends ApprovalRequest { decision: string; }
 interface OwnerPushRequest extends ChatRequest { token: string; }
 interface OwnerPushReply { format: string; enabled: boolean; bound: boolean; }
 interface EventsRequest extends ChatRequest { after: number; limit: number; interaction_id?: string; }
 interface ChatAvailability { mode: string; available: boolean; foreground_routing?: boolean; }
-interface ChatDecisionReceipt { interaction_id: string; decision: string; }
+interface ChatDecisionReceipt { interaction_id: string; task_id: string; decision?: string; status?: string; }
 interface ChatDownloadChunk { attachment_id: string; base64: string; next_offset: number; total: number; }
 
 export class PhoneChatClient {
@@ -39,6 +41,8 @@ export class PhoneChatClient {
   private lastProbe: number = 0;
   private reachable: boolean = false;
   private busy: boolean = false;
+  private checkOutbox: boolean = true;
+  private uncertain: Set<string> = new Set();
   private foreground: boolean = false;
   private generation: number = 0;
   private timer: number = -1;
@@ -48,6 +52,10 @@ export class PhoneChatClient {
   private focusRouting: boolean = false;
   private interaction: string = '';
   private interactionAt: number = 0;
+  private syncedRoute: string = '';
+  private approvalsIncomplete: boolean = false;
+  private approvalVersion: number = 0;
+  private deciding: boolean = false;
 
   constructor(context: common.UIAbilityContext, nodeId: string, config: () => WorkConfig | null,
     notify: (view: ChatView) => void) {
@@ -63,9 +71,12 @@ export class PhoneChatClient {
     if (this.foreground === foreground) { return; }
     this.foreground = foreground;
     this.generation++;
+    this.busy = false;
     this.reachable = false;
+    this.syncedRoute = '';
     if (this.timer !== -1) { clearInterval(this.timer); this.timer = -1; }
     if (foreground) {
+      this.checkOutbox = true;
       this.interaction = util.generateRandomUUID();
       this.interactionAt = AppStorage.get<number>('amitaInteractionAt') ?? 0;
       this.focusRouting = false;
@@ -83,22 +94,42 @@ export class PhoneChatClient {
   }
 
   refresh(): void {
+    this.checkOutbox = true;
     this.lastProbe = 0;
     this.nextSync = 0;
     this.nextPush = 0;
     this.tick();
   }
 
+  draft(): ChatDraft | null {
+    const draft = this.journal.draft;
+    if (draft === undefined) { return null; }
+    return { text: draft.text, attachments: draft.attachments.slice() };
+  }
+
+  saveDraft(text: string, attachments: ChatAttachment[]): void {
+    const current = this.journal.draft;
+    if ((current?.text ?? '') === text &&
+        JSON.stringify(current?.attachments ?? []) === JSON.stringify(attachments)) { return; }
+    const next = this.copyJournal();
+    if (text === '' && attachments.length === 0) { next.draft = undefined; }
+    else { next.draft = { text: text, attachments: attachments.slice() }; }
+    this.save(next);
+  }
+
   enqueue(text: string, attachments: ChatAttachment[]): void {
     const content: string = text.trim();
-    if (!this.foreground || new util.TextEncoder().encodeInto(content).length > CHAT_MAX_TEXT_BYTES ||
-        (content.length === 0 && attachments.length === 0) || attachments.length > CHAT_MAX_FILES ||
-        this.journal.queue.length >= CHAT_MAX_LOCAL_MESSAGES) {
+    if (!this.foreground || (content.length === 0 && attachments.length === 0) || attachments.length > CHAT_MAX_FILES) {
       throw new Error('chat_message_not_queued');
     }
+    if (this.journal.queue.length >= CHAT_MAX_LOCAL_MESSAGES) { throw new Error('chat_queue_full'); }
+    if (new util.TextEncoder().encodeInto(content).length > CHAT_MAX_TEXT_BYTES) { throw new Error('chat_message_too_long'); }
     const event: ChatPending = { event_id: 'phone-' + util.generateRandomUUID(), created_at_ms: Date.now(),
       text: content, attachments: attachments.slice() };
     const next: ChatJournal = this.copyJournal();
+    // One atomic journal replace moves the draft into the outbox. On failure
+    // the caller retains the editable text and all original attachment IDs.
+    next.draft = undefined;
     next.queue.push(event);
     this.save(next);
     this.publish();
@@ -111,7 +142,15 @@ export class PhoneChatClient {
     return this.store.pick(count);
   }
 
-  discard(attachment: ChatAttachment): void { this.store.remove(attachment.attachment_id); }
+  discard(attachment: ChatAttachment): void {
+    const matches = (item: ChatAttachment): boolean => item.attachment_id === attachment.attachment_id;
+    if (this.journal.draft?.attachments.some(matches) ||
+        this.journal.queue.some((item: ChatPending): boolean => item.attachments.some(matches)) ||
+        this.journal.events.some((item: ChatEvent): boolean => item.attachments.some(matches))) {
+      throw new Error('chat_attachment_in_use');
+    }
+    this.store.remove(attachment.attachment_id);
+  }
 
   async exportAttachment(attachment: ChatAttachment): Promise<boolean> {
     if (!this.foreground || attachment.bytes <= 0 || attachment.bytes > CHAT_MAX_FILE_BYTES) {
@@ -138,22 +177,76 @@ export class PhoneChatClient {
     return this.store.exportAttachment(attachment);
   }
 
-  async decide(approval: ChatApproval, decision: string): Promise<void> {
-    if (!this.foreground || !this.reachable || (decision !== 'accept' && decision !== 'decline') ||
-        !this.journal.approvals.some((current: ChatApproval): boolean =>
-          current.interaction_id === approval.interaction_id && current.task_id === approval.task_id &&
-          current.prompt === approval.prompt)) { throw new Error('chat_original_approval_required'); }
-    const payload: DecisionRequest = { session_id: this.sessionId(), interaction_id: approval.interaction_id, decision: decision };
-    const raw: string = await this.exchange('mesh_chat_approve', payload, 8000, this.generation);
+  private originalApproval(approval: ChatApproval): ChatApproval {
+    const current = this.journal.approvals.find((item: ChatApproval): boolean =>
+      item.interaction_id === approval.interaction_id && item.task_id === approval.task_id && item.prompt === approval.prompt);
+    if (current === undefined) { throw new Error('chat_original_approval_required'); }
+    return current;
+  }
+
+  private async approvalStatus(payload: ApprovalRequest, expected: number): Promise<string> {
+    const raw = await this.exchange('mesh_chat_approval_status', payload, 4000, expected);
     const receipt: ChatDecisionReceipt = JSON.parse(raw) as ChatDecisionReceipt;
-    if (receipt.interaction_id !== approval.interaction_id || receipt.decision !== decision) {
-      throw new Error('chat_decision_unconfirmed');
+    if (receipt.interaction_id === payload.interaction_id && receipt.task_id === payload.task_id) {
+      if (receipt.status === 'resolved' && (receipt.decision === 'accept' || receipt.decision === 'decline')) {
+        return receipt.decision;
+      }
+      if (receipt.decision === undefined && (receipt.status === 'pending' || receipt.status === 'expired')) {
+        return receipt.status;
+      }
     }
-    const next: ChatJournal = this.copyJournal();
-    next.approvals = next.approvals.filter((current: ChatApproval): boolean => current.interaction_id !== approval.interaction_id);
-    this.save(next);
-    this.publish();
-    this.nextSync = 0;
+    throw new Error('chat_decision_unconfirmed');
+  }
+
+  async decide(approval: ChatApproval, decision: string): Promise<string> {
+    if (this.deciding || !this.reachable || !this.syncedRoute ||
+        (decision !== 'accept' && decision !== 'decline' && decision !== 'check')) {
+      throw new Error('chat_original_approval_required');
+    }
+    const expected = this.generation;
+    const route = this.syncedRoute;
+    this.assertRoute(expected, route);
+    const original = this.originalApproval(approval);
+    const lookup: ApprovalRequest = { session_id: this.sessionId(), interaction_id: original.interaction_id,
+      task_id: original.task_id };
+    this.deciding = true;
+    try {
+      // Another device may already have answered. An unknown outcome only
+      // authorizes the read path, including after process or session restore.
+      let outcome = await this.approvalStatus(lookup, expected);
+      this.assertRoute(expected, route);
+      if (outcome === 'pending') {
+        const current = this.originalApproval(original);
+        if (decision === 'check' || current.stale || current.attempted) { return 'pending'; }
+        const attempted = this.copyJournal();
+        attempted.approvals = attempted.approvals.map((item: ChatApproval): ChatApproval =>
+          item.interaction_id === original.interaction_id ? { interaction_id: original.interaction_id,
+            task_id: original.task_id, prompt: original.prompt, attempted: true } : item);
+        this.save(attempted);
+        this.approvalVersion++;
+        this.publish();
+        const payload: DecisionRequest = { session_id: lookup.session_id, interaction_id: lookup.interaction_id,
+          task_id: lookup.task_id, decision: decision };
+        try {
+          const raw = await this.exchange('mesh_chat_approve', payload, 8000, expected);
+          const receipt = JSON.parse(raw) as ChatDecisionReceipt;
+          if (receipt.interaction_id !== payload.interaction_id || receipt.task_id !== payload.task_id ||
+              receipt.decision !== decision) { throw new Error('chat_decision_unconfirmed'); }
+          outcome = decision;
+        } catch (_) {
+          this.assertRoute(expected, route);
+          outcome = await this.approvalStatus(lookup, expected);
+        }
+        this.assertRoute(expected, route);
+        if (outcome === 'pending') { return outcome; }
+      }
+      const next = this.copyJournal();
+      next.approvals = next.approvals.filter((item: ChatApproval): boolean => item.interaction_id !== original.interaction_id);
+      this.save(next);
+      this.approvalVersion++;
+      this.publish();
+      return outcome;
+    } finally { this.deciding = false; this.nextSync = 0; }
   }
 
   private async tick(): Promise<void> {
@@ -163,8 +256,10 @@ export class PhoneChatClient {
     try {
       const configuration: WorkConfig | null = this.config();
       if (configuration === null) {
+        this.problem = '';
         this.mode = 'unconfigured';
         this.reachable = false;
+        this.syncedRoute = '';
         return;
       }
       if (this.journal.session_id.length === 0) {
@@ -172,28 +267,44 @@ export class PhoneChatClient {
         next.session_id = configuration.session_id;
         this.save(next);
       }
+      if (configuration.session_id !== this.sessionId() || configuration.node_id !== this.journal.node_id) {
+        throw new Error('chat_original_session_required');
+      }
+      if (this.checkOutbox) {
+        await this.restoreReceipts(expected);
+        this.assertForeground(expected);
+        this.checkOutbox = false;
+      }
       if (this.lastProbe === 0 || (this.mode === 'independent' && Date.now() - this.lastProbe >= SHARED_RECHECK_MS)) {
         await this.probe(expected);
       }
+      this.assertForeground(expected);
       await this.syncEvents(expected);
+      this.assertForeground(expected);
       const pending: ChatPending | undefined = this.journal.queue.find((event: ChatPending): boolean => event.accepted !== true);
       if (pending !== undefined) {
         await this.send(pending, expected);
+        this.assertForeground(expected);
         await this.syncEvents(expected);
+        this.assertForeground(expected);
       }
       this.problem = '';
       this.nextSync = Date.now() + (this.journal.queue.length === 0 ? 1250 : 250);
       if (!this.pushBusy && Date.now() >= this.nextPush) { this.syncOwnerPush(expected); }
     } catch (error) {
       if (expected === this.generation) {
-        this.problem = (error as Error).message === 'chat_journal_size' ? 'storage' : 'sync';
+        this.problem = chatProblem((error as Error).message);
+        if (this.problem.startsWith('storage')) { this.checkOutbox = true; }
         this.reachable = false;
+        this.syncedRoute = '';
         this.nextSync = Date.now() + 2500;
         if (this.mode === 'shared') { this.lastProbe = 0; }
       }
     } finally {
-      this.busy = false;
-      this.publish();
+      if (expected === this.generation) {
+        this.busy = false;
+        this.publish();
+      }
     }
   }
 
@@ -246,6 +357,7 @@ export class PhoneChatClient {
       try {
         const payload: ChatRequest = { session_id: this.sessionId() };
         const raw: string = await this.exchange('mesh_chat_status', payload, timeout, expected);
+        this.assertForeground(expected);
         const status: ChatAvailability = JSON.parse(raw) as ChatAvailability;
         this.focusRouting = status.foreground_routing === true;
         this.reachable = true;
@@ -255,7 +367,11 @@ export class PhoneChatClient {
           this.publish();
           return;
         }
-      } catch (_) { this.reachable = false; }
+      } catch (error) {
+        this.assertForeground(expected);
+        if (chatProblem((error as Error).message) === 'session') { throw error as Error; }
+        this.reachable = false;
+      }
     }
     this.assertForeground(expected);
     if (this.journal.branch_id === '') {
@@ -269,7 +385,11 @@ export class PhoneChatClient {
   }
 
   private async syncEvents(expected: number): Promise<void> {
+    const configuration = this.config();
+    if (configuration === null) { throw new Error('chat_original_session_required'); }
+    const route = this.routeIdentity(configuration);
     const payload: EventsRequest = { session_id: this.sessionId(), after: this.journal.cursor, limit: 32 };
+    const approvalVersion = this.approvalVersion;
     if (this.focusRouting) {
       const touched = AppStorage.get<number>('amitaInteractionAt') ?? 0;
       if (touched !== this.interactionAt) {
@@ -279,21 +399,59 @@ export class PhoneChatClient {
       payload.interaction_id = this.interaction;
     }
     const raw: string = await this.exchange('mesh_chat_events', payload, 4000, expected);
+    this.assertRoute(expected, route);
     const page: ChatEvents = JSON.parse(raw) as ChatEvents;
     const next: ChatJournal = this.copyJournal();
     mergeChatEvents(next, page);
+    // An older in-flight page cannot undo a decision or its attempted marker.
+    if (approvalVersion !== this.approvalVersion) { next.approvals = this.journal.approvals.slice(); }
     if (next.cursor !== this.journal.cursor || next.queue.length !== this.journal.queue.length ||
         JSON.stringify(next.approvals) !== JSON.stringify(this.journal.approvals)) { this.save(next); }
+    this.syncedRoute = route;
+    this.approvalsIncomplete = page.approvals_incomplete === true;
+    this.problem = '';
     this.reachable = true;
     this.publish();
+  }
+
+  private async restoreReceipts(expected: number): Promise<void> {
+    const pending = this.journal.queue.filter((item: ChatPending): boolean => item.accepted !== true);
+    if (pending.length === 0) { return; }
+    const accepted: Set<string> = new Set();
+    const outbox = await PhoneChatOutbox.open(this.context, this.store);
+    try {
+      for (const item of pending) {
+        this.assertForeground(expected);
+        const receipt = await outbox.receipt(this.journal.node_id, this.sessionId(), item);
+        this.assertForeground(expected);
+        if (receipt === null) { continue; }
+        this.uncertain.add(item.event_id);
+        if (receipt.task !== '') { accepted.add(item.event_id); }
+      }
+    } finally { await outbox.close(); }
+    this.assertForeground(expected);
+    if (accepted.size > 0) {
+      // Preserve edits made while the scheduled sender's receipts were read.
+      const next = this.copyJournal();
+      for (const item of next.queue) {
+        if (accepted.has(item.event_id)) { item.accepted = true; }
+      }
+      this.save(next);
+    }
   }
 
   private async send(event: ChatPending, expected: number): Promise<void> {
     const outbox = await PhoneChatOutbox.open(this.context, this.store);
     try {
-      await outbox.deliver(this.journal.node_id, this.sessionId(), event,
-        async (): Promise<string> => this.mode === 'independent' ? this.journal.branch_id : '',
-        (action: string, args: ChatRequest, timeout: number): Promise<string> => this.exchange(action, args, timeout, expected));
+      this.assertForeground(expected);
+      await outbox.deliver(this.journal.node_id, this.sessionId(), event, async (): Promise<string> => {
+        this.assertForeground(expected);
+        return this.mode === 'independent' ? this.journal.branch_id : '';
+      }, (action: string, args: ChatRequest, timeout: number): Promise<string> => {
+        this.assertForeground(expected);
+        if (action === 'mesh_chat_send') { this.uncertain.add(event.event_id); }
+        return this.exchange(action, args, timeout, expected);
+      });
     } finally { await outbox.close(); }
     this.assertForeground(expected);
     const next: ChatJournal = this.copyJournal();
@@ -301,6 +459,7 @@ export class PhoneChatClient {
     if (original !== undefined) {
       original.accepted = true;
       this.save(next);
+      this.publish();
     }
   }
 
@@ -313,6 +472,16 @@ export class PhoneChatClient {
     if (expected !== this.generation || !this.foreground) { throw new Error('chat_foreground_required'); }
   }
 
+  private routeIdentity(config: WorkConfig): string {
+    return JSON.stringify([config.node_id, config.session_id, config.mesh_id, config.authority_id, config.resource_url]);
+  }
+
+  private assertRoute(expected: number, original: string): void {
+    this.assertForeground(expected);
+    const current = this.config();
+    if (current === null || this.routeIdentity(current) !== original) { throw new Error('chat_original_session_required'); }
+  }
+
   private async exchange(action: string, argumentsValue: ChatRequest, timeout: number, expected: number): Promise<string> {
     this.assertForeground(expected);
     const config: WorkConfig | null = this.config();
@@ -320,8 +489,9 @@ export class PhoneChatClient {
       throw new Error('chat_original_session_required');
     }
     validateWorkConfig(config, this.journal.node_id);
+    const route = this.routeIdentity(config);
     const credential: NodeCredential | null = await this.credentials.load();
-    this.assertForeground(expected);
+    this.assertRoute(expected, route);
     if (credential === null || credential.nodeId !== config.node_id || !credential.scope?.includes('phone:node')) {
       throw new Error('chat_original_credential_required');
     }
@@ -337,9 +507,9 @@ export class PhoneChatClient {
           extraData: JSON.stringify({ action: action, arguments: argumentsValue }),
           expectDataType: http.HttpDataType.STRING, connectTimeout: timeout, readTimeout: timeout,
           usingCache: false, maxLimit: 1048576, maxRedirects: 0
-        }).then(resolve, reject);
+        }).then(resolve, (): void => { reject(new Error('chat_network_unavailable')); });
       });
-      this.assertForeground(expected);
+      this.assertRoute(expected, route);
       if (response.responseCode !== 200 || typeof response.result !== 'string') { throw new Error('chat_request_unconfirmed'); }
       return response.result;
     } finally {
@@ -353,14 +523,31 @@ export class PhoneChatClient {
       events: this.journal.events.slice(), queue: this.journal.queue.map((item: ChatPending): ChatPending =>
         ({ event_id: item.event_id, created_at_ms: item.created_at_ms, text: item.text,
           attachments: item.attachments, branch_id: item.branch_id, accepted: item.accepted })),
-      branch_id: this.journal.branch_id, approvals: this.journal.approvals.slice() };
+      branch_id: this.journal.branch_id, draft: this.journal.draft, approvals: this.journal.approvals.slice() };
   }
 
-  private save(next: ChatJournal): void { this.store.save(next); this.journal = next; }
+  private save(next: ChatJournal): void {
+    try { this.store.save(next); }
+    catch (error) {
+      const message = (error as Error).message;
+      const reason = message === 'chat_journal_full' || message === 'chat_journal_size' ? message : 'chat_journal_write';
+      this.problem = chatProblem(reason);
+      this.reachable = false;
+      this.publish();
+      throw new Error(reason);
+    }
+    this.journal = next;
+    this.uncertain = new Set(next.queue.filter((item: ChatPending): boolean =>
+      item.accepted !== true && this.uncertain.has(item.event_id)).map((item: ChatPending): string => item.event_id));
+  }
 
   private publish(): void {
     const pending: ChatPending[] = this.journal.queue.filter((item: ChatPending): boolean => item.accepted !== true);
-    this.notify({ rows: chatRows(this.journal), approvals: this.journal.approvals.slice(),
+    const configuration = this.config();
+    this.notify({ rows: chatRows(this.journal, this.uncertain), approvals: this.journal.approvals.slice(),
+      syncedMeshId: this.foreground && this.reachable && configuration !== null &&
+        this.routeIdentity(configuration) === this.syncedRoute ? configuration.mesh_id : '',
+      approvalsIncomplete: this.approvalsIncomplete,
       queued: pending.length, attempts: this.attempts, cursor: this.journal.cursor, mode: this.mode, problem: this.problem,
       reachable: this.reachable, queueDetails: pending.map((item: ChatPending): string =>
         item.event_id + ' · ' + new Date(item.created_at_ms).toLocaleString()).join('\n') });

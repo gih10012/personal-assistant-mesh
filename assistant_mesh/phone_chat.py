@@ -15,7 +15,7 @@ from .entrance_media import _directory, _write_once, message_metadata
 from .store import Conflict
 
 ACTIONS = frozenset('mesh_chat_' + name for name in (
-    'status', 'send', 'events', 'approve', 'upload', 'attachment', 'merge'))
+    'status', 'send', 'events', 'approve', 'approval_status', 'upload', 'attachment', 'merge'))
 CHUNK = 48 * 1024
 MAX_MEDIA = 32 * 1024 * 1024
 EVENT_PAGE_BYTES = 1024 * 1024  # PhoneChatClient HTTP maxLimit
@@ -294,6 +294,8 @@ class PhoneChat:
                 return self._events(db, args)
             if action == 'mesh_chat_approve':
                 return self._approve(db, args)
+            if action == 'mesh_chat_approval_status':
+                return self._approval_status(db, args)
             if action == 'mesh_chat_upload':
                 return self._upload(db, node, args)
             if action == 'mesh_chat_merge':
@@ -619,15 +621,35 @@ class PhoneChat:
             remaining -= size
         return page
 
+    def _approval_row(self, db, args):
+        identity = _text(args['interaction_id'], 1024)
+        row = db.execute(f"""SELECT i.* FROM interactions i
+            WHERE i.id=? AND i.kind='approval' AND {APPROVAL_VISIBLE}""",
+            (identity, self.policy['conversation_id'])).fetchone()
+        if row is None or ('task_id' in args and args['task_id'] != row['task_id']):
+            raise PermissionError('phone_chat_interaction_not_visible')
+        return row
+
+    def _approval_status(self, db, args):
+        """Read the original decision, including after the task lease ends."""
+        _fields(args, ('interaction_id', 'task_id'))
+        row = self._approval_row(db, args)
+        result = {'interaction_id': row['id'], 'task_id': row['task_id']}
+        if row['answer'] is not None:
+            answer = json.loads(row['answer'])
+            self.store._validate_interaction_answer(row, answer)
+            return dict(result, status='resolved', decision=answer['decision'])
+        task = db.execute('SELECT * FROM tasks WHERE id=?', (row['task_id'],)).fetchone()
+        return dict(result, status='pending' if self.store._interaction_is_live(db, task, row) else 'expired')
+
     def _approve(self, db, args):
-        _fields(args, ('interaction_id','decision'))
-        identity, decision = _text(args['interaction_id'],1024),args['decision']
+        # Older clients supply just the interaction ID and decision.
+        _fields(args, ('interaction_id', 'decision'), ('task_id',))
+        decision = args['decision']
         if decision not in ('accept','decline'):
             raise ValueError('phone_chat_decision_invalid')
-        row = db.execute(f"""SELECT i.* FROM interactions i WHERE i.id=? AND i.kind='approval'
-            AND {APPROVAL_VISIBLE}""", (identity, self.policy['conversation_id'])).fetchone()
-        if row is None:
-            raise PermissionError('phone_chat_interaction_not_visible')
+        row = self._approval_row(db, args)
+        identity = row['id']
         answer={'decision':decision}
         if row['answer']:
             if json.loads(row['answer'])!=answer:

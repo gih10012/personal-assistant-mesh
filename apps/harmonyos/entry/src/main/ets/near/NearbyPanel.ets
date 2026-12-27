@@ -13,8 +13,8 @@ const MAX_OFFERS = 8;
 @Component
 export struct NearbyPanel {
   @Prop @Watch('visibilityChanged') foreground: boolean = false;
-  @Prop nodeId: string = '';
-  @Prop meshId: string = '';
+  @Prop @Watch('bindingChanged') nodeId: string = '';
+  @Prop @Watch('bindingChanged') meshId: string = '';
   @State active: boolean = false;
   @StorageProp('meshContinuationStatus') continuationStatus: string = '';
   @State devices: string = '';
@@ -38,12 +38,27 @@ export struct NearbyPanel {
     else { this.readSelectedIdentity(); }
   }
 
+  bindingChanged(): void {
+    this.pendingImport = '';
+    this.endpoint = '';
+    this.cancel();
+  }
+
+  private selectEndpoint(value: string): void {
+    if (value === this.endpoint || this.connecting) { return; }
+    this.endpoint = value;
+    this.status = '';
+  }
+
   private cancel(): void {
     this.generation++;
     this.release?.();
     this.probe.stop();
     this.identity = null;
     this.peer = '';
+    this.offers = [];
+    this.status = '';
+    this.devices = '';
   }
 
   private async checkDevices(): Promise<void> {
@@ -76,13 +91,15 @@ export struct NearbyPanel {
 
   private async importIdentity(): Promise<void> {
     if (!this.foreground || this.connecting || this.active || !this.meshId || !this.nodeId) { return; }
+    const nodeId = this.nodeId;
+    const meshId = this.meshId;
     this.connecting = true;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const options = new picker.DocumentSelectOptions();
       options.maxSelectNumber = 1;
       const selection = await new picker.DocumentViewPicker(context).select(options);
-      if (!this.pageOpen || selection.length !== 1) { return; }
+      if (!this.pageOpen || selection.length !== 1 || this.nodeId !== nodeId || this.meshId !== meshId) { return; }
       this.pendingImport = selection[0];
       this.readSelectedIdentity();
     } catch (_) {
@@ -94,6 +111,8 @@ export struct NearbyPanel {
     if (!this.pageOpen || !this.foreground || this.pendingImport.length === 0) { return; }
     const selected = this.pendingImport;
     this.pendingImport = '';
+    this.identity = null;
+    this.peer = '';
     try {
       const file = fileIo.openSync(selected, fileIo.OpenMode.READ_ONLY);
       try {
@@ -123,7 +142,9 @@ export struct NearbyPanel {
     try {
       validateNearIdentity(this.identity, this.nodeId, this.meshId);
       await this.probe.ping(this.identity, address);
-      if (generation === this.generation) { this.status = '已验证近缘节点 · ' + this.peer; }
+      if (generation === this.generation) {
+        this.status = new Date().toLocaleTimeString() + ' · ' + this.peer + ' 返回认证回执，仅确认本次近缘可达';
+      }
     } catch (_) {
       if (generation === this.generation) { this.status = '近缘连接未确认'; }
     } finally { this.connecting = false; }
@@ -200,12 +221,13 @@ export struct NearbyPanel {
       Button(this.active ? '正在查找附近地址' : '查找附近地址')
         .enabled(this.foreground && !this.active && !this.connecting && !this.checking).onClick((): void => { this.discover(); })
       ForEach(this.offers, (address: string) => {
-        Button(address).enabled(!this.active && !this.connecting && !this.checking).onClick((): void => { this.endpoint = address; })
+        Button(address).enabled(!this.active && !this.connecting && !this.checking).onClick((): void => { this.selectEndpoint(address); })
       }, (address: string): string => address)
       Button(this.peer.length > 0 ? '更换近缘凭据 · ' + this.peer : '导入近缘凭据')
         .enabled(this.foreground && !this.active && !this.connecting && !this.checking && this.meshId.length > 0)
         .onClick((): void => { this.importIdentity(); })
-      TextInput({ text: this.endpoint, placeholder: 'IPv4 地址:端口' }).onChange((value: string): void => { this.endpoint = value; })
+      TextInput({ text: this.endpoint, placeholder: 'IPv4 地址:端口' }).enabled(this.foreground && !this.connecting)
+        .onChange((value: string): void => { this.selectEndpoint(value); })
       Button('验证近缘连接').enabled(this.foreground && !this.active && !this.connecting && !this.checking && this.peer.length > 0)
         .onClick((): void => { this.ping(); })
       if (this.status.length > 0) { Text(this.status).fontSize(12) }

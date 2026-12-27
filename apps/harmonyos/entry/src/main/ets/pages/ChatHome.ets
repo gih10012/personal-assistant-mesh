@@ -1,5 +1,5 @@
 import { CHAT_MAX_FILES, CHAT_MAX_TEXT_BYTES, ChatApproval, ChatAttachment, ChatRow, ChatView,
-  chatReceiptLabel, initialChatView } from '../chat/ChatState';
+  chatReceiptLabel, chatStatusLabel, initialChatView, navigableRow } from '../chat/ChatState';
 
 const INK: string = '#172923';
 const SECONDARY: string = '#536760';
@@ -16,6 +16,11 @@ export struct ChatHome {
   @Prop picking: boolean = false;
   @Prop saving: boolean = false;
   @Prop deciding: boolean = false;
+  @Prop taskId: string = '';
+  @Prop @Watch('onConversationChanged') anchor: string = '';
+  onTask: (taskId: string) => void = (_: string): void => {};
+  onVisible: (eventId: string) => void = (_: string): void => {};
+  onAnchored: () => void = (): void => {};
   @Prop attachments: ChatAttachment[] = [];
   @Prop draft: string = '';
   onDraft: (text: string) => void = (_: string): void => {};
@@ -36,21 +41,34 @@ export struct ChatHome {
   }
 
   onConversationChanged(): void {
-    if (!this.following) { return; }
+    if (!this.following && this.anchor === '') { return; }
     if (this.scrollTimer !== -1) { clearTimeout(this.scrollTimer); }
     this.scrollTimer = setTimeout((): void => {
       this.scrollTimer = -1;
-      if (this.following && this.view.rows.length > 0) { this.scroller.scrollEdge(Edge.Bottom); }
+      if (this.anchor !== '') {
+        const index = this.view.rows.findIndex((row: ChatRow): boolean =>
+          row.event_id === this.anchor && navigableRow(row));
+        if (index >= 0) {
+          this.following = false;
+          this.scroller.scrollToIndex(index, false, ScrollAlign.CENTER);
+        }
+        this.onAnchored();
+      } else if (this.following && this.view.rows.length > 0) { this.scroller.scrollEdge(Edge.Bottom); }
     }, 60);
   }
 
-  private statusLabel(): string {
-    if (this.view.mode === 'unconfigured') { return '在设置中导入设备配置后连接'; }
-    if (this.view.mode === 'paused') { return '已暂停'; }
-    if (this.view.mode === 'connecting') { return '正在连接 AMITA'; }
-    if (!this.view.reachable) { return '离线 · 消息保存在本机'; }
-    if (this.view.mode === 'independent') { return '独立对话 · 恢复连接后同步'; }
-    return '已连接 · 与 Claw 共用对话';
+  private visibleRows(first: number, last: number): void {
+    this.following = last >= this.view.rows.length + this.view.approvals.length - 2;
+    for (let i = Math.min(last, this.view.rows.length - 1); i >= Math.max(first, 0); i--) {
+      const row = this.view.rows[i];
+      if (navigableRow(row)) { this.onVisible(row.event_id); return; }
+    }
+    this.onVisible('');
+  }
+
+  private selectedProgress(): string {
+    const row = this.view.rows.find((item: ChatRow): boolean => item.task_id === this.taskId);
+    return chatReceiptLabel(row?.progress ?? '') || '等待原任务回执';
   }
 
   private fileSize(bytes: number): string {
@@ -71,7 +89,7 @@ export struct ChatHome {
     Row({ space: 12 }) {
       Column({ space: 3 }) {
         Text('AMITA').fontSize(26).fontWeight(FontWeight.Bold).fontColor(INK)
-        Text(this.statusLabel()).fontSize(12).fontColor(SECONDARY).maxLines(2)
+        Text(chatStatusLabel(this.view)).fontSize(12).fontColor(SECONDARY).maxLines(2)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       Button('设置').fontSize(14).height(40).fontColor(ACCENT).backgroundColor('#E5EEE7')
         .onClick((): void => { this.onSettings(); })
@@ -97,6 +115,10 @@ export struct ChatHome {
           } else if (chatReceiptLabel(row.progress) !== '') {
             Text(chatReceiptLabel(row.progress)).fontSize(11).fontColor(ACCENT)
           }
+          if (row.task_id) {
+            Button('查看任务').fontSize(12).height(30).backgroundColor('#E5EEE7').fontColor(ACCENT)
+              .onClick((): void => { this.onTask(row.task_id ?? ''); })
+          }
         }
       }.alignItems(HorizontalAlign.Start).constraintSize({ maxWidth: '91%' })
         .padding({ left: 14, right: 14, top: 10, bottom: 8 }).borderRadius(16)
@@ -107,15 +129,22 @@ export struct ChatHome {
   @Builder
   private approvalCard(approval: ChatApproval) {
     Column({ space: 9 }) {
-      Text('需要确认').fontWeight(FontWeight.Bold).fontSize(14).fontColor(INK)
+      Text(approval.attempted ? '决定待核对' : approval.stale ? '审批状态待同步' : '需要确认')
+        .fontWeight(FontWeight.Bold).fontSize(14).fontColor(INK)
       Text(approval.prompt).fontSize(14).fontColor(INK).copyOption(CopyOptions.LocalDevice)
       Row({ space: 9 }) {
-        Button('拒绝').fontSize(13).height(38).backgroundColor('#E6EDE6').fontColor(INK)
-          .enabled(this.foreground && this.view.reachable && !this.deciding)
-          .onClick((): void => { this.onDecide(approval, 'decline'); })
-        Button('允许').fontSize(13).height(38).backgroundColor(ACCENT)
-          .enabled(this.foreground && this.view.reachable && !this.deciding)
-          .onClick((): void => { this.onDecide(approval, 'accept'); })
+        if (approval.attempted || approval.stale) {
+          Button('只查原回执').fontSize(13).height(38).backgroundColor('#E6EDE6').fontColor(INK)
+            .enabled(this.foreground && this.view.syncedMeshId !== '' && !this.deciding)
+            .onClick((): void => { this.onDecide(approval, 'check'); })
+        } else {
+          Button('拒绝').fontSize(13).height(38).backgroundColor('#E6EDE6').fontColor(INK)
+            .enabled(this.foreground && this.view.syncedMeshId !== '' && !this.deciding)
+            .onClick((): void => { this.onDecide(approval, 'decline'); })
+          Button('允许').fontSize(13).height(38).backgroundColor(ACCENT)
+            .enabled(this.foreground && this.view.syncedMeshId !== '' && !this.deciding)
+            .onClick((): void => { this.onDecide(approval, 'accept'); })
+        }
       }
     }.alignItems(HorizontalAlign.Start).width('100%').padding(13).backgroundColor('#FFF5D8').borderRadius(13)
   }
@@ -123,12 +152,13 @@ export struct ChatHome {
   @Builder
   private composer() {
     Column({ space: 8 }) {
-      if (this.view.queued > 0 || this.notice !== '') {
+      if (this.view.queued > 0 || this.notice !== '' || this.view.problem !== '') {
         Row({ space: 8 }) {
-          Text(this.notice !== '' ? this.notice : this.view.queued + ' 条消息待发送')
+          Text(this.notice !== '' ? this.notice : this.view.queued > 0 ? this.view.queued + ' 条消息已存本机' : '')
             .fontSize(12).fontColor(SECONDARY).layoutWeight(1)
-          if (this.view.queued > 0 && !this.view.reachable) {
-            Button('重连').fontSize(12).height(31).fontColor(ACCENT).backgroundColor('#E5EEE7')
+          if (this.view.problem !== '' || (this.view.queued > 0 && !this.view.reachable)) {
+            Button(this.ready ? '重试同步' : '重试读取').enabled(this.foreground)
+              .fontSize(12).height(31).fontColor(ACCENT).backgroundColor('#E5EEE7')
               .onClick((): void => { this.onRetry(); })
           }
         }.width('100%')
@@ -151,11 +181,12 @@ export struct ChatHome {
           .enabled(this.ready && this.foreground && !this.picking && this.attachments.length < CHAT_MAX_FILES)
           .onClick((): void => { this.onPick(); })
         TextArea({ text: this.draft, placeholder: '发消息给 AMITA' }).layoutWeight(1)
+          .enabled(this.ready)
           .fontSize(15).fontColor(INK).placeholderColor(SECONDARY).backgroundColor('#F0F5EF')
           .constraintSize({ minHeight: 43, maxHeight: 115 }).borderRadius(18).maxLength(CHAT_MAX_TEXT_BYTES)
           .onChange((value: string): void => { this.onDraft(value); })
         Button('发送').fontSize(14).backgroundColor(ACCENT).height(42)
-          .enabled(this.ready && this.foreground && (this.draft.trim().length > 0 || this.attachments.length > 0))
+          .enabled(this.ready && this.foreground && !this.picking && (this.draft.trim().length > 0 || this.attachments.length > 0))
           .onClick((): void => {
             this.following = true;
             this.onSend();
@@ -168,6 +199,19 @@ export struct ChatHome {
   build() {
     Column() {
       this.header()
+      if (this.taskId !== '') {
+        Row({ space: 10 }) {
+          Column({ space: 3 }) {
+            Text('任务 · ' + this.selectedProgress()).fontWeight(FontWeight.Bold).fontColor(INK).fontSize(15)
+            Text(this.taskId).fontSize(12).fontColor(SECONDARY).copyOption(CopyOptions.LocalDevice)
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Button('返回对话').height(34).fontSize(13).fontColor(ACCENT).backgroundColor('#E5EEE7')
+            .onClick((): void => { this.onTask(''); })
+        }.width('100%').padding(12).backgroundColor('#FFFFFF')
+      }
+      if (this.view.approvalsIncomplete) {
+        Text('审批列表尚未同步完整').fontSize(12).fontColor(SECONDARY)
+      }
       if (this.view.rows.length === 0 && this.view.approvals.length === 0) {
         Column({ space: 9 }) {
           Text('有什么需要帮忙？').fontSize(22).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -180,15 +224,13 @@ export struct ChatHome {
         List({ space: 9, scroller: this.scroller }) {
           ForEach(this.view.rows, (row: ChatRow) => {
             ListItem() { this.message(row) }
-          }, (row: ChatRow) => row.event_id + '|' + row.progress + '|' + row.sending)
+          }, (row: ChatRow) => row.event_id + '|' + row.source + '|' + row.progress + '|' + row.sending)
           ForEach(this.view.approvals, (approval: ChatApproval) => {
             ListItem() { this.approvalCard(approval) }
-          }, (approval: ChatApproval): string => approval.interaction_id)
+          }, (approval: ChatApproval): string => approval.interaction_id + '|' + approval.attempted + '|' + approval.stale)
         }.layoutWeight(1).width('100%').padding({ left: 14, right: 14, top: 6, bottom: 12 })
           .scrollBar(BarState.Off)
-          .onScrollIndex((_first: number, last: number): void => {
-            this.following = last >= this.view.rows.length + this.view.approvals.length - 2;
-          })
+          .onScrollIndex((first: number, last: number): void => { this.visibleRows(first, last); })
       }
       this.composer()
     }.height('100%').width('100%').backgroundColor(CANVAS)
