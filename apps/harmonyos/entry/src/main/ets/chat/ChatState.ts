@@ -75,6 +75,8 @@ export interface ChatRow {
   source: string;
   sending: boolean;
   progress: string;
+  locationTarget?: boolean;
+  historyAttachments?: number;
 }
 
 export interface ChatView {
@@ -279,4 +281,78 @@ export function mergeChatEvents(journal: ChatJournal, page: ChatEvents): void {
   if (journal.events.length > 1000) { journal.events = journal.events.slice(-1000); }
   journal.cursor = page.next_cursor;
   journal.approvals = approvals;
+}
+
+// A located window is a transient display projection. It cannot be merged as a
+// ChatEvents page or acknowledge local pending messages, approvals or receipts.
+interface LocatedEvent {
+  sequence: number;
+  event_id: string;
+  task_id: string | null;
+  kind: string;
+  role: string;
+  text: string;
+  created_at_ms: number | null;
+  attachment_count: number;
+  state: string | null;
+}
+
+interface LocatedWindow {
+  status: string;
+  anchor_event_id: string;
+  events: LocatedEvent[];
+}
+
+export interface ChatLocation {
+  anchor: string;
+  rows: ChatRow[];
+}
+
+export function locationId(eventId: string, taskId: string): string {
+  if (typeof eventId !== 'string' || typeof taskId !== 'string' || (eventId === '') === (taskId === '') ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$/.test(eventId || taskId)) {
+    throw new Error('chat_location_invalid');
+  }
+  return eventId || taskId;
+}
+
+export function parseChatLocation(raw: string, eventId: string, taskId: string): ChatLocation {
+  const requested = locationId(eventId, taskId);
+  if (raw.length > 1048576) { throw new Error('chat_location_oversized'); }
+  const page = JSON.parse(raw) as LocatedWindow;
+  if (page.status === 'oversized') { throw new Error('chat_location_oversized'); }
+  if (page.status !== 'found' || !Array.isArray(page.events) ||
+      page.events.length < 1 || page.events.length > 17 || Object.keys(page).length !== 3) {
+    throw new Error('chat_location_unavailable');
+  }
+  const rows: ChatRow[] = [];
+  const ids: Set<string> = new Set();
+  let anchor = -1;
+  let previous = 0;
+  for (const event of page.events) {
+    const target = event.event_id === page.anchor_event_id;
+    if (!Number.isSafeInteger(event.sequence) || event.sequence <= previous ||
+        typeof event.event_id !== 'string' || !event.event_id || ids.has(event.event_id) ||
+        (event.task_id !== null && (typeof event.task_id !== 'string' || !event.task_id || event.kind !== 'message')) ||
+        (event.kind !== 'message' && event.kind !== 'history' && event.kind !== 'reply') ||
+        (event.kind === 'message' && event.role !== 'user') || (event.kind === 'reply' && event.role !== 'assistant') ||
+        (event.role !== 'user' && event.role !== 'assistant' && event.role !== 'system') ||
+        typeof event.text !== 'string' || (event.created_at_ms !== null && !Number.isSafeInteger(event.created_at_ms)) ||
+        !Number.isSafeInteger(event.attachment_count) || event.attachment_count < 0 ||
+        (event.state !== null && (!target || !event.task_id || typeof event.state !== 'string')) ||
+        Object.keys(event).length !== 9) {
+      throw new Error('chat_location_invalid');
+    }
+    if (target) {
+      if ((taskId ? event.task_id : event.event_id) !== requested) { throw new Error('chat_location_invalid'); }
+      anchor = rows.length;
+    } else if (taskId && event.task_id === taskId) { throw new Error('chat_location_invalid'); }
+    ids.add(event.event_id);
+    previous = event.sequence;
+    rows.push({ event_id: event.event_id, task_id: event.task_id ?? '', source: event.kind, role: event.role,
+      text: event.text, created_at_ms: event.created_at_ms, attachments: [], sending: false,
+      progress: event.state ?? '', locationTarget: target, historyAttachments: event.attachment_count });
+  }
+  if (anchor < 0 || anchor > 8 || rows.length - anchor > 9) { throw new Error('chat_location_invalid'); }
+  return { anchor: page.anchor_event_id, rows: rows };
 }
