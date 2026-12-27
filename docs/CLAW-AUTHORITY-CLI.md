@@ -28,7 +28,7 @@ AMITA 内部 agent（包括 Leader）通过 Claw 入口授权的工具直接发�
 | `status` | 原 channel_error、outbox统计、上下文与媒体配置；配置不等于在线验收 |
 | `history --source events\|inbox\|outbox` | 已审入口的原双方归档/分页；不推进 iLink 或 skill updates 游标 |
 | `context` | 原 owner_context 的来源ID/原毫秒时间、接收/最近poll时间；不输出 token，validity仍unknown |
-| `send-status --request-id ID` | 原 outbox 与本叶 upload reservation 状态；unknown 不自动重发 |
+| `send-status --request-id ID [--evidence]` | 查询原出箱与上传状态，可在 CLI 分别标记上传和传输回执 |
 | `send-text --request-id ID --text-file FILE` | 原 `_enqueue(...,explicit=True)`；不是内部notice，也不是直接 iLink |
 | `send-media --request-id ID --kind file\|image\|video --file FILE` | 原 ledger持久reserve→已有SDK上传→原explicit outbox/media_items；视频仅源码支持未验收 |
 | `download --attachment-id ID` | 已授权入口附件membership→已审 `entrance_media` 私有原文件；下载不等于理解 |
@@ -82,6 +82,14 @@ submitting、client_id、上下文和retry次数不改。失去RPC ACK用原ID�
 既有控制Client的超时保持不变；较慢上传可能在RPC超时后仍由authority完成。
 此时CLI只报告unconfirmed，按原request ID读send-status；不能当成未发生、
 再次上传或换ID发。上传本身不会持有SQLite writer等模型处理。
+
+`send-status --request-id ID --evidence` 只在本地增加 `delivery_evidence`。
+上传记录进入 `uploaded` 或 `enqueued` 时，`upload_effect=upload_recorded`。
+出箱记录本身不能证明已经传输。只有原请求号、结果和完成时间可核对的
+传输观察才会给出 `transport_outcome`，其余显示 `not_observed`。即使
+传输记录为 `accepted`，也不能核验收件设备已收到。若上传仍在预留、
+结果未知或终态缺少匹配证据，只按同一个原请求号核对。CLI 不重新
+查询平台、不触发重试。
 
 ## Root 最小接线（本叶未执行）
 
