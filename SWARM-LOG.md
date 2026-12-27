@@ -14,6 +14,13 @@
 
 | 编号和原任务 | 负责人 | 仓库 · 基线 · 分支 / 工作树 | 开始 / 最近更新 | 状态 | 结果或验收条件 | 下一步或恢复条件 |
 |---|---|---|---|---|---|---|
+| 1227-A · PAM-005 | Cloud Codex · 观察 | Mesh · `c4258a3` · `cloud/rescue-observation-adapters` | 12-27 17:43 / 12-27 17:43 | 预登记 | 受限 Linux USB、网络接口及 NearLink 生成可供 discover 使用的本地观察，区分硬件和认证。 | 回读后建树 R2A。 |
+| 1227-B · PAM-005 | Cloud Codex · 入网 | Mesh · `c4258a3` · `cloud/rescue-guided-entry` | 12-27 17:43 / 12-27 17:43 | 预登记 | 沿原授权和观察串联发现及入网，提供成员、路径、权限与缺项汇总。 | 回读后建树 R2B。 |
+| 1227-C · PAM-002/003 | Cloud Codex · 路径 | Mesh · `c4258a3` · `cloud/rescue-route-continuity` | 12-27 17:43 / 12-27 17:43 | 预登记 | 认证近缘链路切换、地址更新与代次撤销，原回执不重放。 | 回读后建树 R2C。 |
+| 1227-D · PAM-004d | Cloud Codex · 本地操作 | Mesh · `c4258a3` · `cloud/rescue-local-actions` | 12-27 17:43 / 12-27 17:43 | 预登记 | 仅本地受信 SSH 别名与固定动作入口，模拟丢回执并查原记录。 | 回读后建树 R2D。 |
+| 1227-E · PAM-005/006/009 | Cloud Codex · 历史接续 | Mesh · `c4258a3` · `cloud/harmony-chat-locate` | 12-27 17:43 / 12-27 17:43 | 预登记 | 只读原会话定位，超过千条仍能跨端找回，增量游标保持独立。 | 回读后建树 R2E。 |
+| 1227-F · PAM-005/006 | Cloud Codex · 系统恢复 | Mesh · `c4258a3` · `cloud/harmony-continuation-retry` | 12-27 17:43 / 12-27 17:43 | 预登记 | 系统接续设置失败可恢复，处理后台中断与维护身份变化。 | 回读后建树 R2F。 |
+| 1227-G · PAM-005/004d/009 | Cloud Codex · 协调 | Mesh · `c4258a3` · `cloud/rescue-device-integration` | 12-27 17:43 / 12-27 17:43 | 预登记 | 串行集成六路，回环联调与回归，CI 通过后合入主干并回读。 | 回读后建树 R2G。 |
 | 1226-A · PAM-005 | Cloud Codex · 发现 | Mesh · `49d8f31` · `cloud/rescue-enrollment` | 12-26 14:07 / 12-27 16:54 | 已合主干 · 树 A | 受限设备发现、复用原身份、明确决定后登记轻量成员与已验证能力 `89bb7cf` 15 项通过，另与 B 做隔离 SQLite 代理入网回读。 已核对提交包含于 Mesh main `c4258a3`。 | 未部署，待受信设备与实际链路验收。 |
 | 1226-B · PAM-005 | Cloud Codex · 协调 | Mesh · `49d8f31` · `cloud/member-lifecycle` | 12-26 14:07 / 12-27 16:54 | 已合主干 · 树 B | 临时成员持久化、暂停排空、退网撤权、原身份转正，保留回执 `b610b19` 65 项通过，含隔离 CLI/API、到期、任期与撤销。 已核对提交包含于 Mesh main `c4258a3`。 | 未部署，待受信设备与实际链路验收。 |
 | 1226-C · PAM-002/003 | Cloud Codex · 网络 | Mesh · `49d8f31` · `cloud/multipath-recovery` | 12-26 14:07 / 12-27 16:54 | 已合主干 · 树 C | 多条认证路径独立验证，断链切换、两小时探测与原身份恢复 `c533a02` 10 项通过，含原 RPC、并发退避及撤权。 已核对提交包含于 Mesh main `c4258a3`。 | 未部署，待受信设备与实际链路验收。 |
