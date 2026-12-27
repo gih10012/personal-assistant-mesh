@@ -187,7 +187,8 @@ export class WorkClient implements WorkHost {
       const request: WorkspaceStatusRequest = { session_id: config.session_id };
       const response = await this.exchange('mesh_phone_workspace_status', request);
       const policy = response.workspace;
-      this.native.setWorkspaceEnabled(response.format === 'mesh-interactive-node/1' && response.mesh_id === config.mesh_id &&
+      this.native.setWorkspaceEnabled(this.foreground && !this.closed &&
+        response.format === 'mesh-interactive-node/1' && response.mesh_id === config.mesh_id &&
         policy !== undefined && policy.format === 'amita-phone-workspace/1' && policy.enabled === true &&
         policy.capability_id === config.node_id + ':workspace-files-v1' && policy.epoch === 1);
     } catch (_) { this.native.setWorkspaceEnabled(false); }
@@ -227,9 +228,13 @@ export class WorkClient implements WorkHost {
       if (Date.now() - this.workspaceChecked >= 30000) {
         await this.refreshWorkspace(engine.snapshot.config as WorkConfig);
       }
+      // A background transition during a status request must not announce a
+      // new foreground presence. A late connect only needs its withdrawal.
+      if (!this.foreground || this.closed) { return; }
       const capabilities: string[] = this.native.workCapabilities();
       this.observe(this.connected ? await engine.control(true, capabilities) : await engine.connect(capabilities));
       this.connected = true; this.announced = capabilities.join('|');
+      if (!this.foreground || this.closed) { this.state.connection = 'suspended'; return; }
       if (this.now() - this.state.discovery_at >= 30) { await engine.discover(); this.state.discovery_at = this.now(); }
       // A stale journal can only inspect/report its original receipt, never execute.
       let reconciled: number = 0;
@@ -238,6 +243,7 @@ export class WorkClient implements WorkHost {
         const row: WorkRecord = engine.snapshot.records[this.reconcileCursor++];
         if (row.state !== 'settled') { await engine.reconcile(row); reconciled++; }
       }
+      this.state.error = '';
       if (this.foreground && this.native.workCapabilities().length > 0 && this.state.presence_expires_at > this.now()) {
         const dispatch: ProviderDispatch[] = await engine.pull();
         for (let i: number = 0; i < dispatch.length && i < 4 && this.foreground; i++) {
@@ -245,7 +251,6 @@ export class WorkClient implements WorkHost {
           catch (error) { this.state.error = 'mesh_work_dispatch_unavailable_original_preserved'; }
         }
       }
-      this.state.error = '';
     } catch (error) {
       this.connected = false; this.state.connection = this.foreground ? 'unreachable' : 'suspended';
       this.native.setWorkspaceEnabled(false); this.workspaceChecked = 0;

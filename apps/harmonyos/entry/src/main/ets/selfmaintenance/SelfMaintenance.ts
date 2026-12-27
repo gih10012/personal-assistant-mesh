@@ -113,8 +113,9 @@ export class SelfMaintenanceSupervisor {
       if (reply.result_available) {
         const output: MaintenanceReply = await this.host.exchange('mesh_maintenance_result',
           { session_id: sessionId, incident_id: row.incident_id });
+        requireState(output.result_available === true && output.task_epoch === reply.task_epoch &&
+          typeof output.result === 'string' && output.result.length > 0 && output.result.length <= 65536);
         this.observe(row, output);
-        requireState(typeof output.result === 'string' && output.result.length <= 65536);
         row.result = output.result as string;
         if (['completed', 'failed'].includes(output.status)) { row.state = 'finished'; }
         await this.host.save(this.state);
@@ -127,6 +128,7 @@ export class SelfMaintenanceSupervisor {
   private observe(row: IncidentRecord, reply: MaintenanceReply): void {
     requireState(reply.format === 'mesh-phone-maintenance/1' && reply.incident_id === row.incident_id &&
       reply.local_cognition === 'not_configured' && reply.automatic_repair === false &&
+      typeof reply.status === 'string' && reply.status.length > 0 && typeof reply.result_available === 'boolean' &&
       typeof reply.task_id === 'string' && reply.task_id.length > 0 &&
       typeof reply.operation_id === 'string' && reply.operation_id.length > 0 &&
       Number.isSafeInteger(reply.task_epoch) && reply.task_epoch >= (row.task_epoch === undefined ? 0 : row.task_epoch) &&
