@@ -104,7 +104,8 @@ bootstrap 指向原有 owner 类型的[入网清单](ENROLLMENT-BOOTSTRAP.md)，
 已有私有观察和已核验的 owner 挑战时，使用 `mesh-rescue` 的三个动作。
 原来的 `discover`、`invite`、`enroll` 和 `registration` 仍可单独使用。
 
-1. 用 `--action prepare` 和私有参数文件只读查看候选。本人只有一个观察来源时，
+1. 用 `--action prepare` 和私有参数文件只读查看候选。只给出已登记的节点或设备 ID
+   作为 `description` 时，先查原成员，即使没有观察者也可核对。本人只有一个观察来源时，
    文件可只含 `{"description":"我手机 USB 连着的电脑"}`。若有多个观察者，
    根据 `observers` 选定 `observer_id`。Worker 另填已授权的 `node_id`。
    返回 `select` 时不得默认选择第一项，身份不明需本人明确选定 `candidate_id`。
@@ -123,3 +124,6 @@ bootstrap 指向原有 owner 类型的[入网清单](ENROLLMENT-BOOTSTRAP.md)，
    已核验能力、单独授予的动作、在途记录与缺项。此查询不触发探测。
    登记成功后仍需本人 `grant`。退出后历史登记回执仍然可查，当前状态以
    overview 为准。重新入网需由本人沿原身份明确邀请。
+   对[本机固定 SSH 动作](RESCUE-LOCAL.md)，`local_binding` 表示当前服务配置无法
+   匹配该设备的原验证，`verified_path` 表示缺少当前动作已核实的路径。调整服务配置后
+   需按原方式重新载入。

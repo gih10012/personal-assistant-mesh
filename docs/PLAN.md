@@ -2,13 +2,16 @@
 
 ## 当前交接 · 2026-12-27
 
-本轮 Cloud Codex 源码集成已完成隔离验证。旧 Dot 看护保持暂停。分支与回读见
+第二轮 Cloud Codex 以 Mesh `c4258a3` 为基线，集成分支为
+`cloud/rescue-device-integration`。旧 Dot 看护仍暂停。推送、CI 与主干状态见
 [共用登记簿](https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md)。
 
-- [救援入网与退出](PORTABLE-ENROLLMENT.md)已接入 CLI 和受限 Agent。原设备观察、
-  授权验证、替代路径和实际拔线仍需在受信设备上核对。
-- [手机和平板](../apps/harmonyos/CONTINUATION.md)沿用各自身份，按原消息、任务及审批编号接续。
-  [维护恢复](../apps/harmonyos/MAINTENANCE-RECOVERY.md)保留原登记。系统回调、签名和实机窗口待安排。
+- [救援入网与退出](PORTABLE-ENROLLMENT.md)已在临时账本上用 CLI 和双向 TLS 回环串联
+  受信观察、原挑战、明确邀请、单动作授权、替代链路和退网后的回执读取。
+  [本机 SSH](RESCUE-LOCAL.md)使用模拟进程验证。真机 USB、实际网络切换和设备操作尚待安排。
+- [手机和平板](../apps/harmonyos/CONTINUATION.md)可按原任务或事件定位本地缓存之外的对话。
+  [接续与维护恢复](../apps/harmonyos/MAINTENANCE-RECOVERY.md)已验证系统设置失败、
+  后台中断和身份变更的处理。使用模拟系统接口，保留原配对。SDK 编译与实机窗口待安排。
 - Workspace 主干已接入同源读取。真实登录和单项目授权尚待受信宿主。
   Chat 和 Claw 可按原编号核对结果与传输记录。未发真实消息、未部署。
 

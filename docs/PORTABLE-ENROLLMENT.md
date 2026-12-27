@@ -51,12 +51,29 @@
 
 ## 已接入的入口与验证范围
 
-按顺序查看[受信观察和原挑战](RESCUE-ENROLLMENT.md)、
-[邀请、单独授权与退网](RESCUE-MEMBERS.md)、[路径恢复](RESCUE-PATHS.md)和
-[执行与回执](RESCUE-OPERATIONS.md)。已有 operator 客户端可用
-`python3 -m assistant_mesh --config "$CLIENT" mesh-rescue --action list` 查看已启用的救援目录。
-原服务默认关闭此入口。端到端隔离用例见 `tests/test_rescue_runtime.py`。
+原服务默认关闭救援入口。已有 operator 客户端可先用
+`python3 -m assistant_mesh --config "$CLIENT" mesh-rescue --action list` 查看启用的成员目录。
 
-本轮覆盖受信宿主提供的设备观察、已核验挑战、设备查询和本地受限 SSH 适配。
-实际 USB 观察、系统授权、物理链路独立性及 Computer Use 需按设备核实。
-不会自动安装 Worker、申请操作系统权限或替换正式成员凭据。
+1. 对已登记的原节点或设备 ID，直接用 `prepare` 查成员，不必重新连接观察者。
+   对新目标，先由受信观察者按[本地观察说明](RESCUE-OBSERVE.md)生成快照。
+   Linux USB 端口与网卡只提供线索，已绑定的近缘身份可用一次双向 TLS 认证。
+2. 按[引导入网](RESCUE-ENROLLMENT.md)用一句描述调用 `prepare`。有多个候选时由本人选择。
+   缺原挑战、身份或权限时查看 `needs`。确认用途后，用原提议和唯一请求编号调用
+   `join`。这一步不会授予业务权限。查询同一登记只用原编号。
+3. 用 `overview` 查看当前成员代次、能力、授权、可用路径和在途操作。
+   按[成员管理](RESCUE-MEMBERS.md)单独授予具体动作并设置有效期。
+   [设备查询](RESCUE-OPERATIONS.md)与[本机固定 SSH 动作](RESCUE-LOCAL.md)使用不同的认证路径。
+   SSH 路径需要已有受信适配器核实。发现设备、登记成功和允许执行分别判断。
+4. 地址变更后按[路径恢复](RESCUE-PATHS.md)重新核实原身份和配置。
+   只有替代路径独立执行并复读原结果后才能退出原路径。主动退网使用 `leave`，
+   撤权使用 `revoke`，需带当前版本和稳定的请求编号。原操作仍可按编号查询。
+
+以下用例在临时账本中经真实 CLI、回环 HTTP 与双向 TLS 走完发现、入网、
+授权查询、主动退网与查回执。挑战输入与磁盘数据均为合成样本。
+
+```sh
+python3 -m unittest tests.test_rescue_runtime.RescueRuntimeTests.test_guided_cli_from_pinned_observation_through_query_and_leave
+```
+
+实际 USB、系统授权、物理链路独立性及 Computer Use 仍需在原设备核实。
+本轮未安装 Worker、申请操作系统权限或替换正式成员凭据。
