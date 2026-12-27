@@ -49,6 +49,14 @@
   连接、Worker、能力发现、公告和自维护。只有执行和回执实测通过的能力
   才作为可用角色或工具。
 
-当前的正式成员登记、手机授权、局域网探活和已有设备工具可分别复用。
-统一的救援临时成员、跨路径撤销与退网后恢复由 PAM-005 推进，跨路径
-业务路由与统一回执由 PAM-004d 推进。
+## 已接入的入口与验证范围
+
+按顺序查看[受信观察和原挑战](RESCUE-ENROLLMENT.md)、
+[邀请、单独授权与退网](RESCUE-MEMBERS.md)、[路径恢复](RESCUE-PATHS.md)和
+[执行与回执](RESCUE-OPERATIONS.md)。已有 operator 客户端可用
+`python3 -m assistant_mesh --config "$CLIENT" mesh-rescue --action list` 查看已启用的救援目录。
+原服务默认关闭此入口。端到端隔离用例见 `tests/test_rescue_runtime.py`。
+
+本轮覆盖受信宿主提供的设备观察、已核验挑战、设备查询和本地受限 SSH 适配。
+实际 USB 观察、系统授权、物理链路独立性及 Computer Use 需按设备核实。
+不会自动安装 Worker、申请操作系统权限或替换正式成员凭据。

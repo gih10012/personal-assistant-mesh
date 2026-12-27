@@ -2,32 +2,44 @@
   "schema": 1,
   "project": "personal-assistant-mesh",
   "goal_status": "active",
-  "updated_at": "2026-12-19",
+  "updated_at": "2026-12-27",
   "plan": "docs/PLAN.md",
   "effective_owner_goal": "docs/GOAL.md",
-  "latest_owner_status": "2026-12-19 开发交接，当前派工见 current_work。",
+  "latest_owner_status": "2026-12-27 本轮救援模式及鸿蒙接续源码收尾，部署与实机验收留待后续。",
   "current_work": {
-    "as_of": "2026-12-19",
-    "phase": "交接后等待本人明确恢复 Dot 开发",
+    "as_of": "2026-12-27",
+    "phase": "救援、鸿蒙与入口接续已完成隔离验证",
     "whole_goal_completed": false,
-    "run_state": "paused_by_owner",
-    "resume_when": "本人明确要求恢复后，接续原 Astra 并更新本字段。额度恢复、时间到点、原进程空闲均不触发。",
-    "coordinator": "原 Astra 负责拆分与集成，Dot 负责转述和结果跟进。共享环境每次只由一位已授权的集成人操作。",
+    "run_state": "awaiting_device_validation",
+    "resume_when": "本人另行安排受信宿主与实机验收。旧 Dot 看护保持暂停。",
+    "coordinator": "本轮 Cloud Codex 负责源码集成，原设备与生产写入权不变。",
     "guide": "docs/SWARM.md",
     "work_log": "https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md",
     "work_log_rule": "开新工作树前查重、登记拟用分支与目标、确认远端可见。所有状态变化立即回写同一行，收尾保留原编号、证据和下一步。",
-    "integration": "Mesh #11 已合入 9d62f63，部署和验收独立记录。",
+    "integration": "Mesh 基线 49d8f31，集成 cloud/rescue-harmony-integration。Workspace 主干 81b7bf1。提交与回读见共享登记簿。",
     "branch_inventory": "docs/SWARM-BRANCHES-2026-12-19.md",
-    "next": "PAM-008 / WS-INTEGRATE，完成登录后按 ID 读取真实授权任务，查看获准计划和文档，并确认退出清空。",
+    "next": "按 docs/PORTABLE-ENROLLMENT.md 与 apps/harmonyos/CONTINUATION.md 核对实际设备。工作台由受信宿主完成真实项目只读验收。",
     "streams": [
+      {
+        "ids": [
+          "PAM-005",
+          "PAM-002",
+          "PAM-003",
+          "PAM-004d"
+        ],
+        "owner": "Mesh 节点负责人",
+        "state": "waiting_device_validation",
+        "action": "使用获准的观察来源和原挑战核验临时成员，确认授权范围与替代路径。",
+        "done_when": "真实链路能独立执行获准动作，掉线可查原回执，主动退网停止接单与重连。"
+      },
       {
         "ids": [
           "PAM-008"
         ],
         "owner": "Workspace Leader",
-        "state": "next_on_resume",
+        "state": "waiting_authorized_host",
         "source": "https://github.com/gih10012/personal-assistant-workspace/blob/main/PLAN.md",
-        "action": "复用现有后端、CLI、宿主面板和脱敏投影，确认同源入口和项目只读授权。",
+        "action": "现有宿主读取已通过合成投影和浏览器验证，待真实登录及单项目授权。",
         "done_when": "同一授权 ID 可从真实宿主读回，失权不残留；后续写入按原操作号单独验收。"
       },
       {
@@ -37,9 +49,9 @@
           "PAM-009"
         ],
         "owner": "设备接入负责人",
-        "state": "waiting_original_evidence",
-        "action": "沿原平板操作核对，保护手机身份和历史。",
-        "resume_when": "有新的原始操作回执或可验证的安全恢复路径。",
+        "state": "waiting_device_validation",
+        "action": "沿用已登记的手机和平板身份，核对同一任务、原审批回执、焦点与调度。",
+        "resume_when": "本人安排双设备窗口，保留原配对。",
         "done_when": "两个独立成员分别在线，跨端打开同一任务且无重复执行。"
       },
       {

@@ -1,6 +1,18 @@
 # AMITA 当前实施计划
 
-## 当前交接 · 2026-12-19
+## 当前交接 · 2026-12-27
+
+本轮 Cloud Codex 源码集成已完成隔离验证。旧 Dot 看护保持暂停。分支与回读见
+[共用登记簿](https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md)。
+
+- [救援入网与退出](PORTABLE-ENROLLMENT.md)已接入 CLI 和受限 Agent。原设备观察、
+  授权验证、替代路径和实际拔线仍需在受信设备上核对。
+- [手机和平板](../apps/harmonyos/CONTINUATION.md)沿用各自身份，按原消息、任务及审批编号接续。
+  [维护恢复](../apps/harmonyos/MAINTENANCE-RECOVERY.md)保留原登记。系统回调、签名和实机窗口待安排。
+- Workspace 主干已接入同源读取。真实登录和单项目授权尚待受信宿主。
+  Chat 和 Claw 可按原编号核对结果与传输记录。未发真实消息、未部署。
+
+## 历史交接 · 2026-12-19
 
 [Mesh #11](https://github.com/gih10012/personal-assistant-mesh/pull/11) 已合入 `9d62f63`。
 本次交接时两个仓库统一采用[共用开发登记簿](https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md)。查看最新行决定是否续接，
