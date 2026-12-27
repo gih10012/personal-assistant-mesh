@@ -96,7 +96,10 @@ class API:
         self.allocations = Allocations(self.store, self.resources)
         self.network = Network(self.store, config['node_id']) if config.get('node_id') else None
         if self.rescue is not None:
+            from .rescue_runtime import RescueRuntime
             from .rescue_operations import RescueOperations
+            self.rescue_runtime = RescueRuntime(self.rescue, config.get('rescue_observers', {}),
+                                                config.get('rescue_enrollments', {}))
             self.rescue_calls = RescueOperations(self.network, self.rescue, config.get('rescue_routes', {}))
         federation = config.get('federation', {})
         if (not isinstance(federation, dict) or set(federation) - {'export_enabled', 'projection_enabled'}
@@ -357,6 +360,8 @@ class API:
                     ({'action', 'arguments'}, {'action', 'arguments', 'task_id', 'epoch'})):
                 raise ValueError('invalid_rescue_command')
             from .rescue_operations import ACTIONS
+            if payload['action'] in ('discover', 'enroll', 'registration'):
+                return self.rescue_runtime.dispatch(peer=peer, **payload)
             if isinstance(payload['action'], str) and payload['action'] in ACTIONS:
                 return self.rescue_calls.dispatch(peer=peer, **payload)
             return self.rescue.dispatch(peer=peer, **payload)

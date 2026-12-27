@@ -261,6 +261,64 @@ class RescueOperationsTests(TestCase):
             self.assertEqual(self.command('query', QUERY)['state'], 'unknown')
         self.assertEqual(self.members.inspect('peer')['in_flight'], [OP])
 
+    def test_passive_peer_can_request_one_authenticated_check_without_resuming_old_work(self):
+        self.enroll()
+        self.now += 7300
+        args = dict(node_id='peer', generation=1)
+        peer = dict(role='agent_peer', node='peer', capabilities=['rescue.return'],
+                    rescue_path='near', rescue_generation=1)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=self.transmit):
+            self.assertEqual(self.command('probe', args)['mode'], 'passive')
+            for foreign in (dict(peer, rescue_generation=2), dict(peer, capabilities=[]),
+                            dict(peer, rescue_path='other'), OWNER, WORKER):
+                with self.assertRaises(PermissionError):
+                    self.command('reconnect', {}, foreign)
+            with self.assertRaises(ValueError):
+                self.command('reconnect', {'path_id': 'usb'}, peer)
+            self.assertEqual(self.events, [])
+            self.assertEqual(self.command('reconnect', {}, peer)['state'], 'verified')
+            self.assertEqual(self.command('reconnect', {}, peer)['state'], 'deferred')
+            self.assertEqual(self.command('paths', args)['mode'], 'connected')
+            with self.assertRaises(PermissionError):
+                self.command('query', QUERY)
+            self.command('leave', dict(node_id='peer', version=3, request_id='exit'))
+            with self.assertRaises(PermissionError):
+                self.command('reconnect', {}, peer)
+        self.assertEqual(self.events, [('/private/wifi', True)])
+        self.assertEqual(self.members.identities(), {'device': 'peer'})
+
+    def test_failed_passive_return_does_not_restart_the_probe_window(self):
+        self.enroll()
+        self.now += 7300
+        args = dict(node_id='peer', generation=1)
+        peer = dict(role='agent_peer', node='peer', capabilities=['rescue.return'],
+                    rescue_path='near', rescue_generation=1)
+        before = self.command('paths', args)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=TimeoutError) as tx:
+            self.assertEqual(self.command('reconnect', {}, peer)['state'], 'unconfirmed')
+            self.now += 600
+            after = self.command('probe', args)
+            self.assertEqual(after['mode'], 'passive')
+            self.assertEqual(after['probe_until'], before['probe_until'])
+            tx.assert_called_once()
+
+    def test_unknown_from_previous_membership_does_not_block_new_drain(self):
+        self.enroll()
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=TimeoutError):
+            self.assertEqual(self.command('query', QUERY)['state'], 'unknown')
+        self.command('leave', dict(request_id='exit', node_id='peer', version=3))
+        fresh = dict(INVITE, request_id='new', version=4, operation_id='check-2')
+        self.command('invite', fresh)
+        self.members.register(publication(operation_id='check-2'), decision(operation_id='check-2'))
+        self.assertEqual(self.members.inspect('peer')['previous_in_flight'], [OP])
+        stopped = self.command('drain', dict(request_id='drain', node_id='peer', version=6))
+        self.assertEqual(stopped['state'], 'paused')
+        self.assertEqual(self.calls.operation('peer', OP)['state'], 'unknown')
+        with self.api.store.transaction() as db:
+            self.members.settled(db, 'peer', OP)
+        self.assertEqual(self.members.inspect('peer')['previous_in_flight'], [])
+        self.assertEqual(self.members.inspect('peer')['state'], 'paused')
+
     def test_real_loopback_and_node_opt_in(self):
         def private(name, value):
             p = self.root / name

@@ -60,3 +60,41 @@ if status['registration_state'] in ('attempted', 'unknown'):
 通过 `can_refresh` 才接受补充验证。登记回调须在成员写入事务中重核当前授权。
 登记仅保留本次验证范围，不授予业务能力、网络出口或生产写入权。回执读取失败时
 保留原操作和未知结果。独立样例及夹具见 [隔离测试](../tests/test_rescue_enrollment.py)。
+
+## 从 CLI 和受限 Agent 进入
+
+在[成员管理](RESCUE-MEMBERS.md)的私有服务配置里安装观察来源和原挑战清单。
+以下名称均为示例，文件在仓库外，归本机服务所有且权限 0600。
+
+```json
+{
+  "rescue_observers": {"phone": {"usb": "/private/observed.json"}},
+  "rescue_enrollments": {
+    "check-1": {"node_id": "peer", "device_id": "device", "bootstrap": "/private/owner.json"}
+  }
+}
+```
+
+观察文件由已有受信设备服务写入，字段为 `mesh_id`、`authority_id`、
+`owner_binding`、`observer_id`、`transport`、`observations`。前五项必须匹配
+私有配置，最后一项是上文的观察列表。此入口不会扫描 USB，也不会运行清单里的程序。
+bootstrap 指向原有 owner 类型的[入网清单](ENROLLMENT-BOOTSTRAP.md)，本地原挑战应已核验。
+
+使用 `python3 -m assistant_mesh --config "$CLIENT" mesh-rescue --action discover --payload-file "$INPUT"`。
+私有参数文件可用以下格式。
+
+```json
+{"action":"discover","arguments":{"observer_id":"phone","description":"我手机 USB 连着的电脑","transports":["usb"]}}
+```
+
+1. 已有身份用 `inspect` 核对。候选不唯一时由本人选定。观察来源不可用或过期时先更新原观察。
+2. 明确决定后用 `invite` 绑定选中设备、用途、挑战和能力。邀请本身不会登记身份。
+3. 将上例 action 改成 `enroll`，arguments 增加 `node_id`、`operation_id` 和
+   原候选 `candidate_id`，同时修改命令的 action。服务重新读当前观察和原挑战。
+   `attempted` 或 `unknown` 只用 `registration` 加原节点和操作编号核对，不重试登记。
+4. 执行仍须本人单独授予具体动作和时限，见[受管操作](RESCUE-OPERATIONS.md)。
+   受限 Worker 还须在有效任务中具备 `rescue.manage`，目标和观察者分别列于
+   该 Worker 的 `rescue_nodes` 和 `rescue_observers` 名单，发现时也须填 `node_id`。
+   只能读取对应设备。入口不接受自报权限或凭据。
+
+可用 `python3 -m unittest tests.test_rescue_runtime` 在临时目录与回环服务重现上述流程。

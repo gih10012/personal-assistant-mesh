@@ -74,7 +74,8 @@ class RescueMembers:
     def identities(self):
         """For resolution only. Preserve bindings even after explicit exit."""
         with self.store.transaction() as db:
-            return {m['device_id']: m['node_id'] for m in self._all(db)}
+            return {m['device_id']: m['node_id'] for m in self._all(db)
+                    if m.get('identity_verified', m['state'] != 'invited')}
 
     def guard(self, db, node_id, generation, *, settling=None):
         """Fence stale callbacks and reconnect attempts in their writer transaction."""
@@ -121,6 +122,21 @@ class RescueMembers:
         if not self.store._task_is_live(db, task, peer['node'], epoch):
             raise PermissionError('rescue_original_lease_required')
         return dict(role='worker', node=peer['node'], task_id=task_id, epoch=epoch)
+
+    def enrollment_actor(self, peer, node_id, task_id, epoch):
+        """Discovery and registration share the scope of a local invitation."""
+        with self.store.transaction() as db:
+            return self._actor(db, peer, 'invite', node_id, task_id, epoch)
+
+    def invitation(self, node_id, device_id, operation_id, actor):
+        with self.store.transaction() as db:
+            row = self.store._meta(db, _member_key(node_id))
+            invite = row and row['invitation']
+            if (not invite or invite['operation_id'] != operation_id or invite['device_id'] != device_id
+                    or invite['expires_at'] <= self.store.clock()
+                    or (actor['role'] != 'operator' and invite['actor'] != actor)):
+                raise PermissionError('rescue_original_invitation_required')
+            return invite
 
     def dispatch(self, action, arguments, *, peer, task_id=None, epoch=None):
         """Finite managed commands. No command can inject observations or proofs."""
@@ -190,11 +206,16 @@ class RescueMembers:
             raise Conflict('rescue_original_invitation_required')
         if not row:
             row = dict(node_id=node, device_id=device, generation=1, version=0,
-                       kind='rescue', state='invited', capabilities={}, in_flight=[], invitation=None)
+                       kind='rescue', state='invited', identity_verified=False,
+                       capabilities={}, in_flight=[], invitation=None)
         elif row['state'] in _TERMINAL:
             if actor['role'] != 'operator':
                 raise PermissionError('rescue_owner_rejoin_required')
-            row.update(state='invited', kind='rescue')
+            # Old effects remain reconcilable but cannot block draining a
+            # later generation or be retried with its fresh authority.
+            previous = row.setdefault('previous_in_flight', [])
+            previous.extend(row['in_flight'])
+            row.update(state='invited', kind='rescue', in_flight=[])
         elif row['state'] not in ('invited', 'active'):
             raise Conflict('rescue_member_not_admitting')
         if row['invitation'] and row['invitation']['expires_at'] > now:
@@ -263,7 +284,7 @@ class RescueMembers:
             row['capabilities'][digest([capability, action])] = dict(
                 capability_id=capability, action=action, verified_until=until, granted_until=0,
                 operation_id=decision['operation_id'], revision=decision['revision'])
-            row.update(state='active', invitation=None, version=row['version'] + 1)
+            row.update(state='active', identity_verified=True, invitation=None, version=row['version'] + 1)
             self.store._set(db, _member_key(row['node_id']), row)
             ref = 'rescue:' + digest([row['node_id'], row['generation'], decision['operation_id']])
             self.store._set(db, _operation_key(decision['operation_id']), dict(
@@ -282,7 +303,7 @@ class RescueMembers:
     def started(self, db, node_id, generation, operation_id, capability_id, action):
         """Called inside the transaction that reserves a NEW execution only."""
         row = self.require(db, node_id, generation, capability_id, action)
-        if _identity(operation_id) in row['in_flight']:
+        if _identity(operation_id) in row['in_flight'] or operation_id in row.get('previous_in_flight', ()):
             raise Conflict('rescue_execution_already_registered')
         row['in_flight'].append(operation_id)
         self.store._set(db, _member_key(node_id), row)
@@ -290,7 +311,10 @@ class RescueMembers:
     def settled(self, db, node_id, operation_id):
         """An admitted effect can settle after leave. Unknown stays in flight."""
         row = self._get(db, node_id)
-        row['in_flight'].remove(operation_id)
+        if operation_id in row.get('previous_in_flight', ()):
+            row['previous_in_flight'].remove(operation_id)
+        else:
+            row['in_flight'].remove(operation_id)
         if row['state'] == 'draining' and not row['in_flight']:
             row.update(state='paused', version=row['version'] + 1)
         self.store._set(db, _member_key(node_id), row)

@@ -206,14 +206,20 @@ class RescuePaths:
                         retry_at=now + 2 ** min(8, failures) + jitter)
             return _view(path, now)
 
-    def claim_probe(self, node_id, generation, *, allowed_paths=None):
+    def claim_probe(self, node_id, generation, *, allowed_paths=None, returned_path=None):
         """Atomically reserve one due probe. A crash leaves a bounded retry delay."""
         with self._state(node_id, generation, write=True) as (record, now):
             mode, _, until = _recovery(record, now)
-            if mode in ('passive', 'undiscovered'):
+            if mode == 'undiscovered' or (mode == 'passive' and returned_path is None):
                 return None
+            # A trusted notice that the original peer returned permits one
+            # bound status probe. It never restarts the lost-contact window.
+            if returned_path is not None:
+                _alias(returned_path)
+                until = None
             due = [p for p in record['paths'].values()
                    if not p['released_to'] and p['retry_at'] <= now
+                   and (returned_path is None or p['path_id'] == returned_path)
                    and (allowed_paths is None or p['path_id'] in allowed_paths)]
             if not due:
                 return None
@@ -223,9 +229,9 @@ class RescuePaths:
             path['retry_at'] = min(now + 30, until) if until is not None else now + 30
             return dict(_view(path, now), claim=path['claim'])
 
-    def probe_once(self, node_id, generation, probe, *, allowed_paths=None):
+    def probe_once(self, node_id, generation, probe, *, allowed_paths=None, returned_path=None):
         """Supervisor tick. Resolve only approved aliases in probe(path); never dispatch tasks."""
-        path = self.claim_probe(node_id, generation, allowed_paths=allowed_paths)
+        path = self.claim_probe(node_id, generation, allowed_paths=allowed_paths, returned_path=returned_path)
         if path is None:
             return None
         path_id, claim = path['path_id'], path['claim']

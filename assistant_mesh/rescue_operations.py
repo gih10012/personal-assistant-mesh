@@ -17,7 +17,7 @@ from .rescue_paths import KINDS, RescuePaths
 from .store import Conflict
 
 
-ACTIONS = frozenset(('paths', 'probe', 'probe_window', 'release', 'query', 'operation'))
+ACTIONS = frozenset(('reconnect', 'paths', 'probe', 'probe_window', 'release', 'query', 'operation'))
 _TRANSPORT_ERRORS = (ValueError, OSError, KeyError, TypeError, asyncio.IncompleteReadError)
 
 
@@ -77,7 +77,7 @@ class RescueOperations:
         link = 'near' if 'near' in route else 'control'
         return transmit_query(request, link, route[link], timeout=4)
 
-    def probe(self, node, generation):
+    def probe(self, node, generation, *, returned_path=None):
         """One due status-only round trip. Never sample a disk or create a target task."""
         configured = self._query_routes(node, generation)
         status = self.paths.status(node, generation)
@@ -101,7 +101,22 @@ class RescueOperations:
                 raise OSError('rescue_probe_failed') from None
             return dict(authenticated_node=node, capabilities=['device.query'],
                         latency_ms=(time.monotonic() - start) * 1000)
-        return self.paths.probe_once(node, generation, verify, allowed_paths=eligible)
+        return self.paths.probe_once(node, generation, verify, allowed_paths=eligible, returned_path=returned_path)
+
+    def _reconnect(self, peer):
+        # Authenticated inbound traffic is a hint only. Its sender supplies
+        # neither the probe destination nor evidence of outbound capability.
+        if (peer.get('role') != 'agent_peer' or not isinstance(peer.get('capabilities'), list)
+                or 'rescue.return' not in peer['capabilities']
+                or type(peer.get('rescue_generation')) is not int):
+            raise PermissionError('rescue_return_not_authorized')
+        node, gen = identifier(peer.get('node')), peer['rescue_generation']
+        path = identifier(peer.get('rescue_path'))
+        if path not in self._query_routes(node, gen):
+            raise PermissionError('rescue_return_path_required')
+        result = self.probe(node, gen, returned_path=path)
+        state = 'deferred' if result is None else ('verified' if result['authenticated'] else 'unconfirmed')
+        return dict(state=state, automatic_replay=False, managed_use_authorized=False)
 
     def supervise(self, stop):
         """Optional Node companion. No network access for paused or retired devices."""
@@ -133,6 +148,10 @@ class RescueOperations:
     def dispatch(self, action, arguments, *, peer, task_id=None, epoch=None):
         if action not in ACTIONS or not isinstance(arguments, dict):
             raise ValueError('invalid_rescue_operation')
+        if action == 'reconnect':
+            if arguments or task_id is not None or epoch is not None:
+                raise ValueError('rescue_return_takes_no_arguments')
+            return self._reconnect(peer)
         node = identifier(arguments.get('node_id'))
         if action == 'query':
             _shape(arguments, ('node_id', 'generation', 'query', 'operation_id'), ('path_id', 'status_only'))

@@ -381,7 +381,8 @@ class Worker:
                     value = self.client.request('/v1/mesh/rescue', payload)
                 except (OSError, ValueError) as exc:
                     return self._mesh_tool_failure(exc, 'rescue', True)
-                return result(value, value.get('state') not in ('not_submitted', 'unknown', 'missing'))
+                return result(value, value.get('state') not in (
+                    'not_submitted', 'unknown', 'missing', 'attempted', 'not_registered', 'not_found'))
             if action in ('capability_call', 'capability_status', 'capability_result'):
                 allowed = ({'operation_id', 'decision_id', 'selection', 'candidates', 'rationale', 'lease_seconds'}
                            if action == 'capability_call' else {'operation_id'})

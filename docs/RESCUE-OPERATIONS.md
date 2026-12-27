@@ -74,3 +74,12 @@
 
 隔离验证使用 `python3 -m unittest tests.test_rescue_operations`。
 覆盖回环 RPC、原始 Worker 工具入口、模拟 SSH、链路中断和授权变化。真实网络切换另验。
+
+## 被动等待期间原设备返回
+
+原有受信 agent_peer 可通过 `mesh-rescue --action reconnect` 发送空参数通知。
+仅适用于已授权 `rescue.return`、在本机私有 peer 配置中固定了原 `node`、
+`rescue_generation` 和 `rescue_path` 的身份。通知只能触发这条预配置路径的
+一次只读核验，仍受退避限制。成功后恢复路径，业务授权单独复核。失败不会
+重置两小时窗口。退网、暂停和撤销会阻止核验。再次入网后，上一代未结算的
+操作列入 `previous_in_flight`，保留原记录，不阻塞新代次的排空。
