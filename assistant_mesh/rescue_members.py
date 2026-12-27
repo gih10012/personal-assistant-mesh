@@ -138,11 +138,58 @@ class RescueMembers:
                 raise PermissionError('rescue_original_invitation_required')
             return invite
 
-    def dispatch(self, action, arguments, *, peer, task_id=None, epoch=None):
+    def overview(self, paths, node_id, *, peer, task_id=None, epoch=None):
+        """One authority snapshot, without a network call, grant, or device command."""
+        with self.store.transaction() as db:
+            self._actor(db, peer, 'inspect', node_id, task_id, epoch)
+            row = self.store._meta(db, _member_key(node_id))
+            if not row:
+                return dict(node_id=node_id, state='absent', version=0, needs=['discovery'])
+            view = self._view(row)
+            # An agent can see the scoped binding, never another task's invitation details.
+            view.pop('invitation')
+            state = row['state']
+            view['connectivity'] = None
+            if state == 'active':
+                links = paths.status(node_id, row['generation'], db=db)
+                view['connectivity'] = links
+                needs = []
+                if links['mode'] != 'connected':
+                    needs.append('peer_return' if links['mode'] == 'passive' else 'verified_path')
+                for cap in view['capabilities']:
+                    cap['verified_paths'] = [p['path_id'] for p in links['paths']
+                                             if cap['capability_id'] in p['capabilities']]
+                    if not cap['verified']:
+                        needs.append('renew_verification')
+                    elif not cap['allowed']:
+                        needs.append('owner_grant')
+                    if not cap['verified_paths']:
+                        needs.append('verified_path')
+            elif state in _TERMINAL:
+                needs = ['owner_rejoin']
+            elif state == 'invited':
+                needs = ['original_enrollment' if view['invitation_pending'] else 'new_challenge']
+            else:
+                needs = ['original_receipts' if state == 'draining' else 'resume']
+            if row['in_flight'] or row.get('previous_in_flight'):
+                needs.append('original_receipts')
+            view['needs'] = sorted(set(needs))
+            return view
+
+    def original_join(self, request_id, fingerprint):
+        """A lost join reply can only observe the original registration."""
+        with self.store.transaction() as db:
+            old = self.store._meta(db, _DECISION + digest(_identity(request_id)))
+            if old and old.get('join_digest') != fingerprint:
+                raise Conflict('rescue_request_changed')
+            return old
+
+    def dispatch(self, action, arguments, *, peer, task_id=None, epoch=None, join_binding=None):
         """Finite managed commands. No command can inject observations or proofs."""
         if (not isinstance(action, str) or action not in _FIELDS or not isinstance(arguments, dict)
                 or set(arguments) != _FIELDS[action]):
             raise ValueError('invalid_rescue_command')
+        join_digest = join_binding['fingerprint'] if join_binding is not None else None
         args = dict(arguments)
         for k, v in args.items():
             if k not in ('expires_at', 'version'):
@@ -162,7 +209,7 @@ class RescueMembers:
                 return old
             fingerprint = digest([action, args, actor])
             if old:
-                if old['fingerprint'] != fingerprint:
+                if old['fingerprint'] != fingerprint or old.get('join_digest') != join_digest:
                     raise Conflict('rescue_request_changed')
                 return old
             row = self.store._meta(db, _member_key(node))
@@ -171,6 +218,8 @@ class RescueMembers:
             now = self.store.clock()
             if action == 'invite':
                 row = self._invite(db, row, args, actor, now)
+                if join_binding is not None:
+                    row['invitation']['selection'] = join_binding
             elif not row:
                 raise ValueError('rescue_member_not_found')
             elif action == 'grant':
@@ -188,6 +237,8 @@ class RescueMembers:
             receipt = dict(request_id=args['request_id'], node_id=node, action=action,
                            version=row['version'], generation=row['generation'], state=row['state'],
                            actor=actor, parameters=args, fingerprint=fingerprint, decided_at=now)
+            if join_digest is not None:
+                receipt['join_digest'] = join_digest
             self.store._set(db, key, receipt)
             return receipt
 
@@ -255,6 +306,13 @@ class RescueMembers:
                 or any(decision.get(k) != invite[k] for k in
                        ('node_id', 'device_id', 'operation_id', 'purpose', 'capability_id', 'action'))):
             raise PermissionError('rescue_invitation_mismatch')
+        selection = invite.get('selection')
+        if selection:
+            candidate = document_sha256([decision.get(key) for key in
+                                         ('observer_id', 'transport', 'device_id', 'path_id')])
+            if (candidate != selection['candidate_id']
+                    or decision.get('request_sha256') != selection['request_sha256']):
+                raise PermissionError('rescue_original_selection_required')
         actor = invite['actor']
         if actor['role'] == 'worker':
             if decision.get('selection_required'):

@@ -4,14 +4,16 @@ Only the private server installation supplies paths. Neither the observer snapsh
 nor the caller chooses an executable. No registration code runs an adapter.
 """
 from .enrollment import EnrollmentError
-from .enrollment_bootstrap import EnrollmentBootstrap, _path, _private_json
-from .networking import identifier
+from .enrollment_bootstrap import BootstrapError, EnrollmentBootstrap, _path, _private_json
+from .networking import digest, identifier
 from .rescue_enrollment import RescueEnrollment
+from .rescue_paths import RescuePaths
 from .store import Conflict
 
 
 class RescueRuntime:
-    def __init__(self, members, observers, enrollments):
+    def __init__(self, members, observers, enrollments, paths=None):
+        self.paths = paths or RescuePaths(members.store, members.guard)
         self.members = members
         if not isinstance(observers, dict) or not isinstance(enrollments, dict):
             raise ValueError('invalid_rescue_installation')
@@ -87,10 +89,113 @@ class RescueRuntime:
                 status = tool.status(operation)
         return self._summary(status)
 
+    def _prepare(self, args, actor, hints, caller, *, join_binding=None):
+        """Resolve one existing, verified recipe without writing an invitation."""
+        node = args.get('node_id')
+        admission = self._discovery(actor, args['observer_id'], node)
+        view = admission.discover(*hints)
+        selected = args.get('candidate_id')
+        if view['state'] == 'select' and (not selected or actor['role'] != 'operator'):
+            return dict(view, needs=['owner_selection'])
+        if view['state'] == 'member' and not selected:
+            if node is not None and node != view['node_id']:
+                raise Conflict('rescue_selection_changed')
+            return dict(view, overview=self.members.overview(self.paths, view['node_id'], **caller))
+        if view['unavailable']:
+            return dict(view, needs=['observer'])
+        rows = view['candidates']
+        if selected is not None:
+            rows = [row for row in rows if row['candidate_id'] == selected]
+            if not rows:
+                raise Conflict('rescue_selection_changed')
+        if not rows:
+            return dict(view, needs=['observation'])
+        if len(rows) > 1:
+            return dict(view, state='select', needs=['path_selection'])
+        row = rows[0]
+        if not row['fresh'] or not row['authenticated']:
+            return dict(view, needs=['fresh_observation' if not row['fresh'] else 'device_authentication'])
+        if row['node_id']:
+            if node is not None and node != row['node_id']:
+                raise Conflict('rescue_selection_changed')
+            return dict(view, state='member', node_id=row['node_id'],
+                        overview=self.members.overview(self.paths, row['node_id'], **caller))
+
+        choices = [dict(node_id=b['node_id'], operation_id=op)
+                   for op, b in self.challenges.items() if b['device_id'] == row['device_id']
+                   and (node is None or b['node_id'] == node)
+                   and ('operation_id' not in args or args['operation_id'] == op)]
+        if len(choices) != 1:
+            return dict(view, choices=choices, needs=['challenge_selection' if choices else 'owner_challenge'])
+        node, op = choices[0]['node_id'], choices[0]['operation_id']
+        overview = self.members.overview(self.paths, node, **caller)
+        if overview.get('device_id', row['device_id']) != row['device_id']:
+            raise Conflict('rescue_device_binding_changed')
+        if overview['state'] != 'absent' and (overview['state'] != 'invited' or overview['invitation_pending']):
+            return dict(view, node_id=node, overview=overview, needs=overview['needs'])
+        try:
+            tool, _ = self._open(node, op)
+            status = tool.status(op)
+            if status['registration_state'] != 'not_registered':
+                return dict(self._summary(status), needs=['original_registration'])
+            if not status['owner_enabled']:
+                return dict(view, needs=['owner_enable'])
+            decision = admission.preview(row['candidate_id'], op, tool._journal(readonly=True))
+        except BootstrapError:
+            return dict(view, needs=['owner_challenge'])
+        except EnrollmentError:
+            return dict(view, needs=['current_verified_challenge'])
+        invite = {k: decision[k] for k in ('node_id', 'device_id', 'operation_id', 'capability_id',
+                                           'action', 'expires_at')}
+        invite['version'] = overview['version']
+        # The fingerprint detects stale proposals. The original installation,
+        # lease and live evidence are still checked independently on every join.
+        selection = dict(node_id=node, operation_id=op, observer_id=hints[1],
+                         description=hints[0], candidate_id=row['candidate_id'])
+        if hints[2] is not None:
+            selection['transports'] = hints[2]
+        candidates = sorted(c['candidate_id'] for c in view['candidates'])
+        selection['offer_id'] = digest([actor, invite, selection, candidates, decision['request_sha256']])
+        if join_binding is not None:
+            join_binding.update(candidate_id=row['candidate_id'], request_sha256=decision['request_sha256'])
+        return dict(view, state='ready', node_id=node, invitation=invite, join_arguments=selection,
+                    managed_use_authorized=False, needs=['explicit_invitation'])
+
+    def _join(self, args, actor, hints, caller):
+        """Explicit invitation and registration. A retry can only look up the original."""
+        request = identifier(args['request_id'])
+        fingerprint = digest([actor, args])
+        if self.members.original_join(request, fingerprint):
+            return self.dispatch('registration', {k: args[k] for k in ('node_id', 'operation_id')}, **caller)
+        binding = dict(fingerprint=fingerprint)
+        proposal = self._prepare(args, actor, hints, caller, join_binding=binding)
+        if proposal['state'] != 'ready' or proposal['join_arguments']['offer_id'] != args['offer_id']:
+            raise Conflict('rescue_prepare_again')
+        invitation = dict(proposal['invitation'], purpose=args['purpose'], request_id=request)
+        self.members.dispatch('invite', invitation, join_binding=binding, **caller)
+        # Reuse the full enrollment path including its final transactional checks.
+        selection = dict(proposal['join_arguments'])
+        del selection['offer_id']
+        return self.dispatch('enroll', selection, **caller)
+
     def dispatch(self, action, arguments, *, peer, task_id=None, epoch=None):
+        caller = dict(peer=peer, task_id=task_id, epoch=epoch)
+        if action == 'overview':
+            if not isinstance(arguments, dict) or set(arguments) != {'node_id'}:
+                raise ValueError('invalid_rescue_overview')
+            return self.members.overview(self.paths, identifier(arguments['node_id']), **caller)
         required = {'observer_id', 'description'}
         allowed = {'transports'}
-        if action == 'registration':
+        if action == 'prepare':
+            required.remove('observer_id')
+            allowed.update(('candidate_id', 'operation_id', 'observer_id'))
+            if peer.get('role') == 'operator':
+                allowed.add('node_id')
+            else:
+                required.add('node_id')
+        elif action == 'join':
+            required.update(('node_id', 'candidate_id', 'operation_id', 'purpose', 'offer_id', 'request_id'))
+        elif action == 'registration':
             required, allowed = {'node_id', 'operation_id'}, set()
         elif action == 'enroll':
             required.update(('node_id', 'candidate_id', 'operation_id'))
@@ -106,6 +211,16 @@ class RescueRuntime:
         node = identifier(arguments['node_id']) if 'node_id' in arguments else None
         actor = self.members.enrollment_actor(peer, node, task_id, epoch)
         worker = actor['role'] == 'worker'
+        if action == 'prepare' and 'observer_id' not in arguments:
+            observers = {name for name, _ in self.sources}
+            if worker:
+                if not isinstance(peer.get('rescue_observers'), list):
+                    raise PermissionError('rescue_observer_out_of_scope')
+                observers.intersection_update(peer['rescue_observers'])
+            if len(observers) != 1:
+                return dict(state='select' if observers else 'not_found', observers=sorted(observers),
+                            needs=['observer_selection' if observers else 'observer'])
+            arguments = dict(arguments, observer_id=next(iter(observers)))
         if action != 'registration':
             observer = identifier(arguments['observer_id'])
             if worker and (not isinstance(peer.get('rescue_observers'), list)
@@ -114,6 +229,13 @@ class RescueRuntime:
             hints = (arguments['description'], observer, arguments.get('transports'))
             if action == 'discover':
                 return self._discovery(actor, observer, node).discover(*hints)
+            if action in ('prepare', 'join'):
+                for key in ('candidate_id', 'operation_id', 'offer_id', 'purpose', 'request_id'):
+                    if key in arguments:
+                        identifier(arguments[key])
+                if action == 'prepare':
+                    return self._prepare(arguments, actor, hints, caller)
+                return self._join(arguments, actor, hints, caller)
 
         operation = identifier(arguments['operation_id'])
         tool, device = self._open(node, operation)

@@ -152,8 +152,8 @@ class RescuePaths:
         with self._state(node_id, generation, write=True) as (record, _):
             record['window'] = _number(seconds)
 
-    def status(self, node_id, generation):
-        with self._state(node_id, generation) as (record, now):
+    def status(self, node_id, generation, *, db=None):
+        with self._state(node_id, generation, db=db) as (record, now):
             mode, lost, until = _recovery(record, now)
             return dict(node_id=node_id, generation=generation, mode=mode,
                         lost_at=lost, probe_until=until, probe_window=record['window'],

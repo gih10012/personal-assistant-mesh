@@ -271,3 +271,130 @@ class RescueRuntimeTests(unittest.TestCase):
         self.assertEqual(self.call('registration', REGISTRY)['state'], 'registered')
         self.assertEqual(self.api.rescue.inspect('peer')['version'], 2)
         self.assertEqual(self.api.rescue.inspect('peer')['capabilities'][0]['granted_until'], 0)
+
+    def test_guided_join_reuses_verified_operation_and_overview_never_contacts_target(self):
+        self.verified()
+        with patch('assistant_mesh.rescue_operations.transmit_query') as transmit:
+            ready = self.call('prepare', {'description': HINT['description']})
+            self.assertEqual(ready['state'], 'ready')
+            self.assertNotIn(str(self.root), json.dumps(ready))
+            self.assertNotIn('original output', json.dumps(ready))
+            self.assertEqual(self.call('list', {}), {'members': []})
+            self.assertEqual(self.call('registration', REGISTRY)['state'], 'not_registered')
+            args = dict(ready['join_arguments'], purpose='recover', request_id='guided')
+            joined = self.call('join', args)
+            self.assertEqual(joined['state'], 'registered')
+            self.assertFalse(joined['managed_use_authorized'])
+            self.assertEqual(self.call('join', args), joined)
+            with self.assertRaises(Conflict):
+                self.call('join', dict(args, purpose='changed'))
+            member = self.call('prepare', HINT)
+            self.assertEqual(member['state'], 'member')
+            view = self.call('overview', {'node_id': 'peer'})
+            self.assertEqual(member['overview'], view)
+            self.assertNotIn('invitation', view)
+            self.assertEqual(view['version'], 2)
+            self.assertEqual(view['needs'], ['owner_grant', 'verified_path'])
+            self.assertTrue(view['capabilities'][0]['verified'])
+            self.assertFalse(view['capabilities'][0]['allowed'])
+            self.call('leave', dict(node_id='peer', version=2, request_id='exit'))
+            self.assertEqual(self.call('join', args), joined)
+            view = self.call('prepare', HINT)['overview']
+            self.assertEqual(view['needs'], ['owner_rejoin'])
+            self.assertIsNone(view['connectivity'])
+            self.assertEqual(view['state'], 'left')
+            transmit.assert_not_called()
+
+    def test_prepare_handles_multiple_observers_stale_and_unauthenticated_hints(self):
+        self.api = API(dict(self.config, rescue_observers=dict(
+            self.config['rescue_observers'], tablet={'usb': str(self.root / 'unavailable')})))
+        pick = self.call('prepare', {'description': HINT['description']})
+        self.assertEqual(pick['observers'], ['phone', 'tablet'])
+        self.assertEqual(self.call('prepare', HINT)['needs'], ['owner_challenge'])
+        self.verified()
+        for row, reason in ((dict(self.row, authenticated=False), 'device_authentication'),
+                            (dict(self.row, observed_at=1000, expires_at=1002), 'fresh_observation'),
+                            (dict(self.row, path_id='other'), 'current_verified_challenge')):
+            self.save('observations', dict(self.snapshot, observations=[row]))
+            result = self.call('prepare', HINT)
+            self.assertEqual(result['needs'], [reason])
+            self.assertNotIn('join_arguments', result)
+        self.assertEqual(self.call('list', {})['members'], [])
+
+    def test_changed_candidates_or_caller_supplied_proof_never_issue_an_invitation(self):
+        self.verified()
+        ready = self.call('prepare', HINT)
+        args = dict(ready['join_arguments'], purpose='recover', request_id='guided')
+        for extra in ({'expires_at': 100000}, {'authorization': True}, {'join_digest': 'mine'}):
+            with self.assertRaises(ValueError):
+                self.call('join', dict(args, **extra))
+        self.snapshot['observations'].append(dict(self.row, path_id='second', device_id='other'))
+        self.save('observations', self.snapshot)
+        self.assertEqual(self.call('prepare', HINT)['needs'], ['owner_selection'])
+        with self.assertRaises(Conflict):
+            self.call('join', args)
+        self.assertEqual(self.call('list', {})['members'], [])
+        selected = self.call('prepare', dict(HINT, candidate_id=args['candidate_id']))
+        self.assertEqual(self.call('join', dict(args, offer_id=selected['join_arguments']['offer_id']))['state'],
+                         'registered')
+
+    def test_scoped_agent_join_is_fenced_by_task_and_observer(self):
+        self.verified()
+        worker = dict(WORKER, capabilities=['rescue.manage'], rescue_observers=['phone'])
+        store = self.api.store
+        store.heartbeat('helper', ['rescue.manage'])
+        store.create_task('recover', ['rescue.manage'])
+        task = store.claim('helper')
+        lease = dict(task_id=task['id'], epoch=task['epoch'])
+        hints = dict(description=HINT['description'], node_id='peer')
+        ready = self.call('prepare', hints, worker, **lease)
+        args = dict(ready['join_arguments'], purpose='recover', request_id='accept')
+        with self.assertRaises(Conflict):
+            self.call('join', args)
+        with self.assertRaises(PermissionError):
+            self.call('join', args, dict(worker, rescue_observers=[]), **lease)
+        self.assertEqual(self.call('join', args, worker, **lease)['state'], 'registered')
+        self.assertEqual(self.call('overview', {'node_id': 'peer'}, worker, **lease)['state'], 'active')
+        store.update_task(task['id'], 'helper', task['epoch'], status='completed', result='done')
+        with self.assertRaises(PermissionError):
+            self.call('join', args, worker, **lease)
+        with self.assertRaises(PermissionError):
+            self.call('overview', {'node_id': 'peer'}, worker, **lease)
+
+    def test_guided_lost_reply_never_repeats_a_registration(self):
+        self.verified()
+        args = dict(self.call('prepare', HINT)['join_arguments'], purpose='recover', request_id='once')
+        original = self.api.rescue.register
+
+        def drop(*args):
+            original(*args)
+            raise TimeoutError
+        with patch.object(self.api.rescue, 'register', side_effect=drop) as register:
+            self.assertEqual(self.call('join', args)['state'], 'unknown')
+            (self.root / 'observations').unlink()
+            self.assertEqual(self.call('join', args)['state'], 'registered')
+            register.assert_called_once()
+
+    def test_interrupted_guided_invite_cannot_be_completed_with_a_different_observer_path(self):
+        self.verified()
+        ready = self.call('prepare', HINT)
+        args = dict(ready['join_arguments'], purpose='recover', request_id='interrupted')
+        dispatch = self.api.rescue.dispatch
+
+        def interrupt(*a, **kw):
+            dispatch(*a, **kw)
+            raise TimeoutError
+        with patch.object(self.api.rescue, 'dispatch', side_effect=interrupt):
+            with self.assertRaises(TimeoutError):
+                self.call('join', args)
+        self.assertEqual(self.call('join', args)['state'], 'not_registered')
+        self.assertEqual(self.api.rescue.inspect('peer')['version'], 1)
+        self.api.rescue_runtime.sources[('phone', 'lan')] = self.save(
+            'lan', dict(self.snapshot, transport='lan'))
+        other = dict(observer_id='phone', description='局域网电脑')
+        alternate = self.call('discover', other)['candidates'][0]['candidate_id']
+        with self.assertRaises(PermissionError):
+            self.call('enroll', dict(other, **REGISTRY, candidate_id=alternate))
+        self.assertEqual(self.call('registration', REGISTRY)['state'], 'not_registered')
+        original = dict(HINT, **REGISTRY, candidate_id=args['candidate_id'])
+        self.assertEqual(self.call('enroll', original)['state'], 'registered')
