@@ -393,6 +393,28 @@ class RescueRuntimeTests(unittest.TestCase):
             self.assertEqual(view['state'], 'left')
             transmit.assert_not_called()
 
+    def test_prepare_reuses_exact_member_before_requesting_an_observer(self):
+        self.verified()
+        self.call('join', dict(self.call('prepare', HINT)['join_arguments'], purpose='recover', request_id='join'))
+        for bindings in ({}, dict(self.config['rescue_observers'], pad={'usb': str(self.root / 'unavailable')})):
+            self.api = API(dict(self.config, rescue_observers=bindings))
+            with patch('assistant_mesh.rescue_runtime._private_json') as read:
+                for name in ('peer', 'device'):
+                    result = self.call('prepare', dict(description=name))
+                    self.assertEqual((result['state'], result['node_id']), ('member', 'peer'))
+                    self.assertEqual(result['overview']['state'], 'active')
+                    self.assertNotIn('join_arguments', result)
+                read.assert_not_called()
+            with self.assertRaises(Conflict):
+                self.call('prepare', dict(description='device', node_id='other'))
+            # An explicit transport requirement still needs that physical scope.
+            scoped = self.call('prepare', dict(description='device', transports=['usb']))
+            self.assertNotEqual(scoped['state'], 'member')
+        self.call('leave', dict(node_id='peer', version=2, request_id='exit'))
+        retired = self.call('prepare', dict(description='peer'))
+        self.assertEqual(retired['overview']['needs'], ['owner_rejoin'])
+        self.assertNotIn('join_arguments', retired)
+
     def test_prepare_handles_multiple_observers_stale_and_unauthenticated_hints(self):
         self.api = API(dict(self.config, rescue_observers=dict(
             self.config['rescue_observers'], tablet={'usb': str(self.root / 'unavailable')})))

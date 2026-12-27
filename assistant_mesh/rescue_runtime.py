@@ -3,7 +3,7 @@
 Only the private server installation supplies paths. Neither the observer snapshot
 nor the caller chooses an executable. No registration code runs an adapter.
 """
-from .enrollment import EnrollmentError
+from .enrollment import EnrollmentError, _text
 from .enrollment_bootstrap import BootstrapError, EnrollmentBootstrap, _path, _private_json
 from .networking import digest, identifier
 from .rescue_enrollment import RescueEnrollment
@@ -30,14 +30,17 @@ class RescueRuntime:
                 node_id=identifier(binding['node_id']), device_id=identifier(binding['device_id']),
                 bootstrap=_path(binding['bootstrap']))
 
+    def _directory(self, actor, node):
+        known = self.members.identities()
+        return {d: n for d, n in known.items() if actor['role'] != 'worker' or n == node}
+
     def _discovery(self, actor, observer, node, *, registrar=None):
         # Scope the directory and physical observations BEFORE name resolution.
         # A node invitation alone never lets a worker read an unrelated device.
         worker = actor['role'] == 'worker'
 
         def directory():
-            known = self.members.identities()
-            return {d: n for d, n in known.items() if not worker or n == node}
+            return self._directory(actor, node)
 
         def read(kind, path):
             data = _private_json(path)
@@ -212,6 +215,17 @@ class RescueRuntime:
         actor = self.members.enrollment_actor(peer, node, task_id, epoch)
         worker = actor['role'] == 'worker'
         if action == 'prepare' and 'observer_id' not in arguments:
+            description = _text(arguments['description'], 1024).strip()
+            if set(arguments) <= {'description', 'node_id'}:
+                # A stable identity remains useful when every observer is
+                # disconnected or there is no unique physical observation scope.
+                matches = {n for d, n in self._directory(actor, node).items() if description in (d, n)}
+                if len(matches) == 1:
+                    known = next(iter(matches))
+                    if node is not None and node != known:
+                        raise Conflict('rescue_selection_changed')
+                    return dict(state='member', node_id=known, candidates=[], unavailable=[],
+                                overview=self.members.overview(self.paths, known, **caller))
             observers = {name for name, _ in self.sources}
             if worker:
                 if not isinstance(peer.get('rescue_observers'), list):
