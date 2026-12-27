@@ -4,6 +4,8 @@ Network adapters are installed by the owner. A tool request never contains an
 address, credential, SSH command, role, or caller-supplied proof of reachability.
 """
 import asyncio
+from http.client import HTTPException
+import ipaddress
 import sqlite3
 import time
 from pathlib import Path
@@ -18,7 +20,8 @@ from .store import Conflict
 
 
 ACTIONS = frozenset(('reconnect', 'paths', 'probe', 'probe_window', 'release', 'query', 'operation'))
-_TRANSPORT_ERRORS = (ValueError, OSError, KeyError, TypeError, asyncio.IncompleteReadError)
+_TRANSPORT_ERRORS = (ValueError, OSError, KeyError, TypeError, HTTPException,
+                     asyncio.IncompleteReadError, asyncio.TimeoutError)
 
 
 def _key(node, op):
@@ -37,45 +40,115 @@ class RescueOperations:
         if (members.store is not self.store or members.binding['authority_id'] != network.node_id
                 or not isinstance(routes, dict)):
             raise ValueError('rescue_authority_binding_required')
-        self.paths = RescuePaths(self.store, members.guard)
         self.routes = routes
+        self.paths = RescuePaths(self.store, members.guard, query_binding=self._query_binding)
 
     def _configured(self, node, generation):
-        entry = self.routes.get(node)
+        if node not in self.routes:
+            return {}
+        entry = self.routes[node]
         if (not isinstance(entry, dict) or type(entry.get('generation')) is not int
                 or entry['generation'] != generation or not isinstance(entry.get('paths'), dict)):
             raise PermissionError('rescue_original_device_binding_required')
         return entry['paths']
 
+    @staticmethod
+    def _is_query_route(route):
+        return (isinstance(route, dict) and set(route) in ({'kind', 'control'}, {'kind', 'near'})
+                and isinstance(route.get('kind'), str) and route['kind'] in KINDS)
+
     def _query_routes(self, node, generation):
         # Other trusted adapters (e.g. local SSH) own their observations.
         return {name: route for name, route in self._configured(node, generation).items()
-                if isinstance(route, dict) and set(route) in ({'kind', 'control'}, {'kind', 'near'})
-                and isinstance(route.get('kind'), str) and route['kind'] in KINDS}
+                if self._is_query_route(route)}
 
     @staticmethod
-    def _destination(route):
+    def _file_version(path):
+        # Detect material changes without reading or persisting a private key.
+        value = Path(path).expanduser().stat()
+        return [str(path), value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns]
+
+    @staticmethod
+    def _near_endpoint(near):
+        from .near_link import DEFAULT_PORT, _endpoint
+        if (not isinstance(near, dict) or not isinstance(near.get('config'), str)
+                or not isinstance(near.get('address'), str) or set(near) - {'config', 'address', 'port'}
+                or not Path(near['config']).is_absolute()):
+            raise ValueError('rescue_near_config_required')
+        _, endpoint = _endpoint(near['address'], near.get('port', DEFAULT_PORT))
+        return endpoint[:2]
+
+    def _stamp(self, node, gen, route, loaded=None):
+        mesh = self.members.binding['mesh_id']
+        if 'near' in route:
+            from .near_link import NearIdentity
+            near = route['near']
+            self._near_endpoint(near)
+            identity = loaded if loaded is not None else NearIdentity.load(near['config'])
+            if identity.mesh_id != mesh or identity.node_id != self.network.node_id or node not in identity.peers:
+                raise PermissionError('rescue_near_member_mismatch')
+            material = [identity.peers[node], identity.allow_no_alpn, self._file_version(identity.certificate),
+                        self._file_version(identity.ca_certificate), self._file_version(identity.private_key)]
+        else:
+            if not isinstance(route['control'], str) or not Path(route['control']).is_absolute():
+                raise ValueError('rescue_query_adapter_required')
+            config = loaded if loaded is not None else private_json(route['control'])
+            if (not isinstance(config, dict) or not isinstance(config.get('control_url'), str)
+                    or config.get('mesh_id', mesh) != mesh):
+                raise PermissionError('rescue_control_binding_mismatch')
+            material = [config['control_url'], config.get('unix_socket'), self._file_version(config['token_file'])]
+        return digest([mesh, self.network.node_id, node, gen, route, material])
+
+    def _query_binding(self, node, generation, alias, kind):
+        try:
+            route = self._configured(node, generation).get(alias)
+        except PermissionError:
+            return None  # No adapters for this generation.
+        if not self._is_query_route(route):
+            return None  # Not managed by this adapter.
+        try:
+            return self._stamp(node, generation, route) if route['kind'] == kind else ''
+        except _TRANSPORT_ERRORS:
+            # Even an unversioned legacy route loses evidence on invalid config.
+            return ''
+
+    @classmethod
+    def _destination(cls, route):
         """Reject two aliases to the same configured endpoint. No DNS or network I/O."""
         if 'near' in route:
-            from .near_link import DEFAULT_PORT
-            near = route['near']
-            return near['address'].lower(), near.get('port', DEFAULT_PORT)
-        if not isinstance(route['control'], str) or not Path(route['control']).is_absolute():
-            raise ValueError('rescue_query_adapter_required')
-        config = private_json(route['control'])
-        if config.get('unix_socket'):
-            return 'local', str(Path(config['unix_socket']).resolve())
-        url = urlsplit(config['control_url'])
-        if not url.hostname:
-            raise ValueError('rescue_query_adapter_required')
-        return url.hostname, url.port or (443 if url.scheme == 'https' else 80)
+            host, port = cls._near_endpoint(route['near'])
+        else:
+            if not isinstance(route['control'], str) or not Path(route['control']).is_absolute():
+                raise ValueError('rescue_query_adapter_required')
+            config = private_json(route['control'])
+            if not isinstance(config, dict) or not isinstance(config.get('control_url'), str):
+                raise ValueError('rescue_query_adapter_required')
+            if config.get('unix_socket'):
+                return 'local', str(Path(config['unix_socket']).resolve())
+            url = urlsplit(config['control_url'])
+            if not url.hostname:
+                raise ValueError('rescue_query_adapter_required')
+            host, port = url.hostname.lower().rstrip('.'), url.port or (443 if url.scheme == 'https' else 80)
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return host, port
+        address = getattr(address, 'ipv4_mapped', None) or address
+        return ('localhost' if address.is_loopback else str(address)), port
 
-    def _send(self, node, generation, path, request):
+    def _send(self, node, generation, path, request, *, paths=None):
         route = self._query_routes(node, generation).get(path['path_id'])
         if route is None or route['kind'] != path['kind']:
             raise PermissionError('rescue_path_not_configured')
         link = 'near' if 'near' in route else 'control'
-        return transmit_query(request, link, route[link], timeout=4)
+        if link == 'near' and isinstance(route[link], dict):
+            # The transport must use the same address as the pre-send check.
+            route = dict(route, near=dict(route[link]))
+
+        def check(loaded):
+            stamp = self._stamp(node, generation, route, loaded)
+            (paths or self.paths).check_binding(node, generation, path, stamp)
+        return transmit_query(request, link, route[link], timeout=4, check_binding=check)
 
     def probe(self, node, generation, *, returned_path=None):
         """One due status-only round trip. Never sample a disk or create a target task."""
@@ -187,10 +260,12 @@ class RescueOperations:
             def authorize(db, target, generation):
                 return self.members.require(db, target, generation, 'device.query', original['action'])
 
+            paths = RescuePaths(self.store, authorize, query_binding=self._query_binding)
+
             def read(path, capability, key):
                 request = query_request(self.network.node_id, node, key, original['action'], True)
-                return self._send(node, gen, path, request)
-            return RescuePaths(self.store, authorize).release(
+                return self._send(node, gen, path, request, paths=paths)
+            return paths.release(
                 node, gen, first, other, 'device.query', op, read_receipt=read)
         return self.paths.status(node, gen)
 
@@ -257,11 +332,13 @@ class RescueOperations:
                     return original
             elif status_only:
                 return dict(node_id=node, operation_id=op, state='missing', automatic_retry=False)
-            paths = self.paths
-            if status_only:
-                # Only an already-admitted operation can pass the drain fence.
-                paths = RescuePaths(self.store, lambda conn, target, generation:
-                                    self.members.guard(conn, target, generation, settling=op))
+
+            def authorize(conn, target, generation):
+                self._actor(conn, peer, task_id, epoch, target)
+                return self.members.require(conn, target, generation, 'device.query', query,
+                                            settling=op if status_only else None)
+
+            paths = RescuePaths(self.store, authorize, query_binding=self._query_binding)
             routes = self._query_routes(node, gen)
             if path_id is None:
                 path = paths.select(node, gen, 'device.query', db=db, allowed_paths=routes)
@@ -276,7 +353,10 @@ class RescueOperations:
                 original = self._start(db, node, gen, op, 'device.query', query, actor, path, fingerprint)
         request = query_request(self.network.node_id, node, op, query, status_only)
         try:
-            receipt = self._send(node, gen, path, request)
+            receipt = self._send(node, gen, path, request, paths=paths)
+        except (PermissionError, Conflict):
+            # A revoked lease or superseded selection is not a transport failure.
+            return dict(original, observation='unavailable')
         except _TRANSPORT_ERRORS:
             try:
                 self.paths.failed(node, gen, path['path_id'], revision=path['revision'])
