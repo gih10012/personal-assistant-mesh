@@ -18,6 +18,16 @@ ACTIONS = frozenset('mesh_chat_' + name for name in (
     'status', 'send', 'events', 'approve', 'upload', 'attachment', 'merge'))
 CHUNK = 48 * 1024
 MAX_MEDIA = 32 * 1024 * 1024
+EVENT_PAGE_BYTES = 1024 * 1024  # PhoneChatClient HTTP maxLimit
+# A source_ref is a message ID, which may be chosen by the sender. It cannot
+# authorize the visibility of a task or of a pending/answered interaction.
+APPROVAL_VISIBLE = """EXISTS (SELECT 1 FROM entrance_events e WHERE e.kind='message'
+    AND e.direction='inbound' AND e.conversation_id=? AND e.task_id=i.task_id)"""
+
+
+def _wire_size(value):
+    # phone_http uses cloud_http.make_http_handler._reply: ASCII escapes, compact separators.
+    return len(json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(',', ':')))
 
 
 def _id(value):
@@ -79,8 +89,7 @@ class PhoneChat:
                     INSERT INTO phone_chat_feed(kind,ref,parent,body,observed_ms)
                     SELECT 'receipt',NEW.id,e.event_id,NEW.status,
                       CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)
-                    FROM entrance_events e WHERE e.direction='inbound' AND
-                      (e.task_id=NEW.id OR (e.source_ref=NEW.id AND e.kind='message')); END''',
+                    FROM entrance_events e WHERE e.direction='inbound' AND e.task_id=NEW.id; END''',
                 '''CREATE TRIGGER IF NOT EXISTS phone_chat_delivery AFTER UPDATE OF status ON outbox
                     WHEN NEW.status<>OLD.status BEGIN
                     INSERT INTO phone_chat_feed(kind,ref,parent,body,observed_ms)
@@ -332,6 +341,10 @@ class PhoneChat:
                 raise Conflict('phone_chat_original_event_changed')
             return {'event_id': identity, 'task_id': None if old['history_only'] else 'entrance-'+identity,
                     'mode': 'independent' if old['branch'] else 'shared'}
+        # Harmony deduplicates by event_id. Keep the stream's generated IDs
+        # disjoint from new messages, while allowing exact legacy retries above.
+        if re.fullmatch(r'feed-[1-9][0-9]*', identity):
+            raise Conflict('phone_chat_reserved_event_id')
         if db.execute('SELECT 1 FROM entrance_events WHERE event_id=?', (identity,)).fetchone():
             raise Conflict('phone_chat_original_event_changed')
         metadata = message_metadata({'message_id':identity,'create_time_ms':created}, identity,
@@ -430,14 +443,24 @@ class PhoneChat:
             db.execute('UPDATE phone_chat_media SET received=? WHERE attachment_id=?',(received,identity))
         return {'attachment_id':identity,'next_offset':received,'complete':received == total}
 
+    def _shared_attachment(self, db, identity):
+        # A registered attachment may belong to a different conversation.
+        # Require a visible event referencing this exact attachment, even if
+        # the same external source_ref was also used by another entrance.
+        rows = db.execute('''SELECT e.attachments FROM entrance_attachments a
+            JOIN entrance_events e ON e.source_ref=a.source_ref
+            WHERE a.attachment_id=? AND e.conversation_id=?''',
+            (identity, self.policy['conversation_id']))
+        return any(item.get('attachment_id') == identity
+                   for row in rows for item in json.loads(row['attachments']))
+
     def _download(self,node,args):
         _fields(args, ('attachment_id','offset'))
         identity,offset = _id(args['attachment_id']),_int(args['offset'],MAX_MEDIA)
         with self.store.transaction() as db:
             media = db.execute('SELECT * FROM phone_chat_media WHERE attachment_id=?',(identity,)).fetchone()
             if media:
-                if media['node_id'] != node['node_id'] and not db.execute(
-                        'SELECT 1 FROM entrance_attachments WHERE attachment_id=?',(identity,)).fetchone():
+                if media['node_id'] != node['node_id'] and not self._shared_attachment(db, identity):
                     raise PermissionError('phone_chat_media_owner_required')
                 total = media['total']
                 if media['received'] != total or offset>total:
@@ -445,7 +468,7 @@ class PhoneChat:
                 parts = db.execute('''SELECT start,body FROM phone_chat_chunks WHERE attachment_id=?
                     AND start+length(body)>? AND start<? ORDER BY start''',(identity,offset,offset+CHUNK))
                 raw = b''.join(bytes(r['body'])[max(0,offset-r['start']):] for r in parts)[:CHUNK]
-            elif not db.execute('SELECT 1 FROM entrance_attachments WHERE attachment_id=?',(identity,)).fetchone():
+            elif not self._shared_attachment(db, identity):
                 raise PermissionError('phone_chat_media_not_visible')
         if media is None:
             adapter = getattr(self.store,'entrance_media',None)
@@ -461,66 +484,148 @@ class PhoneChat:
         return {'attachment_id':identity,'next_offset':offset+len(raw),'total':total,
                 'base64':base64.b64encode(raw).decode('ascii')}
 
-    def _events(self, db, args):
-        _fields(args, ('after',), ('limit',))
-        after,limit = _int(args['after'],(1<<63)-1),_int(args.get('limit',50),100)
-        if limit<1:
-            raise ValueError('phone_chat_page_invalid')
-        events = []
-        for row in db.execute('SELECT * FROM phone_chat_feed WHERE sequence>? ORDER BY sequence LIMIT ?', (after,limit)):
-            after = row['sequence']
-            if row['kind']=='event':
-                e = db.execute('SELECT * FROM entrance_events WHERE event_id=? AND conversation_id=?',
-                               (row['ref'],self.policy['conversation_id'])).fetchone()
-                if e is None:
-                    continue
-                meta = json.loads(e['metadata'])
-                original = meta.get('original_time') or {}
-                millis = (int(original['raw']) if original.get('known') else meta.get('created_at_ms'))
-                if millis is None and e['direction']!='inbound':
-                    millis = int(e['received_at']*1000)
-                attachments=[]
-                for a in json.loads(e['attachments']):
-                    if a.get('attachment_id'):
-                        name=a.get('name') or a.get('file_name') or a.get('kind') or 'attachment'
-                        mime=a.get('mime') or mimetypes.guess_type(name)[0] or {'image':'image/*','video':'video/*','voice':'audio/*'}.get(a.get('kind'),'application/octet-stream')
-                        attachments.append({'attachment_id':a['attachment_id'],'name':name,'mime':mime,'bytes':a.get('bytes',a.get('size'))})
-                role = {'inbound': 'user', 'outbound': 'assistant', 'internal': 'system'}[e['direction']]
-                if e['kind'] == 'history' and meta.get('history_only'):
-                    role = meta['original_role']
-                event = {'event_id':e['event_id'],'kind':e['kind'],'role':role,
-                         'text':e['text'],'created_at_ms':millis,'task_id':e['task_id'],'reply_to':e['reply_to'],'attachments':attachments}
+    def _feed_event(self, db, row):
+        if row['kind']=='event':
+            e = db.execute('SELECT * FROM entrance_events WHERE event_id=? AND conversation_id=?',
+                           (row['ref'],self.policy['conversation_id'])).fetchone()
+            if e is None:
+                return None
+            meta = json.loads(e['metadata'])
+            original = meta.get('original_time') or {}
+            millis = (int(original['raw']) if original.get('known') else meta.get('created_at_ms'))
+            if millis is None and e['direction']!='inbound':
+                millis = int(e['received_at']*1000)
+            attachments=[]
+            for a in json.loads(e['attachments']):
+                if a.get('attachment_id'):
+                    name=a.get('name') or a.get('file_name') or a.get('kind') or 'attachment'
+                    mime=a.get('mime') or mimetypes.guess_type(name)[0] or {'image':'image/*','video':'video/*','voice':'audio/*'}.get(a.get('kind'),'application/octet-stream')
+                    attachments.append({'attachment_id':a['attachment_id'],'name':name,'mime':mime,'bytes':a.get('bytes',a.get('size'))})
+            role = {'inbound': 'user', 'outbound': 'assistant', 'internal': 'system'}[e['direction']]
+            if e['kind'] == 'history' and meta.get('history_only'):
+                role = meta['original_role']
+            event = {'event_id':e['event_id'],'kind':e['kind'],'role':role,
+                     'text':e['text'],'created_at_ms':millis,'task_id':e['task_id'],'reply_to':e['reply_to'],'attachments':attachments}
+        else:
+            # These feed entries are derived from one original entrance event.
+            # A matching task ID, cursor or outbox ID alone cannot confer visibility.
+            identity = 'feed-' + str(row['sequence'])
+            parent = db.execute('''SELECT e.direction,e.kind,e.task_id,e.outbound_request_id,
+                legacy.event_id AS collision FROM entrance_events e LEFT JOIN entrance_events legacy
+                ON legacy.event_id=? AND legacy.conversation_id=e.conversation_id
+                WHERE e.event_id=? AND e.conversation_id=?''',
+                (identity, row['parent'], self.policy['conversation_id'])).fetchone()
+            if parent is None:
+                return None
+            if parent['collision']:
+                # '@' cannot appear in a sender-supplied phone ID. Preserve
+                # the original message and give its derived row a distinct ID.
+                identity = 'feed@' + str(row['sequence'])
+            # Legacy triggers may have recorded rows based on source_ref alone.
+            delta = row['kind']=='delta'
+            if row['kind'] == 'delivery':
+                if parent['direction'] != 'outbound' or parent['outbound_request_id'] != row['ref']:
+                    return None
+            elif delta or row['kind'] == 'receipt':
+                if (parent['direction'] != 'inbound' or parent['kind'] != 'message'
+                        or not parent['task_id'] or (not delta and parent['task_id'] != row['ref'])):
+                    return None
             else:
-                delta = row['kind']=='delta'
-                event={'event_id':'feed-'+str(after),'kind':'delta' if delta else 'receipt',
-                       'role':'assistant' if delta else 'system','text':row['body'] if delta else '',
-                       'created_at_ms':row['observed_ms'],'reply_to':row['parent'],'attachments':[],'task_id':None}
-                if delta:
-                    event['item_id']=row['ref']
-                else:
-                    event['state']=row['body']
-                    event['task_id' if row['kind']=='receipt' else 'request_id']=row['ref']
-            event['sequence']=after
-            events.append(event)
-        approvals = []
-        for row in db.execute("""SELECT i.* FROM interactions i WHERE i.kind='approval' AND i.answer IS NULL
-                AND EXISTS (SELECT 1 FROM entrance_events e WHERE e.kind='message' AND e.conversation_id=?
-                AND (e.task_id=i.task_id OR e.source_ref=i.task_id)) ORDER BY i.created""",(self.policy['conversation_id'],)):
+                return None
+            event={'event_id':identity,'kind':'delta' if delta else 'receipt',
+                   'role':'assistant' if delta else 'system','text':row['body'] if delta else '',
+                   'created_at_ms':row['observed_ms'],'reply_to':row['parent'],'attachments':[],'task_id':None}
+            if delta:
+                event['item_id']=row['ref']
+            else:
+                event['state']=row['body']
+                event['task_id' if row['kind']=='receipt' else 'request_id']=row['ref']
+        event['sequence'] = row['sequence']
+        return event
+
+    def _approvals(self, db):
+        for row in db.execute(f"""SELECT i.* FROM interactions i WHERE i.kind='approval' AND i.answer IS NULL
+                AND {APPROVAL_VISIBLE} ORDER BY i.created,i.id""", (self.policy['conversation_id'],)):
             task = db.execute('SELECT * FROM tasks WHERE id=?',(row['task_id'],)).fetchone()
             if self.store._interaction_is_live(db,task,row):
                 params=json.loads(row['params'])
                 prompt='\n'.join(str(params[k]) for k in ('reason','command','cwd','grantRoot') if k in params)
-                approvals.append({'interaction_id':row['id'],'task_id':row['task_id'],'prompt':prompt or row['id']})
-        return {'events':events,'next_cursor':after,'approvals':approvals,'mode':self._mode(db)}
+                yield {'interaction_id':row['id'],'task_id':row['task_id'],'prompt':prompt or row['id']}
+
+    def _events(self, db, args):
+        _fields(args, ('after',), ('limit',))
+        after = _int(args['after'], (1 << 63) - 1)
+        limit = _int(args.get('limit', 50), 100)
+        if limit < 1:
+            raise ValueError('phone_chat_page_invalid')
+        page = {'events': [], 'next_cursor': after, 'approvals': [], 'mode': self._mode(db)}
+        rows = db.execute('SELECT * FROM phone_chat_feed WHERE sequence>? ORDER BY sequence LIMIT ?',
+                          (after, limit))
+        # Always reserve the first visible item. Even a backlog of pending
+        # approvals must not starve the cursor. Skip hidden rows without exposing them.
+        for row in rows:
+            page['next_cursor'] = row['sequence']
+            event = self._feed_event(db, row)
+            if event is not None:
+                page['events'].append(event)
+                break
+
+        pending = self._approvals(db)
+        first = next(pending, None)
+        if first is not None:
+            page['approvals_incomplete'] = True
+        remaining = EVENT_PAGE_BYTES - _wire_size(page)
+        if remaining < 0:
+            # A single legacy event may exceed the whole response. Preserve
+            # the original row and ID, never present partial text as a reply.
+            item = page['events'][0]
+            page['events'][0] = dict(sequence=item['sequence'], event_id=item['event_id'],
+                                     created_at_ms=item['created_at_ms'], kind='oversized',
+                                     role='system', text='此条记录过大，未载入。请在原入口查看完整内容。',
+                                     attachments=[])
+            remaining = EVENT_PAGE_BYTES - _wire_size(page)
+            if remaining < 0:
+                raise ValueError('phone_chat_event_identity_too_large')
+
+        if first is not None:
+            # Approvals are actionable. Only intact prompts may reach the device.
+            omitted = False
+            # The last prompt may fit exactly when the omission flag (including
+            # its leading comma) is removed. Never drop a complete snapshot for it.
+            flag_size = _wire_size({'approvals_incomplete': True}) - 1
+            while first is not None:
+                approval, first = first, next(pending, None)
+                size = _wire_size(approval) + bool(page['approvals'])
+                room = remaining + (flag_size if first is None and not omitted else 0)
+                if size > room:
+                    omitted = True
+                    continue
+                page['approvals'].append(approval)
+                remaining -= size
+            if not omitted:
+                del page['approvals_incomplete']
+                remaining += flag_size
+
+        for row in rows:
+            event = self._feed_event(db, row)
+            size = len(str(row['sequence'])) - len(str(page['next_cursor']))
+            if event is not None:
+                size += _wire_size(event) + 1  # comma after an existing event
+            if size > remaining:
+                break  # leave the next visible event for the following page
+            if event is not None:
+                page['events'].append(event)
+            page['next_cursor'] = row['sequence']
+            remaining -= size
+        return page
 
     def _approve(self, db, args):
         _fields(args, ('interaction_id','decision'))
         identity, decision = _text(args['interaction_id'],1024),args['decision']
         if decision not in ('accept','decline'):
             raise ValueError('phone_chat_decision_invalid')
-        row = db.execute("""SELECT i.* FROM interactions i WHERE i.id=? AND i.kind='approval'
-            AND EXISTS (SELECT 1 FROM entrance_events e WHERE e.kind='message' AND e.conversation_id=?
-            AND (e.task_id=i.task_id OR e.source_ref=i.task_id))""",(identity,self.policy['conversation_id'])).fetchone()
+        row = db.execute(f"""SELECT i.* FROM interactions i WHERE i.id=? AND i.kind='approval'
+            AND {APPROVAL_VISIBLE}""", (identity, self.policy['conversation_id'])).fetchone()
         if row is None:
             raise PermissionError('phone_chat_interaction_not_visible')
         answer={'decision':decision}
