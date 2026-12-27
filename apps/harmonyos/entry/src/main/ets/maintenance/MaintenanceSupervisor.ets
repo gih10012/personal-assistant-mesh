@@ -5,9 +5,8 @@ import { UpdateDB, UpdateState } from '../update/UpdateDB';
 import { UpdateTrust } from '../update/Manifest';
 import { MaintenanceJournal, MaintenanceRun } from './MaintenanceJournal';
 import { MaintenanceApiError, maintenanceErrorCode } from './MaintenanceError';
-import { preferences } from '@kit.ArkData';
+import { readWorkJournal } from '../platform/WorkspaceWorkJournal';
 import { SelfMaintenanceClient } from '../selfmaintenance/SelfMaintenanceClient';
-import { WorkSnapshot } from '../core/WorkProtocol';
 import { BackgroundWorkResults } from './BackgroundWorkResults';
 import { BackgroundChatDelivery } from './BackgroundChatDelivery';
 import { MaintenanceReceipt } from './MaintenanceReceipt';
@@ -81,8 +80,10 @@ export class MaintenanceSupervisor {
       this.workspace = null;
       if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
       const before: UpdateState = await this.state();
+      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
       this.self = new SelfMaintenanceClient(this.context);
       const selfEnabled: boolean = await this.self.isEnabled();
+      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
       const dataEnabled: boolean = before.trust.length > 0 && (JSON.parse(before.trust) as UpdateTrust).enabled;
       let queuedSent = 0;
       let reconciled = 0;
@@ -119,9 +120,7 @@ export class MaintenanceSupervisor {
       if (selfEnabled && !this.stopped && Date.now() + 5000 < deadline) {
         // The update coordinator released its lease before this separate bounded
         // maintenance opportunity. No model is called for a healthy snapshot.
-        const store: preferences.Preferences = preferences.getPreferencesSync(this.context, { name: 'mesh_work_v1' });
-        const raw: string = store.getSync('snapshot', '') as string;
-        const work: WorkSnapshot | null = raw.length === 0 ? null : JSON.parse(raw) as WorkSnapshot;
+        const work = readWorkJournal(this.context, false);
         const pending: number = work === null ? 0 : work.records.filter(row =>
           row.state === 'unknown' || row.state === 'result_pending' || row.state === 'settlement_pending').length;
         await this.self.runOnce({ diagnostic: dataEnabled ? 'signed_data_sync' : 'receipt_reconciliation',

@@ -65,4 +65,17 @@ test('concurrent restores reuse the same work and preserve it for an enrolled me
   failed = true;
   await assert.rejects(reconcile({}), /update_system_schedule_unavailable/);
   assert.deepEqual(events.at(-1), ['registration_unconfirmed', 9900001]);
+  // The scheduler still owns this exact registration despite the failed read.
+  const surviving = registered;
+  assert.equal(surviving.workId, full.workId);
+  assert.equal(surviving.bundleName, full.bundleName);
+  assert.equal(surviving.abilityName, full.abilityName);
+  const mutations = [starts, stops];
+  failed = false;
+  dropped = false;
+  await reconcile({});
+  assert.equal(registered, surviving);
+  assert.deepEqual([starts, stops], mutations);
+  assert.equal(states.at(-1), true);
+  assert.deepEqual(events.at(-1), ['registered', 0]);
 });

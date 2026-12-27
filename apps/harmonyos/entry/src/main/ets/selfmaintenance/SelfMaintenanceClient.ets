@@ -3,13 +3,19 @@ import { preferences, relationalStore } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { http } from '@kit.NetworkKit';
 import { NodeCredential, NodeCredentialStore } from '../security/NodeCredentialStore';
-import { WorkConfig, WorkSnapshot, validateWorkConfig } from '../core/WorkProtocol';
+import { WorkConfig, validateWorkConfig } from '../core/WorkProtocol';
+import { readWorkJournal } from '../platform/WorkspaceWorkJournal';
 import { UpdateDB } from '../update/UpdateDB';
 import { TrustedRuntimeConfig } from '../update/TrustedRuntimeConfig';
 import { LocalRepairController, LocalRepairHost, LocalRepairPolicy, RepairPlan, noLocalRepairs, parseRepairPlan } from './LocalRepair';
 import { SafeRepairActions } from './SafeRepairActions';
 import { DiagnosticSnapshot, IncidentRecord, MaintenanceArguments, MaintenanceReply, SelfMaintenanceSupervisor,
   SupervisorHost, SupervisorState, RepairCheckpoint, RepairEvidence, freshSupervisor, restoreSupervisor } from './SelfMaintenance';
+
+// The receiver limits UTF-8 result bytes. Its ASCII JSON representation
+// may use six bytes per byte (e.g. a control character), plus the envelope.
+const RESULT_BYTES = 65536;
+const RESPONSE_BYTES = 6 * RESULT_BYTES + 16384;
 
 export interface MaintenanceStatus {
   enabled: boolean; local_cognition: string; execution: string; incident_id: string;
@@ -92,10 +98,24 @@ export class SelfMaintenanceClient implements SupervisorHost {
     try { if (!rows.goToFirstRow()) { throw new Error('mesh_self_maintenance_lease_lost'); } }
     finally { rows.close(); }
   }
-  async exchange(action: string, args: MaintenanceArguments): Promise<MaintenanceReply> {
+  private async checkBinding(session: string): Promise<void> {
     this.check();
-    const credential: NodeCredential = this.credential as NodeCredential;
-    if (!credential.scope?.includes('phone:maintenance')) { throw new Error('mesh_self_maintenance_scope_required'); }
+    const current = await new NodeCredentialStore().load();
+    const member = readWorkJournal(this.context, false);
+    this.check();
+    const config = this.config;
+    if (config === null || this.credential === null || member === null || member.config === null ||
+        current === null || !current.scope?.includes('phone:maintenance') ||
+        current.token !== this.credential.token || current.nodeId !== config.node_id ||
+        member.node_id !== config.node_id || member.config.session_id !== session ||
+        config.session_id !== session || member.config.mesh_id !== config.mesh_id ||
+        member.config.authority_id !== config.authority_id) {
+      throw new Error('mesh_self_maintenance_scope_required');
+    }
+  }
+  async exchange(action: string, args: MaintenanceArguments): Promise<MaintenanceReply> {
+    await this.checkBinding(args.session_id);
+    const credential = this.credential as NodeCredential;
     const transport: http.HttpRequest = http.createHttp();
     this.request = transport;
     try {
@@ -105,14 +125,19 @@ export class SelfMaintenanceClient implements SupervisorHost {
         header: { 'Authorization': 'Bearer ' + credential.token, 'Content-Type': 'application/json', 'Accept': 'application/json' },
         extraData: JSON.stringify({ action: action, arguments: args }),
         expectDataType: http.HttpDataType.STRING, connectTimeout: remaining, readTimeout: remaining,
-        usingCache: false, maxLimit: 131072, maxRedirects: 0
+        usingCache: false, maxLimit: RESPONSE_BYTES, maxRedirects: 0
       });
-      this.check();
-      if (response.responseCode !== 200 || typeof response.result !== 'string' || response.result.length > 131072) {
+      if (response.responseCode !== 200 || typeof response.result !== 'string' || response.result.length > RESPONSE_BYTES) {
         throw new Error('mesh_self_maintenance_authority_unconfirmed');
       }
-      return JSON.parse(response.result as string) as MaintenanceReply;
-    } finally { transport.destroy(); if (this.request === transport) { this.request = null; } }
+      await this.checkBinding(args.session_id);
+      const reply = JSON.parse(response.result as string) as MaintenanceReply;
+      if (reply.result !== undefined && (typeof reply.result !== 'string' ||
+          new util.TextEncoder().encodeInto(reply.result).length > RESULT_BYTES)) {
+        throw new Error('mesh_self_maintenance_result_too_large');
+      }
+      return reply;
+    } finally { if (this.request === transport) { this.request = null; transport.destroy(); } }
   }
   private async open(): Promise<SupervisorState> {
     this.database = await relationalStore.getRdbStore(this.context, {
@@ -128,8 +153,11 @@ export class SelfMaintenanceClient implements SupervisorHost {
     } finally { rows.close(); }
   }
   private async close(): Promise<void> {
-    if (this.database !== null) { await this.database.close(); this.database = null; }
-      this.credential = null; this.config = null; this.owner = '';
+    const database = this.database;
+    this.database = null;
+    this.credential = null; this.config = null; this.owner = '';
+    try { if (database !== null) { await database.close(); } }
+    finally { this.busy = false; }
   }
   async setEnabled(enabled: boolean): Promise<void> {
     if (this.busy) { throw new Error('mesh_self_maintenance_busy'); }
@@ -144,10 +172,10 @@ export class SelfMaintenanceClient implements SupervisorHost {
     } finally {
       try {
         if (updates !== null) {
-          if (this.owner.length > 0) { await updates.release(this.owner); }
-          await updates.close();
+          try { if (this.owner.length > 0) { await updates.release(this.owner); } }
+          finally { await updates.close(); }
         }
-      } finally { await this.close(); this.busy = false; }
+      } finally { await this.close(); }
     }
   }
   async isEnabled(): Promise<boolean> {
@@ -182,9 +210,7 @@ export class SelfMaintenanceClient implements SupervisorHost {
         execution: state.enabled ? 'not_configured' : 'disabled', incident_id: '', task_id: '',
         operation_id: '', task_status: '', result: '' };
       if (!state.enabled) { return status; }
-      const store: preferences.Preferences = preferences.getPreferencesSync(this.context, { name: 'mesh_work_v1' });
-      const raw: string = store.getSync('snapshot', '') as string;
-      const saved: WorkSnapshot | null = raw.length === 0 ? null : JSON.parse(raw) as WorkSnapshot;
+      const saved = readWorkJournal(this.context, false);
       this.credential = await new NodeCredentialStore().load();
       if (saved === null || saved.config === null || this.credential === null ||
         !this.credential.scope?.includes('phone:maintenance')) { return status; }
@@ -219,6 +245,7 @@ export class SelfMaintenanceClient implements SupervisorHost {
       status.operation_id = row.operation_id; status.task_status = row.task_status; status.result = row.result;
       if (row.state === 'finished' && row.task_status === 'completed' && row.result.length > 0) {
         try {
+          await this.checkBinding(this.config.session_id);
           const grant: OwnerRepairGrant = this.repairGrant();
           const authorised = (): boolean => {
             try { return !this.stopped && grant.grant_id.length > 0 && this.repairGrant().grant_id === grant.grant_id; }
@@ -237,12 +264,12 @@ export class SelfMaintenanceClient implements SupervisorHost {
     } finally {
       try {
         if (updates !== null) {
-          if (this.owner.length > 0) { await updates.release(this.owner); }
-          await updates.close();
+          try { if (this.owner.length > 0) { await updates.release(this.owner); } }
+          finally { await updates.close(); }
         }
       } finally {
         if (this.repairs !== null) { this.repairs.stop(); this.repairs = null; }
-        await this.close(); this.busy = false;
+        await this.close();
       }
     }
   }
