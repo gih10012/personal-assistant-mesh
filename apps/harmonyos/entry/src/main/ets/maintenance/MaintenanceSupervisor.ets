@@ -37,13 +37,19 @@ export class MaintenanceSupervisor {
   constructor(context: common.Context) { this.context = context; }
   stop(systemStopped: boolean = true): void {
     this.stopped = true;
-    if (this.screenProbe !== null) { this.screenProbe.stop(systemStopped); }
-    if (this.coordinator !== null) { this.coordinator.cancel(); }
-    if (this.self !== null) { this.self.stop(); }
-    if (this.results !== null) { this.results.stop(); }
-    if (this.chat !== null) { this.chat.stop(); }
-    if (this.receipt !== null) { this.receipt.stop(); }
-    if (this.workspace !== null) { this.workspace.stop(); }
+    // One SDK cleanup failure must not leave another transport running.
+    try { this.screenProbe?.stop(systemStopped); } catch (_) {}
+    try { this.coordinator?.cancel(); } catch (_) {}
+    try { this.self?.stop(); } catch (_) {}
+    try { this.results?.stop(); } catch (_) {}
+    try { this.chat?.stop(); } catch (_) {}
+    try { this.receipt?.stop(); } catch (_) {}
+    try { this.workspace?.stop(); } catch (_) {}
+  }
+  private requireWindow(deadline: number): void {
+    // A delayed timer must not let a resumed callback start a new stage.
+    if (!this.stopped && Date.now() >= deadline) { this.stop(false); }
+    if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
   }
   private async state(): Promise<UpdateState> {
     const db: UpdateDB = await UpdateDB.open(this.context);
@@ -63,27 +69,28 @@ export class MaintenanceSupervisor {
     try {
       journal = await MaintenanceJournal.open(this.context);
       await journal.begin(id, 'system_work_scheduler'); began = true;
+      this.requireWindow(deadline);
       try {
         await receipt.report(journal, id, 'callback_start', started, null, null, 'started', 0, started + 2500);
       } catch (_) { /* A missing transport must not block scheduled work. */ }
-      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+      this.requireWindow(deadline);
       try {
         this.screenProbe = new ScheduledScreenProbe(this.context, journal);
         await this.screenProbe.run();
       }
       catch (_) { /* Existing maintenance and original receipt recovery remain independent. */ }
-      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+      this.requireWindow(deadline);
       this.workspace = new ScheduledWorkspace(this.context);
       let workspaceState = 'workspace_window_unconfirmed';
       try { workspaceState = await this.workspace.run(); }
       catch (_) { /* The work journal retains the original receipt for a later window. */ }
       this.workspace = null;
-      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+      this.requireWindow(deadline);
       const before: UpdateState = await this.state();
-      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+      this.requireWindow(deadline);
       this.self = new SelfMaintenanceClient(this.context);
       const selfEnabled: boolean = await this.self.isEnabled();
-      if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+      this.requireWindow(deadline);
       const dataEnabled: boolean = before.trust.length > 0 && (JSON.parse(before.trust) as UpdateTrust).enabled;
       let queuedSent = 0;
       let reconciled = 0;
@@ -92,18 +99,19 @@ export class MaintenanceSupervisor {
         try { queuedSent = await this.chat.drain(); }
         catch (_) { /* The next scheduled window can resume the original queue. */ }
         this.chat = null;
-        if (this.stopped) { throw new Error('maintenance_stop_before_execution'); }
+        this.requireWindow(deadline);
         this.results = new BackgroundWorkResults(this.context);
         try { reconciled = await this.results.reconcile(journal); }
         catch (_) { /* The next callback can observe the same receipt. */ }
         this.results = null;
+        this.requireWindow(deadline);
       }
       let syncState: string = 'ok';
       let syncError: number = 0;
       // This real path already enforces a 90s deadline, 1MiB total response
       // budget, pinned signature/key/node, exact routes and immutable hashes.
       // It never calls NativeServices, selected files, request.agent or a model.
-      if (dataEnabled && !this.stopped) {
+      if (dataEnabled) {
         const remaining = deadline - Date.now() - 5000;
         if (remaining > 0) {
           this.coordinator = new UpdateCoordinator(this.context);
@@ -116,8 +124,10 @@ export class MaintenanceSupervisor {
           syncState = 'unconfirmed';
         }
       }
+      this.requireWindow(deadline);
       const state: UpdateState = await this.state();
-      if (selfEnabled && !this.stopped && Date.now() + 5000 < deadline) {
+      this.requireWindow(deadline);
+      if (selfEnabled && Date.now() + 5000 < deadline) {
         // The update coordinator released its lease before this separate bounded
         // maintenance opportunity. No model is called for a healthy snapshot.
         const work = readWorkJournal(this.context, false);
@@ -126,27 +136,29 @@ export class MaintenanceSupervisor {
         await this.self.runOnce({ diagnostic: dataEnabled ? 'signed_data_sync' : 'receipt_reconciliation',
           state: dataEnabled ? syncState : pending > 0 ? 'unconfirmed' : 'ok',
           data_version: state.active, pending_receipts: Math.min(256, pending) });
+        this.requireWindow(deadline);
       }
       const workspaceObserved = workspaceState === 'workspace_original_receipt_confirmed' ||
         workspaceState === 'workspace_original_outcome_unconfirmed';
-      const outcome = this.stopped ? 'stopped' : workspaceObserved ? workspaceState :
+      const outcome = workspaceObserved ? workspaceState :
         syncState !== 'ok' ? 'unconfirmed_old_data_retained' : queuedSent > 0 ? 'queued_chat_confirmed' :
           reconciled > 0 ? 'original_results_confirmed' :
           state.pending.length > 0 ? 'pending_foreground' : 'check_finished';
-      await journal.finish(id, outcome, this.stopped, state.active, state.pending.length > 0, syncError);
       const finished = Date.now();
+      await journal.finish(id, outcome, this.stopped, state.active, state.pending.length > 0, syncError);
       try {
-        await receipt.report(journal, id, 'callback_end', started, finished, outcome === 'stopped' ? null : state.active,
+        await receipt.report(journal, id, 'callback_end', started, finished, state.active,
           outcome, syncError, deadline);
       } catch (_) { /* The next window can recover the original observation. */ }
     } catch (error) {
       const code = maintenanceErrorCode(error as Error);
       const outcome = this.stopped ? 'stopped' : 'callback_failed';
+      const finished = Date.now();
       try {
         if (journal !== null && began) { await journal.finish(id, outcome, this.stopped, 0, false, code); }
       } catch (_) { /* Try to report the original failure independently. */ }
       try {
-        await receipt.report(journal, id, 'callback_end', started, Date.now(), null, outcome, code, deadline);
+        await receipt.report(journal, id, 'callback_end', started, finished, null, outcome, code, deadline);
       } catch (_) { /* Preserve the original exception. */ }
       if (this.stopped) { throw new Error('maintenance_callback_stopped'); }
       throw new MaintenanceApiError(error as Error);
@@ -157,8 +169,11 @@ export class MaintenanceSupervisor {
       this.chat = null;
       this.receipt = null;
       this.workspace = null;
-      if (this.screenProbe !== null) { await this.screenProbe.finish(); this.screenProbe = null; }
-      if (journal !== null) { await journal.close(); }
+      try { if (this.screenProbe !== null) { await this.screenProbe.finish(); } }
+      finally {
+        this.screenProbe = null;
+        if (journal !== null) { await journal.close(); }
+      }
     }
   }
   async status(): Promise<MaintenanceObservation> {

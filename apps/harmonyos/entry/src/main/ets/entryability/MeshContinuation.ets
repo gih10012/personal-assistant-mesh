@@ -10,31 +10,53 @@ export class MeshContinuation {
   private static context: common.UIAbilityContext | null = null;
   private static outgoing: ContinuationPosition | null = null;
   private static incoming: string = '';
-  private static requested: boolean | null = null;
+  private static attachment: number = 0;
+  private static confirmed: boolean | null = null;
+  private static pending: boolean = false;
   private static changing: boolean = false;
   private static sequence: number = 0;
 
   static attach(context: common.UIAbilityContext | null): void {
+    MeshContinuation.attachment++;
     MeshContinuation.context = context;
     MeshContinuation.outgoing = null;
     MeshContinuation.incoming = '';
-    MeshContinuation.requested = null;
+    MeshContinuation.confirmed = null;
+    MeshContinuation.pending = false;
     MeshContinuation.changing = false;
     if (context !== null) {
       AppStorage.setOrCreate<number>('meshContinuationReceived', MeshContinuation.sequence);
+      AppStorage.setOrCreate<string>('meshContinuationStatus', '系统未确认本机接续状态');
       MeshContinuation.updateState();
     }
   }
 
+  static foreground(context: common.UIAbilityContext): void {
+    if (context === MeshContinuation.context) { MeshContinuation.updateState(); }
+  }
+
+  static detach(context: common.UIAbilityContext): void {
+    if (context === MeshContinuation.context) { MeshContinuation.attach(null); }
+  }
+
   static publish(meshId: string, panel: string, eventId: string = '', taskId: string = ''): void {
-    MeshContinuation.outgoing = positionFor(meshId, panel, eventId, taskId);
+    // Polling may republish the same visible row. Only a real change or
+    // foreground transition should retry a failed system request.
+    const previous = MeshContinuation.outgoing;
+    const next = positionFor(meshId, panel, eventId, taskId);
+    if (previous?.meshId === next?.meshId && previous?.panel === next?.panel &&
+      previous?.eventId === next?.eventId && previous?.taskId === next?.taskId) { return; }
+    MeshContinuation.outgoing = next;
     MeshContinuation.updateState();
   }
 
   private static async updateState(): Promise<void> {
     const context = MeshContinuation.context;
     const desired = MeshContinuation.outgoing !== null;
-    if (context === null || MeshContinuation.changing || MeshContinuation.requested === desired) { return; }
+    if (context === null) { return; }
+    if (MeshContinuation.changing) { MeshContinuation.pending = true; return; }
+    if (MeshContinuation.confirmed === desired) { return; }
+    const attachment = MeshContinuation.attachment;
     MeshContinuation.changing = true;
     try {
       if (!canIUse('SystemCapability.Ability.AbilityRuntime.Mission')) {
@@ -43,18 +65,22 @@ export class MeshContinuation {
       }
       await context.setMissionContinueState(desired ? AbilityConstant.ContinueState.ACTIVE :
         AbilityConstant.ContinueState.INACTIVE);
-      if (context !== MeshContinuation.context) { return; }
+      if (attachment !== MeshContinuation.attachment) { return; }
+      MeshContinuation.confirmed = desired;
       AppStorage.setOrCreate<string>('meshContinuationStatus', desired ?
         '本机已开启当前页面接续' : '系统接续适用于对话和任务页');
     } catch (_) {
-      if (context === MeshContinuation.context) {
+      if (attachment === MeshContinuation.attachment) {
+        MeshContinuation.confirmed = null;
         AppStorage.setOrCreate<string>('meshContinuationStatus', '系统未确认本机接续状态');
       }
     } finally {
-      if (context === MeshContinuation.context) {
-        MeshContinuation.requested = desired;
+      if (attachment === MeshContinuation.attachment) {
         MeshContinuation.changing = false;
-        if (desired !== (MeshContinuation.outgoing !== null)) { MeshContinuation.updateState(); }
+        if (MeshContinuation.pending) {
+          MeshContinuation.pending = false;
+          MeshContinuation.updateState();
+        }
       }
     }
   }
@@ -90,8 +116,7 @@ export class MeshContinuation {
   static take(meshId: string, visible?: (position: ContinuationPosition) => boolean): ContinuationPosition | null {
     if (!meshId || !MeshContinuation.incoming) { return null; }
     const position = decodePosition(MeshContinuation.incoming, Date.now());
-    // Let the receiving device catch up through its own authorized feed.
-    // Keep the original expiry while waiting, without fetching any remote ID.
+    // Keep the original expiry while the receiver resolves the hint.
     if (position !== null && position.meshId === meshId && visible !== undefined && !visible(position)) {
       return null;
     }

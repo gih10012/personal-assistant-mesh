@@ -68,6 +68,7 @@ export default class EntryAbility extends UIAbility {
   }
   onForeground(): void {
     AppStorage.setOrCreate<boolean>('meshForeground', true);
+    MeshContinuation.foreground(this.context);
     ScreenShareOwner.foregroundChanged();
     if (this.shareRuntime !== null) { this.shareRuntime.foregroundChanged(); }
     else { this.attachShareRuntime(); }
@@ -91,7 +92,7 @@ export default class EntryAbility extends UIAbility {
     if (this.maintenance !== null) { this.maintenance.stop(); }
   }
   onDestroy(): void {
-    MeshContinuation.attach(null);
+    MeshContinuation.detach(this.context);
     this.onBackground();
     ApprovalSurface.attachNotificationContext(null);
     this.destroyed = true;
