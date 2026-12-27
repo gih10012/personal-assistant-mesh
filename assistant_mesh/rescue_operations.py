@@ -12,9 +12,9 @@ from uuid import uuid4
 
 from .config import private_json
 from .device_query import OPERATION_ID, QUERIES, query_request, transmit_query
-from .networking import SSHExecution, digest, identifier
+from .networking import Network, SSHExecution, digest, identifier
 from .rescue_paths import KINDS, RescuePaths
-from .store import Conflict
+from .store import Conflict, Store
 
 
 ACTIONS = frozenset(('reconnect', 'paths', 'probe', 'probe_window', 'release', 'query', 'operation'))
@@ -160,7 +160,13 @@ class RescueOperations:
             raise PermissionError('rescue_operator_required')
         if action == 'operation':
             _shape(arguments, ('node_id', 'operation_id'))
-            return self.operation(node, identifier(arguments['operation_id']))
+            record = self.operation(node, identifier(arguments['operation_id']))
+            if record.get('capability_id') == 'shell' and record.get('result') is not None:
+                # Operator status may cross a network boundary. Shell stdout
+                # and stderr are retained only in the original local ledger.
+                result = record['result']
+                record = dict(record, result={k: result[k] for k in ('exit_code', 'truncated')})
+            return record
         extra = {'probe_window': ('seconds',), 'release': ('path_id', 'replacement', 'operation_id')}
         _shape(arguments, ('node_id', 'generation') + extra.get(action, ()))
         gen = arguments['generation']
@@ -194,11 +200,14 @@ class RescueOperations:
                 node, gen, first, other, 'device.query', op, read_receipt=read)
         return self.paths.status(node, gen)
 
-    def _read(self, db, node, op):
-        meta = self.store._meta(db, _key(node, op))
+    @staticmethod
+    def _read(db, node, op):
+        meta = Store._meta(db, _key(node, op))
         if meta is None:
             return None
-        record = self.network._execution_record(node, op, meta['fingerprint'], reserve=False, db=db)
+        if meta['node_id'] != node or meta['operation_id'] != op:
+            raise Conflict('rescue_original_record_mismatch')
+        record = Network.read_execution(db, node, op, meta['fingerprint'])
         if record['state'] == 'missing':
             raise Conflict('rescue_original_record_missing')
         return dict(meta, state=record['state'], result=record['result'], automatic_retry=False)
@@ -298,7 +307,7 @@ class RescueOperations:
                 return dict(record, release_evidence=False)
         return record
 
-    def shell(self, node_id, generation, path_id, operation_id, action, *, policy):
+    def shell(self, node_id, generation, path_id, operation_id, action, *, policy, check_binding=None):
         """Local trusted adapter only. Neither argv nor policy is accepted by dispatch."""
         alias = policy['ssh_alias']
         if (policy.get('node_id') != node_id or policy.get('generation') != generation
@@ -306,6 +315,9 @@ class RescueOperations:
             raise PermissionError('rescue_shell_binding_required')
         argv = policy['commands'][action]
         scope = dict(node_id=node_id, action=action, generation=generation)
+        if check_binding is not None:
+            # A competing admission cannot substitute a different SSH policy.
+            scope['path_id'] = path_id
         peers = {node_id: dict(ssh_alias=alias, execution_allowed=policy.get('enabled') is True,
                                execution_scope=scope)}
         controller = self
@@ -315,13 +327,15 @@ class RescueOperations:
             def begin_execution(self, peer, request_id, args, actual_scope):
                 fingerprint = digest([args, actual_scope])
                 with controller.store.transaction() as db:
-                    controller.members.require(db, peer, generation, 'shell', action)
+                    member = controller.members.require(db, peer, generation, 'shell', action)
                     previous = controller._read(db, peer, request_id)
                     if previous:
                         if previous['fingerprint'] != fingerprint:
                             raise Conflict('rescue_operation_changed')
                         return dict(previous, new=False)
                     path = controller.paths.require(db, peer, generation, path_id, 'shell')
+                    if check_binding is not None:
+                        check_binding(member, path)
                     controller._start(db, peer, generation, request_id, 'shell', action,
                                       {'role': 'operator'}, path, fingerprint)
                     return {'new': True}

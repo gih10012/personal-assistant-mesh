@@ -314,17 +314,25 @@ class Network:
             peer, request_id, digest({'device_query': query}), reserve=reserve,
         )
 
-    def _execution_record(self, peer, request_id, fingerprint, *, reserve, db=None):
+    @staticmethod
+    def read_execution(db, peer, request_id, fingerprint):
+        """Read the original result inside the caller's transaction, including read-only snapshots."""
         identifier(peer)
         identifier(request_id)
+        previous = db.execute('SELECT * FROM mesh_executions WHERE peer=? AND request_id=?',
+                              (peer, request_id)).fetchone()
+        if not previous:
+            return {'new': False, 'state': 'missing', 'result': None}
+        if previous['fingerprint'] != fingerprint:
+            raise Conflict('execution_id_content_conflict')
+        return {'new': False, 'state': previous['state'],
+                'result': json.loads(previous['result']) if previous['result'] else None}
+
+    def _execution_record(self, peer, request_id, fingerprint, *, reserve, db=None):
         with (self.store.transaction() if db is None else nullcontext(db)) as db:
-            previous = db.execute('SELECT * FROM mesh_executions WHERE peer=? AND request_id=?', (peer, request_id)).fetchone()
-            if previous:
-                if previous['fingerprint'] != fingerprint:
-                    raise Conflict('execution_id_content_conflict')
-                return {'new': False, 'state': previous['state'], 'result': json.loads(previous['result']) if previous['result'] else None}
-            if not reserve:
-                return {'new': False, 'state': 'missing', 'result': None}
+            record = self.read_execution(db, peer, request_id, fingerprint)
+            if record['state'] != 'missing' or not reserve:
+                return record
             db.execute('INSERT INTO mesh_executions VALUES(?,?,?,?,?,?)',
                        (peer, request_id, fingerprint, 'unknown', None, self.store.clock()))
         return {'new': True, 'state': 'unknown'}
@@ -392,7 +400,7 @@ class SSHExecution:
                 data = output.read(65537)
                 # 255 also includes remote commands deliberately returning 255;
                 # conservative uncertainty is preferable to replaying effects.
-                if child.returncode == 255:
+                if child.returncode == 255 or child.returncode < 0:
                     return {'new': True, 'state': 'unknown', 'reason': 'ssh_outcome_unknown'}
                 result = {'exit_code': child.returncode, 'output': data[:65536].decode('utf8', errors='replace'),
                           'truncated': len(data) > 65536}
