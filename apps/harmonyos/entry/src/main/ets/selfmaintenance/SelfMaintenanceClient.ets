@@ -45,6 +45,7 @@ export class SelfMaintenanceClient implements SupervisorHost {
   private database: relationalStore.RdbStore | null = null;
   private owner: string = '';
   private config: WorkConfig | null = null;
+  private sourceUrl: string = '';
   private credential: NodeCredential | null = null;
   private request: http.HttpRequest | null = null;
   private stopped: boolean = false;
@@ -98,7 +99,7 @@ export class SelfMaintenanceClient implements SupervisorHost {
     try { if (!rows.goToFirstRow()) { throw new Error('mesh_self_maintenance_lease_lost'); } }
     finally { rows.close(); }
   }
-  private async checkBinding(session: string): Promise<void> {
+  private async checkBinding(session: string, scope: string = 'phone:maintenance'): Promise<void> {
     this.check();
     const current = await new NodeCredentialStore().load();
     const member = readWorkJournal(this.context, false);
@@ -106,7 +107,11 @@ export class SelfMaintenanceClient implements SupervisorHost {
     const config = this.config;
     if (config === null || this.credential === null || member === null || member.config === null ||
         current === null || !current.scope?.includes('phone:maintenance') ||
+        !current.scope?.includes(scope) || !this.credential.scope?.includes(scope) ||
         current.token !== this.credential.token || current.nodeId !== config.node_id ||
+        this.credential.nodeId !== current.nodeId || this.credential.expiresAt !== current.expiresAt ||
+        member.config.node_id !== config.node_id || member.config.format !== config.format ||
+        member.config.resource_url !== this.sourceUrl ||
         member.node_id !== config.node_id || member.config.session_id !== session ||
         config.session_id !== session || member.config.mesh_id !== config.mesh_id ||
         member.config.authority_id !== config.authority_id) {
@@ -155,7 +160,7 @@ export class SelfMaintenanceClient implements SupervisorHost {
   private async close(): Promise<void> {
     const database = this.database;
     this.database = null;
-    this.credential = null; this.config = null; this.owner = '';
+    this.credential = null; this.config = null; this.sourceUrl = ''; this.owner = '';
     try { if (database !== null) { await database.close(); } }
     finally { this.busy = false; }
   }
@@ -214,12 +219,16 @@ export class SelfMaintenanceClient implements SupervisorHost {
       this.credential = await new NodeCredentialStore().load();
       if (saved === null || saved.config === null || this.credential === null ||
         !this.credential.scope?.includes('phone:maintenance')) { return status; }
+      // A signed route may differ from the member journal. Pin both for this
+      // attempt so reconfiguration cannot silently redirect an old incident.
+      this.sourceUrl = saved.config.resource_url;
       this.config = saved.config;
       validateWorkConfig(this.config, this.credential.nodeId);
       try {
         const runtime = await new TrustedRuntimeConfig(this.context).load(this.config);
         if (runtime !== null) { this.config = runtime.work; saved.config = runtime.work; }
       } catch (_) { /* An invalid optional route never replaces the existing owner route. */ }
+      await this.checkBinding(this.config.session_id);
       const supervisor: SelfMaintenanceSupervisor = new SelfMaintenanceSupervisor(state, this);
       // Persist cold-start attempted -> unknown before any network access.
       await this.save(state);
@@ -245,7 +254,8 @@ export class SelfMaintenanceClient implements SupervisorHost {
       status.operation_id = row.operation_id; status.task_status = row.task_status; status.result = row.result;
       if (row.state === 'finished' && row.task_status === 'completed' && row.result.length > 0) {
         try {
-          await this.checkBinding(this.config.session_id);
+          const session = this.config.session_id;
+          await this.checkBinding(session);
           const grant: OwnerRepairGrant = this.repairGrant();
           const authorised = (): boolean => {
             try { return !this.stopped && grant.grant_id.length > 0 && this.repairGrant().grant_id === grant.grant_id; }
@@ -253,7 +263,8 @@ export class SelfMaintenanceClient implements SupervisorHost {
           };
           const remaining = (): number => this.stopped || !authorised() ? 0 : Math.max(0, this.deadline - Date.now());
           this.repairs = new SafeRepairActions(this.context, updates as UpdateDB, this.owner, saved,
-            this.credential as NodeCredential, remaining, authorised);
+            this.credential as NodeCredential, remaining, authorised,
+            (scope: string): Promise<void> => this.checkBinding(session, scope));
           const host: BoundRepairHost = new BoundRepairHost(this.repairs,
             (value: SupervisorState): Promise<void> => this.save(value), remaining);
           const repair = await new LocalRepairController(state, host, grant.policy).advance(row);

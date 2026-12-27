@@ -172,7 +172,8 @@ test('failed and stopped callbacks recover only their original observations on t
   const MaintenanceReceipt = load('maintenance/MaintenanceReceipt.ets', 'MaintenanceReceipt', {
     ...work, util, MaintenanceJournal, readWorkJournal: () => ({ node_id: config.node_id, config }),
     bundleManager: { BundleFlag: {}, getBundleInfoForSelfSync: () => pkg },
-    NodeCredentialStore: class {}, TrustedRuntimeConfig: class { async load() { return null; } },
+    NodeCredentialStore: class { async load() { return { nodeId: 'device', scope: ['phone:node'], token: 'synthetic' }; } },
+    TrustedRuntimeConfig: class { async load() { return null; } },
     PhoneWorkTransport: class {
       stop() {}
       async requestText(_, node, action, report) {
@@ -232,7 +233,7 @@ test('two failed reports rotate across windows without changing or blocking the 
     relationalStore: { SecurityLevel: { S2: 2 }, async getRdbStore() { return db; } }
   });
   const Receipt = load('maintenance/MaintenanceReceipt.ets', 'MaintenanceReceipt', {
-    PhoneWorkTransport: class {}, NodeCredentialStore: class {}
+    PhoneWorkTransport: class {}, NodeCredentialStore: class {}, readWorkJournal: () => null
   });
   const originals = ['first', 'second', 'third'].map(run_id =>
     JSON.stringify({ run_id, phase: 'callback_start', native_version_code: 1000020, session_id: 'original' }));
@@ -241,6 +242,7 @@ test('two failed reports rotate across windows without changing or blocking the 
   retry.send = async (_, event) => {
     sent.push(JSON.stringify(event));
     if (event.run_id !== 'third') { throw new Error('unconfirmed'); }
+    return true;
   };
   try {
     // Simulate the previous schema with pending reports already stored.

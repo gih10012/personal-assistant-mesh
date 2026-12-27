@@ -22,14 +22,16 @@ export class SafeRepairActions {
   private credential: NodeCredential;
   private remaining: () => number;
   private ownerAllowed: () => boolean;
+  private checkBinding: (scope: string) => Promise<void>;
   private stopped: boolean = false;
   private coordinator: UpdateCoordinator | null = null;
   private request: http.HttpRequest | null = null;
   constructor(context: common.Context, updates: UpdateDB, owner: string, work: WorkSnapshot,
-    credential: NodeCredential, remaining: () => number, ownerAllowed: () => boolean = (): boolean => true) {
+    credential: NodeCredential, remaining: () => number, ownerAllowed: () => boolean,
+    checkBinding: (scope: string) => Promise<void>) {
     this.context = context; this.updates = updates; this.owner = owner;
     this.work = work; this.credential = credential; this.remaining = remaining;
-    this.ownerAllowed = ownerAllowed;
+    this.ownerAllowed = ownerAllowed; this.checkBinding = checkBinding;
     requireUpdate(work.node_id === credential.nodeId && work.config !== null, 'repair_original_node_required');
     requireUpdate(Array.isArray(work.records) && work.records.length <= 256, 'repair_original_work_journal_required');
     validateWorkConfig(work.config as WorkConfig, credential.nodeId);
@@ -39,9 +41,10 @@ export class SafeRepairActions {
     if (this.coordinator !== null) { this.coordinator.cancel(); }
     if (this.request !== null) { this.request.destroy(); this.request = null; }
   }
-  private async state(): Promise<UpdateState> {
+  private async state(scope: string = ''): Promise<UpdateState> {
     requireUpdate(!this.stopped && this.remaining() > 0 && this.ownerAllowed(), 'repair_budget_or_stop');
     const state: UpdateState = await this.updates.state();
+    if (scope.length > 0) { await this.checkBinding(scope); }
     requireUpdate(!this.stopped && this.remaining() > 0 && state.lease === this.owner && this.owner.length > 0,
       'repair_original_lease_required');
     return state;
@@ -69,7 +72,7 @@ export class SafeRepairActions {
     return { active_version: state.active, target_version: plan.target_version, target_manifest_sha256: hash };
   }
   async execute(plan: RepairPlan, checkpoint: RepairCheckpoint): Promise<RepairEvidence> {
-    let state: UpdateState = await this.state();
+    let state: UpdateState = await this.state('phone:maintenance');
     if (plan.action === 'observe_receipts') { return this.inspectReceipts(); }
     if (plan.action === 'sync_signed_data') {
       this.coordinator = new UpdateCoordinator(this.context);
@@ -87,7 +90,7 @@ export class SafeRepairActions {
       state.previous === plan.target_version && checkpoint.target_version === plan.target_version, 'repair_rollback_source_changed');
     requireUpdate(await this.verified(state.previous_json, state.previous, state) === checkpoint.target_manifest_sha256,
       'repair_rollback_signed_manifest_changed');
-    await this.state();
+    await this.state('phone:maintenance');
     await this.updates.rollback(this.owner);  // Existing fenced pointer switch, highest retained.
     return this.observe(plan, checkpoint);
   }
@@ -111,7 +114,7 @@ export class SafeRepairActions {
       if (row.state === 'settled') { continue; }
       pending++;
       if (count >= 4) { continue; }  // Bounded opportunity, not an infinite reconciliation daemon.
-      await this.state();
+      await this.state('phone:node');
       const transport: http.HttpRequest = http.createHttp(); this.request = transport;
       try {
         const timeout: number = Math.max(1, Math.min(5000, this.remaining()));
@@ -125,7 +128,7 @@ export class SafeRepairActions {
           expectDataType: http.HttpDataType.STRING, usingCache: false, maxLimit: 131072, maxRedirects: 0,
           connectTimeout: timeout, readTimeout: timeout
         });
-        await this.state();
+        await this.state('phone:node');
         requireUpdate(response.responseCode === 200 && typeof response.result === 'string', 'repair_receipt_unconfirmed');
         const reply: PhoneResponse = JSON.parse(response.result as string) as PhoneResponse;
         const allocation: ProviderAllocation = reply.provider as ProviderAllocation;
@@ -137,7 +140,7 @@ export class SafeRepairActions {
           matches[0].provider === 'node:' + config.node_id &&
           (matches[0].receipt_id === null || matches[0].receipt_id === row.receipt_id), 'repair_original_receipt_changed');
         count++;
-      } finally { transport.destroy(); if (this.request === transport) { this.request = null; } }
+      } finally { if (this.request === transport) { this.request = null; transport.destroy(); } }
     }
     const state: UpdateState = await this.state();
     // Work records are NEVER cleared, settled, accepted, started or reexecuted here.

@@ -48,11 +48,14 @@ and validate the original task/operation binding before populating that metadata
 never take the epoch from the proposed model plan itself.
 
 Construct `SafeRepairActions(context, updates, this.owner, savedWorkSnapshot,
-originalNodeCredential, remaining)` while still holding the original UpdateDB
-lease. These are trusted in-process objects, not model parameters. The `remaining`
-closure must return zero when stopped, otherwise the actual remaining client/OS
-window (minimum of both deadlines). Add helper.stop() to SelfMaintenanceClient's
-existing stop path. Do not start a second timer/worker or extend the 110s window.
+originalNodeCredential, remaining, ownerAllowed, checkBinding)` while holding
+the original UpdateDB lease. Recheck the local owner grant and the member
+binding before fixed effects. Receipt inspection also needs the original
+`phone:node` scope before sending and accepting a response. Pass trusted
+in-process dependencies. The `remaining` closure must return zero when stopped,
+otherwise the time left until the earlier of the client and system deadlines.
+Keep helper.stop() on the SelfMaintenanceClient stop path. Do not start a
+second timer or worker, or extend the 110s window.
 
 Give LocalRepairController a LocalRepairHost forwarding:
 

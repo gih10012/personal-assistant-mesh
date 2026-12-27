@@ -8,13 +8,13 @@ import { chatReceiptLabel, navigableRow } from '../chat/ChatState.ts';
 const source = readFileSync(new URL('./MeshContinuation.ets', import.meta.url), 'utf8')
   .replace(/^import .*;$/gm, '').replace('export class', 'class');
 
-function runtimeFixture() {
+function runtimeFixture(supported = true) {
   const storage = new Map();
   const states = [];
   const app = { setOrCreate: (key, val) => storage.set(key, val) };
   const runtime = new Function('AppStorage', 'canIUse', 'AbilityConstant', 'wantConstant', 'decodePosition',
     'encodePosition', 'positionFor', stripTypeScriptTypes(source) + '\nreturn MeshContinuation;')(
-    app, () => true, {
+    app, () => supported, {
       ContinueState: { ACTIVE: 0, INACTIVE: 1 }, OnContinueResult: { AGREE: 0, REJECT: 1, MISMATCH: 2 },
       LaunchReason: { CONTINUATION: 3, PREPARE_CONTINUATION: 10 }
     }, { Params: { SUPPORT_CONTINUE_PAGE_STACK_KEY: 'stack', SUPPORT_CONTINUE_SOURCE_EXIT_KEY: 'exit' } },
@@ -56,6 +56,81 @@ test('only OS continuation imports one navigation hint into the same mesh, indep
   await Promise.resolve();
   assert.deepEqual(states, [1, 0, 1]);
   assert.equal(runtime.send({}), 1);
+});
+
+test('a failed system change retries on the next position or foreground without polling or retry loops', async () => {
+  const { runtime, storage } = runtimeFixture();
+  const calls = [];
+  const context = { async setMissionContinueState(state) {
+    calls.push(state);
+    if (calls.length === 2 || calls.length === 4) { throw new Error('transient'); }
+  } };
+  runtime.attach(context);
+  await Promise.resolve();
+  runtime.publish('owner', 'chat', 'first');
+  await Promise.resolve();
+  assert.equal(storage.get('meshContinuationStatus'), '系统未确认本机接续状态');
+  for (let i = 0; i < 10; i++) { runtime.publish('owner', 'chat', 'first'); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [1, 0]);
+  runtime.publish('owner', 'tasks', '', 'task');
+  await Promise.resolve();
+  assert.deepEqual(calls, [1, 0, 0]);
+  assert.equal(storage.get('meshContinuationStatus'), '本机已开启当前页面接续');
+  runtime.publish('owner', 'chat', 'second');
+  runtime.publish('', '');
+  await Promise.resolve();
+  assert.equal(runtime.send({}), 1);
+  assert.equal(storage.get('meshContinuationStatus'), '系统未确认本机接续状态');
+  const oldContext = {};
+  runtime.foreground(oldContext);
+  runtime.detach(oldContext);
+  assert.deepEqual(calls, [1, 0, 0, 1]);
+  runtime.foreground(context);
+  await Promise.resolve();
+  runtime.foreground(context);
+  assert.deepEqual(calls, [1, 0, 0, 1, 1]);
+  assert.equal(storage.get('meshContinuationStatus'), '系统接续适用于对话和任务页');
+});
+
+test('coalesces changes during a failed setting and fences late callbacks even after reattaching a context', async () => {
+  const { runtime, storage } = runtimeFixture();
+  const pending = [];
+  const context = { setMissionContinueState(state) {
+    return new Promise((resolve, reject) => pending.push({ state, resolve, reject }));
+  } };
+  runtime.attach(context);
+  runtime.publish('owner', 'chat', 'first');
+  runtime.attach(null);
+  runtime.attach(context);
+  runtime.publish('owner', 'chat', 'second');
+  pending[1].resolve();
+  await Promise.resolve();
+  pending[2].resolve();
+  await Promise.resolve();
+  pending[0].reject(new Error('old'));
+  await Promise.resolve();
+  assert.equal(storage.get('meshContinuationStatus'), '本机已开启当前页面接续');
+  runtime.publish('', '');
+  runtime.publish('owner', 'chat', 'third');
+  runtime.publish('owner', 'chat', 'fourth');
+  pending[3].reject(new Error('unconfirmed'));
+  await Promise.resolve();
+  assert.deepEqual(pending.map(change => change.state), [1, 1, 0, 1, 0]);
+  pending[4].reject(new Error('unconfirmed again'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 5);
+  const params = {};
+  runtime.send(params);
+  assert.equal(JSON.parse(params['org.personalassistant.mesh.position']).eventId, 'fourth');
+});
+
+test('unsupported missions stay offline without system requests on page changes', () => {
+  const { runtime, states, storage } = runtimeFixture(false);
+  runtime.publish('owner', 'chat', 'first');
+  runtime.publish('owner', 'tasks', '', 'task');
+  assert.equal(storage.get('meshContinuationStatus'), '本机不支持系统接续');
+  assert.deepEqual(states, []);
 });
 
 test('rejects malformed, stale, unsupported or action-bearing position envelopes', () => {
