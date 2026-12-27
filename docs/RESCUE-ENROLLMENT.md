@@ -98,3 +98,28 @@ bootstrap 指向原有 owner 类型的[入网清单](ENROLLMENT-BOOTSTRAP.md)，
    只能读取对应设备。入口不接受自报权限或凭据。
 
 可用 `python3 -m unittest tests.test_rescue_runtime` 在临时目录与回环服务重现上述流程。
+
+## 从一句描述到一次明确的入网决定
+
+已有私有观察和已核验的 owner 挑战时，使用 `mesh-rescue` 的三个动作。
+原来的 `discover`、`invite`、`enroll` 和 `registration` 仍可单独使用。
+
+1. 用 `--action prepare` 和私有参数文件只读查看候选。本人只有一个观察来源时，
+   文件可只含 `{"description":"我手机 USB 连着的电脑"}`。若有多个观察者，
+   根据 `observers` 选定 `observer_id`。Worker 另填已授权的 `node_id`。
+   返回 `select` 时不得默认选择第一项，身份不明需本人明确选定 `candidate_id`。
+   一台设备有多条路径或多项挑战时，按 `needs` 指定路径候选或原 `operation_id`。
+2. 已登记设备返回 `member` 及 `overview`，复用原成员。未登记设备须有新鲜的
+   认证观察、同一路径和已完成的原挑战。缺项见 `needs`。只有 `ready` 才会提供
+   `invitation` 与 `join_arguments`。核对实际节点、能力、动作和到期时间。
+3. 本人或原任务授权 Agent 明确决定入网后，把 `join_arguments` 对象复制到新的
+   私有参数文件，增加唯一的 `request_id` 和 `purpose`，使用 `--action join`。
+   服务重新核对候选、原挑战、任期和版本，先发邀请再按原操作登记。
+   `offer_id` 只用于检测变化，不提供权限。候选或证据变化时需重新准备。
+4. 应答不明先用 `registration` 按 `node_id` 和原 `operation_id` 查证。
+   重传完全相同的 join 也只查原登记，不会重新邀请或执行。
+   若邀请已写入但登记从未开始，核对原 `receipt` 后可使用原 `enroll` 步骤。
+5. 用 `--action overview` 和 `{"node_id":"peer"}` 查看当下的成员状态、链路、
+   已核验能力、单独授予的动作、在途记录与缺项。此查询不触发探测。
+   登记成功后仍需本人 `grant`。退出后历史登记回执仍然可查，当前状态以
+   overview 为准。重新入网需由本人沿原身份明确邀请。

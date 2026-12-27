@@ -192,20 +192,10 @@ class RescueEnrollment:
                            for r in rows if r['fresh'] and r['authenticated']}
         return dict(state=state, node_id=node_id, candidates=rows, unavailable=unavailable)
 
-    def enroll(self, candidate_id, operation_id, purpose, journal):
-        """Register the already verified original operation with a local decision.
-
-        authorize(decision) must check an explicit owner/authorized agent
-        decision, including the exact target selection where required. A prior
-        identity also requires can_refresh(decision) for its current invitation.
-        Conflicting bindings can never be refreshed. The local callback
-        registrar(publication, decision) atomically rechecks live authority
-        and unique identities when storing the member, returning its private
-        registry_ref. Neither callback is selected by device or agent JSON.
-        """
+    def _evidence(self, candidate_id, operation_id, journal):
+        """Check the same current selection and journal for preview and registration."""
         _text(candidate_id, 64)
         _text(operation_id, 200)
-        _text(purpose, 512)
         _require(isinstance(journal, EnrollmentJournal), 'rescue_trusted_journal_required')
         _require(candidate_id in self._selection, 'rescue_current_selection_required')
         observer, transport, select = self._selection[candidate_id]
@@ -245,16 +235,41 @@ class RescueEnrollment:
         if status['registration_state'] != 'not_registered':
             # Includes attempted/unknown. Only original-registration observation
             # via journal.reconcile_registration can recover a lost reply.
-            return status
+            return status, None, since
         refresh = device in directory
         _require(not refresh or self._can_refresh is not None, 'rescue_existing_member_requires_reuse')
         _require(since <= _time(self._clock()) < until, 'rescue_evidence_expired')
         decision = {k: request[k] for k in ('mesh_id', 'node_id', 'owner_binding', 'operation_id',
                                             'capability_id', 'action', 'revision')}
         decision.update(authority_id=join['authority_id'], observer_id=observer, transport=transport,
-                        device_id=device, path_id=path, purpose=purpose, selection_required=select,
+                        device_id=device, path_id=path, selection_required=select,
                         existing_identity=refresh, observed_at=row['observed_at'], expires_at=until,
                         request_sha256=status['request_sha256'])
+        return status, decision, since
+
+    def preview(self, candidate_id, operation_id, journal):
+        """Internal proposal from the original evidence. No authorization or registration."""
+        _, decision, _ = self._evidence(candidate_id, operation_id, journal)
+        _require(decision is not None, 'rescue_original_registration_required')
+        return decision
+
+    def enroll(self, candidate_id, operation_id, purpose, journal):
+        """Register the already verified original operation with a local decision.
+
+        authorize(decision) must check an explicit owner/authorized agent
+        decision, including the exact target selection where required. A prior
+        identity also requires can_refresh(decision) for its current invitation.
+        Conflicting bindings can never be refreshed. The local callback
+        registrar(publication, decision) atomically rechecks live authority
+        and unique identities when storing the member, returning its private
+        registry_ref. Neither callback is selected by device or agent JSON.
+        """
+        _text(purpose, 512)
+        status, decision, since = self._evidence(candidate_id, operation_id, journal)
+        if decision is None:
+            return status
+        decision['purpose'] = purpose
+        refresh, until = decision['existing_identity'], decision['expires_at']
         try:
             approved = self._authorize(dict(decision)) is True and (
                 not refresh or self._can_refresh(dict(decision)) is True)
