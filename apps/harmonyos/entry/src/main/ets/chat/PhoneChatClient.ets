@@ -7,8 +7,8 @@ import { ApprovalSurface } from '../control/ApprovalSurface';
 import { WorkConfig, validateWorkConfig } from '../core/WorkProtocol';
 import { NodeCredential, NodeCredentialStore } from '../security/NodeCredentialStore';
 import { CHAT_CHUNK_BYTES, CHAT_MAX_FILE_BYTES, CHAT_MAX_FILES, CHAT_MAX_LOCAL_MESSAGES, CHAT_MAX_TEXT_BYTES,
-  ChatApproval, ChatAttachment, ChatDraft, ChatEvent, ChatEvents, ChatJournal, ChatPending, ChatView,
-  chatProblem, chatRows, mergeChatEvents } from './ChatState';
+  ChatApproval, ChatAttachment, ChatDraft, ChatEvent, ChatEvents, ChatJournal, ChatLocation, ChatPending, ChatView,
+  chatProblem, chatRows, locationId, mergeChatEvents, parseChatLocation } from './ChatState';
 import { PhoneChatStore } from './PhoneChatStore';
 import { ChatRequest, PhoneChatOutbox } from './PhoneChatOutbox';
 
@@ -17,6 +17,7 @@ const PROBE_BUDGET_MS: number = 10000;
 const SHARED_RECHECK_MS: number = 10000;
 
 interface AttachmentRequest extends ChatRequest { attachment_id: string; offset: number; }
+interface LocateRequest extends ChatRequest { event_id?: string; task_id?: string; }
 interface ApprovalRequest extends ChatRequest { interaction_id: string; task_id: string; }
 interface DecisionRequest extends ApprovalRequest { decision: string; }
 interface OwnerPushRequest extends ChatRequest { token: string; }
@@ -175,6 +176,21 @@ export class PhoneChatClient {
       this.store.cacheAttachment(attachment, bytes);
     }
     return this.store.exportAttachment(attachment);
+  }
+
+  async locate(eventId: string, taskId: string): Promise<ChatLocation> {
+    const identity = locationId(eventId, taskId);
+    const route = this.syncedRoute;
+    const expected = this.generation;
+    if (!this.reachable || !route) { throw new Error('chat_network_unavailable'); }
+    this.assertRoute(expected, route);
+    const payload: LocateRequest = { session_id: this.sessionId() };
+    if (eventId) { payload.event_id = identity; }
+    else { payload.task_id = identity; }
+    const raw = await this.exchange('mesh_chat_locate', payload, 4000, expected);
+    this.assertRoute(expected, route);
+    if (!this.reachable || this.syncedRoute !== route) { throw new Error('chat_original_session_required'); }
+    return parseChatLocation(raw, eventId, taskId);
   }
 
   private originalApproval(approval: ChatApproval): ChatApproval {
@@ -388,6 +404,12 @@ export class PhoneChatClient {
     const configuration = this.config();
     if (configuration === null) { throw new Error('chat_original_session_required'); }
     const route = this.routeIdentity(configuration);
+    if (this.syncedRoute && this.syncedRoute !== route) {
+      // Drop a history preview from the previous endpoint before a new
+      // successful sync can publish the same mesh ID under a different route.
+      this.syncedRoute = '';
+      this.publish();
+    }
     const payload: EventsRequest = { session_id: this.sessionId(), after: this.journal.cursor, limit: 32 };
     const approvalVersion = this.approvalVersion;
     if (this.focusRouting) {
@@ -510,6 +532,21 @@ export class PhoneChatClient {
         }).then(resolve, (): void => { reject(new Error('chat_network_unavailable')); });
       });
       this.assertRoute(expected, route);
+      if (action === 'mesh_chat_locate') {
+        // Older authorities reject unknown actions. Keep the ordinary feed
+        // catching up, without retrying the unsupported request each poll.
+        if (response.responseCode === 400 || response.responseCode === 404 || response.responseCode === 405 ||
+            response.responseCode === 409 || response.responseCode === 501) { throw new Error('chat_location_unsupported'); }
+        if (response.responseCode === 408 || response.responseCode === 429 || response.responseCode >= 500) {
+          throw new Error('chat_network_unavailable');
+        }
+        const current = await this.credentials.load();
+        this.assertRoute(expected, route);
+        if (current === null || current.nodeId !== credential.nodeId || current.token !== credential.token ||
+            current.expiresAt !== credential.expiresAt || JSON.stringify(current.scope) !== JSON.stringify(credential.scope)) {
+          throw new Error('chat_original_credential_required');
+        }
+      }
       if (response.responseCode !== 200 || typeof response.result !== 'string') { throw new Error('chat_request_unconfirmed'); }
       return response.result;
     } finally {

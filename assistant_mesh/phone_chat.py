@@ -15,9 +15,10 @@ from .entrance_media import _directory, _write_once, message_metadata
 from .store import Conflict
 
 ACTIONS = frozenset('mesh_chat_' + name for name in (
-    'status', 'send', 'events', 'approve', 'approval_status', 'upload', 'attachment', 'merge'))
+    'status', 'send', 'events', 'locate', 'approve', 'approval_status', 'upload', 'attachment', 'merge'))
 CHUNK = 48 * 1024
 MAX_MEDIA = 32 * 1024 * 1024
+LOCATION_RADIUS = 8
 EVENT_PAGE_BYTES = 1024 * 1024  # PhoneChatClient HTTP maxLimit
 # A source_ref is a message ID, which may be chosen by the sender. It cannot
 # authorize the visibility of a task or of a pending/answered interaction.
@@ -80,6 +81,8 @@ class PhoneChat:
                     parent TEXT,body TEXT,observed_ms INTEGER)''',
                 '''CREATE UNIQUE INDEX IF NOT EXISTS phone_chat_source_event
                     ON phone_chat_feed(ref) WHERE kind='event' ''',
+                '''CREATE INDEX IF NOT EXISTS phone_chat_receipt_parent
+                    ON phone_chat_feed(parent,ref,sequence) WHERE kind='receipt' ''',
                 '''CREATE INDEX IF NOT EXISTS phone_chat_event_task ON entrance_events(task_id)''',
                 '''CREATE INDEX IF NOT EXISTS phone_chat_event_source ON entrance_events(source_ref)''',
                 '''CREATE TRIGGER IF NOT EXISTS phone_chat_event AFTER INSERT ON entrance_events
@@ -292,6 +295,8 @@ class PhoneChat:
                 return self._input(db, node, args)
             if action == 'mesh_chat_events':
                 return self._events(db, args)
+            if action == 'mesh_chat_locate':
+                return self._locate(db, args)
             if action == 'mesh_chat_approve':
                 return self._approve(db, args)
             if action == 'mesh_chat_approval_status':
@@ -544,6 +549,70 @@ class PhoneChat:
                 event['task_id' if row['kind']=='receipt' else 'request_id']=row['ref']
         event['sequence'] = row['sequence']
         return event
+
+    def _locate(self, db, args):
+        """Read a bounded, display-only window, independent of the live feed cursor."""
+        if set(args) not in ({'event_id'}, {'task_id'}):
+            raise ValueError('phone_chat_location_invalid')
+        key, identity = next(iter(args.items()))
+        if not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}', identity):
+            raise ValueError('phone_chat_location_invalid')
+        # Both anchors and neighbors come only from the receiver's conversation.
+        # Delivery rows, deltas and internal notifications are not navigation targets.
+        visible = """SELECT f.sequence,f.ref,f.kind FROM phone_chat_feed f
+            JOIN entrance_events e ON f.ref=e.event_id
+            WHERE f.kind='event' AND e.conversation_id=? AND
+              ((e.kind='message' AND e.direction='inbound') OR
+               (e.kind='reply' AND e.direction='outbound') OR e.kind='history')"""
+        conversation = self.policy['conversation_id']
+        match = " AND e.task_id=? AND e.kind='message'" if key == 'task_id' else ' AND e.event_id=?'
+        anchors = db.execute(visible + match + ' LIMIT 2', (conversation, identity)).fetchall()
+        if len(anchors) != 1:
+            # Missing, ambiguous and foreign references are indistinguishable.
+            return {'status': 'unavailable'}
+        anchor = anchors[0]
+
+        def project(row):
+            event = self._feed_event(db, row)
+            task = event['task_id'] if event['kind'] == 'message' else None
+            state = None
+            if task and row['sequence'] == anchor['sequence']:
+                receipt = db.execute("""SELECT body FROM phone_chat_feed WHERE kind='receipt'
+                    AND parent=? AND ref=? ORDER BY sequence DESC LIMIT 1""",
+                    (event['event_id'], task)).fetchone()
+                if receipt:
+                    state = receipt[0]
+            # No download IDs, reply targets, approval prompts, or task inputs
+            # outside the original visible message. No automatic client actions.
+            return dict(sequence=row['sequence'], event_id=event['event_id'], task_id=task,
+                        kind=event['kind'], role=event['role'], text=event['text'],
+                        created_at_ms=event['created_at_ms'], attachment_count=len(event['attachments']),
+                        state=state)
+
+        page = dict(status='found', anchor_event_id=anchor['ref'], events=[project(anchor)])
+        remaining = EVENT_PAGE_BYTES - _wire_size(page)
+        if remaining < 0:
+            return {'status': 'oversized'}
+        values = (conversation, anchor['sequence'], LOCATION_RADIUS)
+        before = db.execute(visible + ' AND f.sequence<? ORDER BY f.sequence DESC LIMIT ?', values)
+        after = db.execute(visible + ' AND f.sequence>? ORDER BY f.sequence ASC LIMIT ?', values)
+        # Grow from the anchor. If one side is too large, the other may still fit.
+        sides = [before, after]
+        while sides:
+            for rows in sides[:]:
+                row = rows.fetchone()
+                if row is None:
+                    sides.remove(rows)
+                    continue
+                item = project(row)
+                size = _wire_size(item) + 1
+                if size > remaining:
+                    sides.remove(rows)
+                    continue
+                remaining -= size
+                page['events'].append(item)
+        page['events'].sort(key=lambda item: item['sequence'])
+        return page
 
     def _approvals(self, db):
         for row in db.execute(f"""SELECT i.* FROM interactions i WHERE i.kind='approval' AND i.answer IS NULL

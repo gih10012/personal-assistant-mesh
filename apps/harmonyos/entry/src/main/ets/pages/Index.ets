@@ -9,7 +9,7 @@ import { PhoneFeatures } from './PhoneFeatures';
 import { ComputerUsePanel } from '../control/ComputerUsePanel';
 import { ChatHome } from './ChatHome';
 import { PhoneChatClient } from '../chat/PhoneChatClient';
-import { CHAT_MAX_FILES, ChatApproval, ChatAttachment, ChatRow, ChatView, chatStatusLabel,
+import { CHAT_MAX_FILES, ChatApproval, ChatAttachment, ChatLocation, ChatRow, ChatView, chatStatusLabel,
   initialChatView, navigableRow } from '../chat/ChatState';
 import { MeshContinuation } from '../entryability/MeshContinuation';
 import { ContinuationPosition } from '../entryability/ContinuationPosition';
@@ -46,6 +46,12 @@ struct Index {
   @State selectedTask: string = '';
   @State chatAnchor: string = '';
   @State waitingForPosition: boolean = false;
+  @State incrementalOnlySerial: number = -1;
+  @State historyView: ChatView | null = null;
+  private locationSerial: number = -1;
+  private lookupGeneration: number = 0;
+  private locating: boolean = false;
+  private locateAfter: number = 0;
   private visibleEvent: string = '';
   @State chatDraft: string = '';
   @State draftSaveFailed: boolean = false;
@@ -106,6 +112,8 @@ struct Index {
     } catch (error) { this.status = '维护未确认；保留旧版本与原下载记录'; }
   }
   aboutToDisappear(): void {
+    this.resetLookup();
+    this.clearHistory();
     MeshContinuation.publish('', '');
     this.clearImportedRelayToken();
     this.clearSetupText();
@@ -133,7 +141,22 @@ struct Index {
     if (!this.foreground) { return; }
     AppStorage.setOrCreate<number>('amitaInteractionAt', Date.now());
     MeshContinuation.cancelPending();
+    this.resetLookup();
+  }
+
+  private resetLookup(): void {
+    this.lookupGeneration++;
+    this.locating = false;
+    this.locateAfter = 0;
     this.waitingForPosition = false;
+  }
+
+  private clearHistory(): void {
+    if (!this.historyView) { return; }
+    this.historyView = null;
+    this.selectedTask = '';
+    this.chatAnchor = '';
+    this.visibleEvent = '';
   }
 
   private syncedMember(): boolean {
@@ -142,7 +165,9 @@ struct Index {
   }
 
   private selectedRow(taskId: string): ChatRow | undefined {
-    return this.chatView.rows.find((row: ChatRow): boolean => row.source === 'message' && row.task_id === taskId);
+    const matches = (this.historyView ?? this.chatView).rows.filter((row: ChatRow): boolean =>
+      row.source === 'message' && row.task_id === taskId);
+    return matches.length === 1 ? matches[0] : undefined;
   }
 
   private viewTask(taskId: string): void {
@@ -162,22 +187,80 @@ struct Index {
       MeshContinuation.publish(this.memberMeshId, 'tasks', '', this.selectedTask);
       return;
     }
-    const visible = this.chatView.rows.find((row: ChatRow): boolean =>
+    const visible = (this.historyView ?? this.chatView).rows.find((row: ChatRow): boolean =>
       row.event_id === this.visibleEvent && navigableRow(row));
     MeshContinuation.publish(this.memberMeshId, 'chat', visible?.event_id ?? '');
   }
 
+  private async locatePosition(hint: ContinuationPosition): Promise<void> {
+    const client = this.chat;
+    if (!client || this.locating || this.incrementalOnlySerial === this.continuationSerial ||
+        Date.now() < this.locateAfter) { return; }
+    this.locating = true;
+    const generation = this.lookupGeneration;
+    let location: ChatLocation | null = null;
+    let failure = '';
+    try {
+      location = await client.locate(hint.eventId, hint.taskId);
+    } catch (error) { failure = (error as Error).message; }
+    if (generation !== this.lookupGeneration) { return; }
+    this.locating = false;
+    if (client !== this.chat || !this.syncedMember() || this.memberMeshId !== hint.meshId ||
+        this.locationSerial !== this.continuationSerial) { return; }
+    if (failure === 'chat_location_unsupported') {
+      // Keep using the incremental feed for this hint, even after reconnecting.
+      this.incrementalOnlySerial = this.continuationSerial;
+      return;
+    }
+    if (failure === 'chat_network_unavailable' || failure === 'chat_request_timeout') {
+      this.locateAfter = Date.now() + 5000;
+      return;
+    }
+    // Recheck the OS hint after I/O. Never consume a replacement or extend
+    // the original five-minute lifetime while disconnected or cancelled.
+    const position = MeshContinuation.take(this.memberMeshId, (pending: ContinuationPosition): boolean =>
+      pending.panel === hint.panel && pending.eventId === hint.eventId && pending.taskId === hint.taskId);
+    this.resetLookup();
+    if (position === null) { return; }
+    if (location === null) {
+      this.chatNotice = failure === 'chat_location_oversized' ? '原记录过大，无法在此显示' :
+        '本机无法定位原记录，已保留当前对话';
+      return;
+    }
+    const preview = initialChatView();
+    preview.rows = location.rows;
+    this.historyView = preview;
+    this.selectedTask = position.taskId;
+    this.chatAnchor = location.anchor;
+    this.visibleEvent = location.anchor;
+    this.settingsLevel = 0;
+    this.publishPosition();
+  }
+
   restorePosition(): void {
-    if (!this.syncedMember()) { this.publishPosition(); return; }
+    if (this.locationSerial !== this.continuationSerial) {
+      this.locationSerial = this.continuationSerial;
+      this.resetLookup();
+      this.clearHistory();
+    }
+    if (!this.syncedMember()) {
+      this.resetLookup();
+      this.clearHistory();
+      this.publishPosition();
+      return;
+    }
+    if (this.historyView) { this.publishPosition(); return; }
     if (this.selectedTask && this.selectedRow(this.selectedTask) === undefined) { this.selectedTask = ''; }
     let waiting = false;
     const position = MeshContinuation.take(this.memberMeshId, (hint: ContinuationPosition): boolean => {
       waiting = hint.panel === 'tasks' ? !hint.taskId || this.selectedRow(hint.taskId) === undefined :
         hint.eventId !== '' && !this.chatView.rows.some((row: ChatRow): boolean =>
           row.event_id === hint.eventId && navigableRow(row));
+      if (waiting && (hint.eventId || hint.taskId)) { this.locatePosition(hint); }
       return !waiting;
     });
     this.waitingForPosition = waiting;
+    if (!waiting && this.locating) { this.resetLookup(); }
     if (position !== null) {
       this.settingsLevel = 0;
       this.selectedTask = position.taskId;
@@ -186,6 +269,7 @@ struct Index {
     }
     this.publishPosition();
   }
+
   private setSharing(value: boolean): void {
     this.share = value;
     if (this.native !== null) { this.native.setSharing(value); }
@@ -441,6 +525,8 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.waitingForPosition) { MeshContinuation.cancelPending(); this.resetLookup(); return true; }
+    if (this.historyView) { this.clearHistory(); this.publishPosition(); return true; }
     if (this.settingsLevel === 0) {
       if (this.selectedTask === '') { return false; }
       this.viewTask('');
@@ -593,9 +679,13 @@ struct Index {
       ComputerUsePanel()
       Stack() {
         if (this.settingsLevel === 0) {
-          ChatHome({ view: this.chatView, foreground: this.foreground, ready: this.chatReady,
+          ChatHome({ view: this.historyView ?? this.chatView, history: this.historyView !== null,
+            onLive: (): void => { this.clearHistory(); this.publishPosition(); },
+            foreground: this.foreground, ready: this.chatReady,
             notice: this.draftSaveFailed ? '草稿尚未保存，请保留当前页面并检查本机存储' :
-              this.waitingForPosition ? '接续位置尚未同步，操作本机可取消等待' : this.chatNotice,
+              this.waitingForPosition && this.incrementalOnlySerial === this.continuationSerial ?
+                '当前服务仅支持逐页同步，操作本机可取消等待' :
+                this.waitingForPosition ? '接续位置尚未同步，操作本机可取消等待' : this.chatNotice,
             taskId: this.selectedTask, anchor: this.chatAnchor,
             onTask: (taskId: string): void => { this.viewTask(taskId); },
             onAnchored: (): void => { this.chatAnchor = ''; },

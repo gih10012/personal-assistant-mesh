@@ -451,6 +451,9 @@ class PhoneAuthority:
                 self.owner_push.foreground(node, interaction)
                 return result
             result = self.chat.request(node, envelope['action'], args)
+            # A device can be revoked while its historical window is being read.
+            if envelope['action'] == 'mesh_chat_locate' and self.principal(token, 'phone:node') != node:
+                raise PermissionError('phone_chat_owner_binding_required')
             if envelope['action'] == 'mesh_chat_status':
                 result['foreground_routing'] = True
             return result
