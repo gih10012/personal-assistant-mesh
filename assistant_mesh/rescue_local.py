@@ -74,6 +74,18 @@ def _policy(config, node, action):
     return binding
 
 
+def installed_shell_path(config, member, capability):
+    """Return only the matching path ID to the local authority's status view."""
+    try:
+        policy = _policy(config, member['node_id'], capability['action'])
+    except (AttributeError, ValueError, TypeError, KeyError, OSError):
+        return None
+    if (policy['generation'] == member['generation'] and policy['device_id'] == member['device_id']
+            and policy['verification_id'] == capability['operation_id']):
+        return policy['path_id']
+    return None
+
+
 def _authority(db, binding):
     if Store._meta(db, _BINDING) != digest(binding):
         raise Conflict('rescue_authority_mismatch')

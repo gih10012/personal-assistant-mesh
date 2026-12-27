@@ -166,6 +166,29 @@ class RescueLocalTests(unittest.TestCase):
         self.assertEqual(self.status()['state'], 'missing')
         self.launch.assert_not_called()
 
+    def test_overview_only_reports_the_current_installed_path_for_this_action(self):
+        def overview():
+            service = API(self.config)
+            return service.dispatch('POST', '/v1/mesh/rescue', dict(action='overview',
+                                    arguments={'node_id': 'peer'}), OWNER)
+        self.grant()
+        path = self.observe()
+        self.paths.discover('peer', 1, 'different-action', 'ssh')
+        self.paths.observe('peer', 1, 'different-action', authenticated_node='peer', capabilities=['shell'])
+        valid = overview()
+        self.assertEqual(valid['capabilities'][0]['verified_paths'], [path])
+        self.assertEqual(valid['needs'], [])
+        for change in [dict(enabled=False), dict(ssh_alias='replacement'), dict(device_id='other')]:
+            with patch.dict(self.policy, change):
+                current = overview()
+                self.assertEqual(current['capabilities'][0]['verified_paths'], [])
+                self.assertIn('verified_path', current['needs'])
+                self.assertNotIn('approved', json.dumps(current))
+                self.assertNotIn('space separated', json.dumps(current))
+        self.ssh.unlink()
+        self.assertIn('local_binding', overview()['needs'])
+        self.launch.assert_not_called()
+
     def test_unrelated_paths_wrong_generation_or_action_and_changed_owner_inputs_are_fenced(self):
         self.grant()
         path = self.observe()

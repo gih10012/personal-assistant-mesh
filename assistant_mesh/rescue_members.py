@@ -49,8 +49,9 @@ def _operation_key(operation_id):
 
 class RescueMembers:
     """Owner-installed hooks for one authority, never a replacement for Store.nodes."""
-    def __init__(self, store, *, mesh_id, authority_id, owner_binding):
+    def __init__(self, store, *, mesh_id, authority_id, owner_binding, shell_path=None):
         self.store = store
+        self.shell_path = shell_path
         self.binding = dict(mesh_id=_identity(mesh_id), authority_id=_identity(authority_id),
                             owner_binding=_identity(owner_binding))
         with store.transaction() as db:
@@ -157,7 +158,13 @@ class RescueMembers:
                 if links['mode'] != 'connected':
                     needs.append('peer_return' if links['mode'] == 'passive' else 'verified_path')
                 for cap in view['capabilities']:
-                    cap['verified_paths'] = [p['path_id'] for p in links['paths']
+                    eligible = links['paths']
+                    if cap['capability_id'] == 'shell' and self.shell_path is not None:
+                        bound = self.shell_path(row, cap)
+                        if bound is None:
+                            needs.append('local_binding')
+                        eligible = [p for p in eligible if p['kind'] == 'ssh' and p['path_id'] == bound]
+                    cap['verified_paths'] = [p['path_id'] for p in eligible
                                              if cap['capability_id'] in p['capabilities']]
                     if not cap['verified']:
                         needs.append('renew_verification')

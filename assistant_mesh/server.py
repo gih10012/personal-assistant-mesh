@@ -84,7 +84,10 @@ class API:
             if (not isinstance(rescue, dict) or set(rescue) != {'mesh_id', 'owner_binding'}
                     or not config.get('node_id')):
                 raise ValueError('invalid_rescue_config')
-            self.rescue = RescueMembers(self.store, authority_id=config['node_id'], **rescue)
+            from .rescue_local import installed_shell_path
+            self.rescue = RescueMembers(
+                self.store, authority_id=config['node_id'],
+                shell_path=lambda row, cap: installed_shell_path(config, row, cap), **rescue)
         self.ingress = Ingress(self.store, config['node_id'], ingress_config) if ingress_config is not None else None
         self.ingress_results = IngressResults(self.store, config['node_id'], ingress_config) if ingress_config is not None else None
         self.session_nodes = None
