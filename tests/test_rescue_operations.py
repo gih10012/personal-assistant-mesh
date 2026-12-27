@@ -1,4 +1,5 @@
 """Only isolated ledgers, disposable loopback servers and synthetic transports."""
+from http.client import IncompleteRead
 import json
 from pathlib import Path
 from queue import Queue
@@ -8,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from assistant_mesh.config import private_json
 from assistant_mesh.device_query import device_query_rpc
 from assistant_mesh.networking import Network
 from assistant_mesh.node import Node
@@ -40,12 +42,20 @@ class RescueOperationsTests(TestCase):
         self.calls, self.members = self.api.rescue_calls, self.api.rescue
         self.target = Network(Store(self.root / 'target'), 'peer')
         self.events = []
+        token = self.root / 'test-token'
+        token.write_text(uuid4().hex)
+        token.chmod(0o600)
         self.bindings = {
-            '/private/usb': {'control_url': 'http://127.0.0.1:8366'},
-            '/private/wifi': {'control_url': 'http://127.0.0.1:8444'}}
-        reader = patch('assistant_mesh.rescue_operations.private_json', side_effect=self.bindings.__getitem__)
-        reader.start()
-        self.addCleanup(reader.stop)
+            '/private/usb': {'control_url': 'http://127.0.0.1:8366', 'token_file': str(token)},
+            '/private/wifi': {'control_url': 'http://127.0.0.1:8444', 'token_file': str(token)}}
+
+        def read(path):
+            # Keep real loopback client files visible to the binding check.
+            return self.bindings[path] if path in self.bindings else private_json(path)
+        for module in ('rescue_operations', 'device_query'):
+            reader = patch('assistant_mesh.' + module + '.private_json', side_effect=read)
+            reader.start()
+            self.addCleanup(reader.stop)
 
     def enroll(self, capability='device.query', action='disk'):
         args = dict(capability_id=capability, action=action)
@@ -64,6 +74,93 @@ class RescueOperationsTests(TestCase):
         self.events.append((endpoint, request['status_only']))
         with patch('assistant_mesh.device_query.disk_usage', return_value={'available_bytes': 4}):
             return device_query_rpc(self.target, request, SOURCE)
+
+    def test_changed_control_binding_invalidates_claim_and_skips_bad_endpoint(self):
+        self.enroll()
+        self.now += 16
+        paths = self.calls.paths
+        pending = paths.claim_probe('peer', 1, allowed_paths={'usb'})
+        self.bindings['/private/usb']['control_url'] = 'http://127.0.0.1:9001'
+        with self.assertRaisesRegex(Conflict, 'stale_rescue_probe'):
+            paths.observe('peer', 1, 'usb', authenticated_node='peer', capabilities=['device.query'],
+                          claim=pending['claim'])
+        self.assertEqual(paths.select('peer', 1, 'device.query')['path_id'], 'near')
+        self.bindings['/private/usb'] = {'control_url': None}
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=self.transmit):
+            self.assertEqual(self.command('query', QUERY)['path_id'], 'near')
+        self.assertEqual(self.events, [('/private/wifi', False)])
+
+    def test_material_change_loses_evidence_without_changing_the_alias(self):
+        self.enroll()
+        token = Path(self.bindings['/private/usb']['token_file'])
+        replacement = token.with_suffix('.new')
+        replacement.write_text(uuid4().hex)
+        replacement.chmod(0o600)
+        replacement.replace(token)
+        with patch('assistant_mesh.rescue_operations.transmit_query') as send:
+            self.assertEqual(self.command('query', QUERY)['state'], 'not_submitted')
+            send.assert_not_called()
+        self.assertEqual(self.members.inspect('peer')['in_flight'], [])
+
+    def test_endpoint_changed_during_client_setup_cannot_receive_reserved_query(self):
+        self.enroll()
+        client = Mock()
+
+        def changed(config):
+            self.bindings['/private/usb'] = dict(config, control_url='http://127.0.0.1:9002')
+            return client
+
+        with patch('assistant_mesh.worker.Client', side_effect=changed) as setup:
+            self.assertEqual(self.command('query', QUERY)['state'], 'unknown')
+            self.assertEqual(self.command('query', QUERY)['state'], 'unknown')
+            setup.assert_called_once()
+            client.request.assert_not_called()
+        self.assertEqual(self.members.inspect('peer')['in_flight'], [OP])
+        self.assertEqual(self.calls.paths.select('peer', 1, 'device.query')['path_id'], 'near')
+
+    def test_revoked_or_expired_lease_during_setup_fences_transport(self):
+        self.enroll()
+        store = self.api.store
+        store.heartbeat('helper', ['rescue.use'])
+        store.create_task('check space', ['rescue.use'])
+        task = store.claim('helper')
+        client = Mock()
+
+        def expire(config):
+            store.update_task(task['id'], 'helper', task['epoch'], status='completed', result='done')
+            return client
+
+        def revoke(config):
+            self.command('revoke', dict(node_id='peer', version=3, request_id='revoke'))
+            return client
+
+        with patch('assistant_mesh.worker.Client', side_effect=expire) as setup:
+            result = self.command('query', QUERY, WORKER, task_id=task['id'], epoch=task['epoch'])
+            self.assertEqual(result['state'], 'unknown')
+            setup.assert_called_once()
+        self.assertEqual(self.calls.paths.select('peer', 1, 'device.query')['path_id'], 'usb')
+        with patch('assistant_mesh.worker.Client', side_effect=revoke) as setup:
+            result = self.command('query', dict(QUERY, operation_id=uuid4().hex, path_id='near'))
+            self.assertEqual(result['state'], 'unknown')
+            setup.assert_called_once()
+        client.request.assert_not_called()
+
+    def test_same_endpoint_cannot_be_disguised_by_address_spelling(self):
+        expected = RescueOperations._destination(dict(control='/private/usb'))
+        for url in ('http://localhost:8366', 'http://[::ffff:127.0.0.1]:8366'):
+            self.bindings['/private/wifi']['control_url'] = url
+            self.assertEqual(expected, RescueOperations._destination(dict(control='/private/wifi')))
+        near = dict(config='/private/config', address='0:0:0:0:0:0:0:1', port=8366)
+        self.assertEqual(expected, RescueOperations._destination(dict(near=near)))
+
+    def test_interrupted_http_body_is_unknown_and_never_submitted_again(self):
+        self.enroll()
+        with patch('assistant_mesh.worker.Client') as client:
+            client.return_value.request.side_effect = IncompleteRead(b'')
+            self.assertEqual(self.command('query', QUERY)['state'], 'unknown')
+            self.assertEqual(self.command('query', QUERY)['state'], 'unknown')
+            client.return_value.request.assert_called_once()
+        self.assertEqual(self.calls.paths.select('peer', 1, 'device.query')['path_id'], 'near')
 
     def test_lost_reply_uses_alternate_path_only_to_read_original(self):
         self.enroll()
@@ -174,9 +271,10 @@ class RescueOperationsTests(TestCase):
         self.assertTrue(self.events[0][1])
         with self.target.store.transaction() as db:
             self.assertFalse(db.execute('SELECT * FROM mesh_executions').fetchone())
-        with patch('assistant_mesh.worker.Client') as client, patch('assistant_mesh.device_query.private_json'):
+        with patch('assistant_mesh.worker.Client') as client:
             client.return_value.request.return_value = {'state': 'finished', 'node_id': 'other', 'sample': {}}
             self.assertEqual(self.command('query', QUERY)['state'], 'unknown')
+            client.return_value.request.assert_called_once()
 
     def test_drain_settles_existing_ticket_without_readmitting_work(self):
         self.enroll()
@@ -252,13 +350,14 @@ class RescueOperationsTests(TestCase):
 
     def test_malformed_sample_stays_unknown_and_cannot_be_used_for_release(self):
         self.enroll()
-        with patch('assistant_mesh.worker.Client') as client, patch('assistant_mesh.device_query.private_json'):
+        with patch('assistant_mesh.worker.Client') as client:
             def bad_sample(route, request, **kwargs):
                 response = self.transmit(request, 'control', 'test')
                 response['sample']['sampled_at'] = True
                 return response
             client.return_value.request.side_effect = bad_sample
             self.assertEqual(self.command('query', QUERY)['state'], 'unknown')
+            client.return_value.request.assert_called_once()
         self.assertEqual(self.members.inspect('peer')['in_flight'], [OP])
 
     def test_passive_peer_can_request_one_authenticated_check_without_resuming_old_work(self):

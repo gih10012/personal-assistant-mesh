@@ -88,7 +88,7 @@ def _view(path, now):
         state = 'candidate'
     else:
         state = 'expired'
-    result = {k: v for k, v in path.items() if k not in ('proofs', 'claim', 'capabilities')}
+    result = {k: v for k, v in path.items() if k not in ('proofs', 'claim', 'capabilities', 'binding')}
     return dict(result, state=state, authenticated=live,
                 capabilities=list(path['capabilities']) if live else [],
                 stability=path['successes'] / path['attempts'] if path['attempts'] else None,
@@ -98,10 +98,37 @@ def _view(path, now):
 class RescuePaths:
     """guard(db, node_id, generation) must check current active membership or raise."""
 
-    def __init__(self, store, guard):
+    def __init__(self, store, guard, *, query_binding=None):
         if not callable(guard):
             raise TypeError('rescue_path_guard_required')
         self.store, self.guard = store, guard
+        self.query_binding = query_binding
+
+    def _refresh_bindings(self, node_id, generation, record, now):
+        # A binding is a local fingerprint, never an address or credential.
+        # A read projects stale routes as unavailable. A writer also fences
+        # their pending claims and proofs in the same SQLite transaction.
+        if self.query_binding is None:
+            return
+        for path in record['paths'].values():
+            if path['released_to']:
+                continue
+            stamp = self.query_binding(node_id, generation, path['path_id'], path['kind'])
+            if 'binding' not in path:
+                if stamp is None:
+                    continue  # External adapters manage their own path IDs.
+                if path['seen_at'] is None and path['claim'] is None:
+                    path['binding'] = stamp
+                    continue
+            elif stamp == path['binding']:
+                continue
+            # Address, endpoint identity or owner configuration changed.
+            # Do not renew an all-path loss window by changing addresses.
+            if path['deadline'] is not None:
+                path['deadline'] = min(now, path['deadline'])
+            path.update(binding=stamp, retry_at=now, successes=0, failures=0, attempts=0,
+                        latency_ms=None, throughput_bps=None, capabilities=[], proofs={},
+                        revision=path['revision'] + 1, claim=None)
 
     @contextmanager
     def _state(self, node_id, generation, *, db=None, write=False):
@@ -118,6 +145,7 @@ class RescuePaths:
             if now < record.get('updated_at', 0):
                 raise Conflict('rescue_path_clock_regressed')
             before = canonical(record) if write else None
+            self._refresh_bindings(node_id, generation, record, now)
             yield record, now
             if write and canonical(record) != before:
                 record['updated_at'] = now
@@ -245,6 +273,17 @@ class RescuePaths:
             self.failed(node_id, generation, path_id, claim=claim)
             raise ValueError('invalid_rescue_probe')
         return self.observe(node_id, generation, path_id, claim=claim, **observation)
+
+    def check_binding(self, node_id, generation, view, stamp):
+        """Fence a stale selection after loading private config, before transport I/O."""
+        with self._state(node_id, generation) as (record, now):
+            path = self._path(record, view['path_id'])
+            if not stamp or path.get('binding') != stamp or path['revision'] != view['revision']:
+                raise Conflict('rescue_path_binding_changed')
+            if 'claim' in view:
+                self._check_claim(path, now, view['claim'])
+            elif not _live(path, now) or 'device.query' not in path['capabilities']:
+                raise PermissionError('rescue_capability_not_verified_on_path')
 
     def require(self, db, node_id, generation, path_id, capability):
         """For the caller's transaction that reserves an operation after its grant check."""

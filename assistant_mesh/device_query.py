@@ -143,7 +143,7 @@ def near_query_handler(identity, path):
     return query
 
 
-def transmit_query(request, link, endpoint, *, timeout=15):
+def transmit_query(request, link, endpoint, *, timeout=15, check_binding=None):
     """One authenticated exchange through an owner-installed binding. No retries."""
     from .worker import Client
     if link not in ('near', 'control'):
@@ -154,7 +154,13 @@ def transmit_query(request, link, endpoint, *, timeout=15):
     if link == 'control':
         if not isinstance(endpoint, str) or not Path(endpoint).is_absolute():
             raise ValueError('device_query_requires_absolute_client_config')
-        output = Client(private_json(endpoint)).request(ROUTE, request, timeout=timeout)
+        config = private_json(endpoint)
+        if not isinstance(config, dict) or not isinstance(config.get('control_url'), str):
+            raise ValueError('invalid_control_device_query_binding')
+        client = Client(config)
+        if check_binding is not None:
+            check_binding(config)
+        output = client.request(ROUTE, request, timeout=timeout)
     else:
         from .near_link import DEFAULT_PORT, NearIdentity, exchange
         if (not isinstance(endpoint, dict) or not {'config', 'address'} <= set(endpoint)
@@ -165,6 +171,8 @@ def transmit_query(request, link, endpoint, *, timeout=15):
         identity = NearIdentity.load(endpoint['config'])
         if identity.node_id != source:
             raise ValueError('device_query_near_source_mismatch')
+        if check_binding is not None:
+            check_binding(identity)
         receipt = asyncio.run(exchange(
             identity, endpoint['address'], peer, port=endpoint.get('port', DEFAULT_PORT),
             request_id=operation_id, device_query=query, status_only=status_only,
