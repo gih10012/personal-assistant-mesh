@@ -19,13 +19,24 @@ from .rescue_paths import KINDS, RescuePaths
 from .store import Conflict, Store
 
 
-ACTIONS = frozenset(('reconnect', 'paths', 'probe', 'probe_window', 'release', 'query', 'operation'))
+ACTIONS = frozenset(('reconnect', 'paths', 'probe', 'probe_window', 'release', 'query', 'handoff', 'operation'))
 _TRANSPORT_ERRORS = (ValueError, OSError, KeyError, TypeError, HTTPException,
                      asyncio.IncompleteReadError, asyncio.TimeoutError)
 
 
 def _key(node, op):
     return 'rescue:operation:' + digest([node, op])
+
+
+def _latest_key(node, generation, task_id, query):
+    return 'rescue:query:latest:' + digest([node, generation, task_id, query])
+
+
+def _same_task(origin, actor):
+    """Only the original Worker or a later lease of its exact task."""
+    return (origin.get('role') == actor['role'] == 'worker'
+            and origin.get('task_id') == actor['task_id']
+            and (origin == actor or (type(origin.get('epoch')) is int and 0 < origin['epoch'] < actor['epoch'])))
 
 
 def _shape(args, required, optional=()):
@@ -229,6 +240,10 @@ class RescueOperations:
         if action == 'query':
             _shape(arguments, ('node_id', 'generation', 'query', 'operation_id'), ('path_id', 'status_only'))
             return self.query(**arguments, peer=peer, task_id=task_id, epoch=epoch)
+        if action == 'handoff':
+            _shape(arguments, ('node_id', 'generation', 'query'))
+            return self.handoff(node, arguments['generation'], arguments['query'],
+                                peer=peer, task_id=task_id, epoch=epoch)
         if peer.get('role') != 'operator' or task_id is not None or epoch is not None:
             raise PermissionError('rescue_operator_required')
         if action == 'operation':
@@ -282,6 +297,9 @@ class RescueOperations:
             return None
         if meta['node_id'] != node or meta['operation_id'] != op:
             raise Conflict('rescue_original_record_mismatch')
+        if (meta['capability_id'] == 'device.query' and meta['fingerprint'] != digest(
+                ['rescue.query', meta['actor'], meta['generation'], meta['action']])):
+            raise Conflict('rescue_original_record_mismatch')
         record = Network.read_execution(db, node, op, meta['fingerprint'])
         if record['state'] == 'missing':
             raise Conflict('rescue_original_record_missing')
@@ -295,6 +313,48 @@ class RescueOperations:
                 return dict(node_id=node_id, operation_id=operation_id, state='missing', automatic_retry=False)
             return record
 
+    def _pending(self, db, member, actor, query, *, previous=False):
+        """Filter the member's in-flight IDs before reading any result."""
+        node = member['node_id']
+        operations = member.get('previous_in_flight', ()) if previous else member['in_flight']
+        pending = []
+        for op in operations:
+            meta = self.store._meta(db, _key(node, op))
+            if (meta and meta['capability_id'] == 'device.query' and meta['action'] == query
+                    and _same_task(meta['actor'], actor)):
+                if ((not previous and meta['generation'] != member['generation'])
+                        or self._read(db, node, op)['state'] != 'unknown'):
+                    raise Conflict('rescue_original_record_mismatch')
+                pending.append(op)
+        return pending
+
+    def handoff(self, node, generation, query, *, peer, task_id, epoch):
+        """Local, task-scoped hints if a Worker lost the original submission ACK."""
+        if not isinstance(query, str) or query not in QUERIES:
+            raise ValueError('invalid_rescue_device_query')
+        with self.store.transaction() as db:
+            actor = self._actor(db, peer, task_id, epoch, node)
+            if actor['role'] != 'worker':
+                raise PermissionError('rescue_original_lease_required')
+            member = self.members._get(db, node)
+            if member['state'] not in ('active', 'draining'):
+                raise PermissionError('rescue_inactive_or_stale')
+            pending = self._pending(db, member, actor, query)
+            # Draining permits only this task's outstanding status reads.
+            self.members.require(db, node, generation, 'device.query', query,
+                                 settling=pending[0] if pending else None)
+            latest = None
+            if member['state'] == 'active':
+                latest = self.store._meta(db, _latest_key(node, generation, task_id, query))
+                if latest:
+                    original = self._read(db, node, latest)
+                    if (not original or original['state'] != 'finished' or original['generation'] != generation
+                            or original['capability_id'] != 'device.query' or original['action'] != query
+                            or not _same_task(original['actor'], actor)):
+                        raise Conflict('rescue_original_record_mismatch')
+            return dict(node_id=node, generation=generation, query=query, pending=pending,
+                        latest_finished=latest, automatic_retry=False)
+
     def _start(self, db, node, generation, op, capability, action, actor, path, fingerprint):
         admitted = self.network._execution_record(node, op, fingerprint, reserve=True, db=db)
         if not admitted['new']:
@@ -306,20 +366,34 @@ class RescueOperations:
         self.store._set(db, _key(node, op), meta)
         return dict(meta, state='unknown', result=None, automatic_retry=False)
 
-    def _finish(self, node, op, value):
+    def _finish(self, node, op, value, *, authorize=None):
         # Record the original completion even if an owner withdrew the grant
         # while I/O was in flight. This cannot reactivate membership.
         with self.store.transaction() as db:
             record = self._read(db, node, op)
             if not record:
                 raise Conflict('rescue_original_record_missing')
+            allowed = True
+            if authorize is not None:
+                try:
+                    # Check while a final draining ticket is still outstanding.
+                    authorize(db, node, record['generation'])
+                except PermissionError:
+                    allowed = False
             if record['state'] == 'finished':
                 if record['result'] != value:
                     raise Conflict('rescue_receipt_changed')
-                return record
-            self.network._finish_execution(node, op, value, db=db)
-            self.members.settled(db, node, op)
-            return dict(record, state='finished', result=value)
+            else:
+                self.network._finish_execution(node, op, value, db=db)
+                self.members.settled(db, node, op)
+                if record['capability_id'] == 'device.query' and record['actor']['role'] == 'worker':
+                    key = _latest_key(node, record['generation'], record['actor']['task_id'], record['action'])
+                    self.store._set(db, key, op)
+                record = dict(record, state='finished', result=value)
+        # Denying a stale reader must never roll back the authenticated completion.
+        if not allowed:
+            raise PermissionError('rescue_response_not_authorized')
+        return record
 
     def query(self, node_id, generation, operation_id, query, *, peer, task_id=None,
               epoch=None, status_only=False, path_id=None):
@@ -330,17 +404,27 @@ class RescueOperations:
             raise ValueError('invalid_rescue_device_query')
         with self.store.transaction() as db:
             actor = self._actor(db, peer, task_id, epoch, node)
-            self.members.require(db, node, gen, 'device.query', query, settling=op if status_only else None)
+            member = self.members.require(db, node, gen, 'device.query', query, settling=op if status_only else None)
             original = self._read(db, node, op)
             if original:
+                can_reconcile = status_only and (actor['role'] == 'operator' or _same_task(original['actor'], actor))
                 if (original['generation'] != gen or original['action'] != query
                         or original['capability_id'] != 'device.query'
-                        or (original['actor'] != actor and not (status_only and actor['role'] == 'operator'))):
+                        or (original['actor'] != actor and not can_reconcile)):
                     raise Conflict('rescue_operation_changed')
                 if original['state'] == 'finished' or not status_only:
                     return original
             elif status_only:
                 return dict(node_id=node, operation_id=op, state='missing', automatic_retry=False)
+            elif actor['role'] == 'worker':
+                # Serialize admission against the original reservation, including
+                # while a disconnected predecessor is still waiting for its reply.
+                if self._pending(db, member, actor, query):
+                    return dict(node_id=node, operation_id=op, state='not_submitted',
+                                reason='rescue_original_query_pending', automatic_retry=False)
+                if self._pending(db, member, actor, query, previous=True):
+                    return dict(node_id=node, operation_id=op, state='not_submitted',
+                                reason='rescue_previous_generation_pending', automatic_retry=False)
 
             def authorize(conn, target, generation):
                 self._actor(conn, peer, task_id, epoch, target)
@@ -361,29 +445,42 @@ class RescueOperations:
                 fingerprint = digest(['rescue.query', actor, gen, query])
                 original = self._start(db, node, gen, op, 'device.query', query, actor, path, fingerprint)
         request = query_request(self.network.node_id, node, op, query, status_only)
+
+        def unknown(observation):
+            if actor['role'] == 'worker':
+                with self.store.transaction() as db:
+                    try:
+                        authorize(db, node, gen)
+                    except PermissionError:
+                        return dict(node_id=node, operation_id=op, state='unknown', automatic_retry=False)
+            return dict(original, observation=observation)
+
         try:
             receipt = self._send(node, gen, path, request, paths=paths)
         except (PermissionError, Conflict):
             # A revoked lease or superseded selection is not a transport failure.
-            return dict(original, observation='unavailable')
+            return unknown('unavailable')
         except _TRANSPORT_ERRORS:
             try:
-                self.paths.failed(node, gen, path['path_id'], revision=path['revision'])
+                paths.failed(node, gen, path['path_id'], revision=path['revision'])
             except (PermissionError, ValueError):
                 # A later observation or membership decision takes precedence.
                 pass
-            return dict(original, observation='unavailable')
+            return unknown('unavailable')
         if receipt['state'] != 'finished':
             # Even a definitive rejection of the status read says nothing
             # about an earlier lost reply.
-            return dict(original, observation=receipt['state'])
-        record = self._finish(node, op, receipt)
+            return unknown(receipt['state'])
+        record = self._finish(node, op, receipt, authorize=authorize if actor['role'] == 'worker' else None)
         if not status_only:
             try:
-                self.paths.record_receipt(node, gen, path['path_id'], 'device.query', op, receipt,
-                                          revision=path['revision'])
+                paths.record_receipt(node, gen, path['path_id'], 'device.query', op, receipt,
+                                     revision=path['revision'])
             except (PermissionError, ValueError):
                 # A late result remains durable, but cannot authorize releasing another path.
+                if actor['role'] == 'worker':
+                    with self.store.transaction() as db:
+                        authorize(db, node, gen)
                 return dict(record, release_evidence=False)
         return record
 

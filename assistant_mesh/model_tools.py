@@ -24,6 +24,8 @@ TOOLS = [
          '已有邀请时 enroll 用相同发现参数加 candidate_id 和 operation_id，'
          '登记未知只用 registration 传 node_id、operation_id 查原结果。inspect 传 node_id，query 传 node_id、generation、'
          'operation_id（32 位小写十六进制）、query（disk 或 battery），可加 path_id；未知只加 status_only=true 查原回执。'
+         '接手任务或丢失编号时先用 handoff 传 node_id、generation、query，按 pending 和 latest_finished 的原编号查回执。'
+         'pending 未结清时禁止换编号重做，空列表不能证明从未执行。'
          'invite、pause、drain、leave 和 receipt 需要原任务的管理授权；任务 ID 和 epoch 由运行环境注入。'
          'action=device_query,arguments={peer,query} 直接查询已授权设备，query 为 disk 或 battery。'
          '多链路设备使用原 operation_id（32 位小写十六进制），link 可选 near 或 control。'
