@@ -56,7 +56,7 @@
 目标在 `rescue_nodes` 且原任务任期有效。任务身份由运行时注入。
 工具不能提供端点、命令、角色、凭据或可达性证明。
 
-- `not_submitted` 表示尚无可用路径，未预留执行。已预留的操作沿用原 SQLite
+- `not_submitted` 表示没有可用路径或同一查询仍待对账，本次未预留执行。已预留的操作沿用原 SQLite
   `mesh_executions` 和成员在途记录，同一编号再调用仅返回原记录。
 - `unknown` 时保留原编号、目标、代次与动作，加入 `status_only: true`。
   可选择另一条已认证路径查询原结果。对端缺记录、拒绝或超时都不能证明原操作没有发生。
@@ -74,6 +74,24 @@
 
 隔离验证使用 `python3 -m unittest tests.test_rescue_operations`。
 覆盖回环 RPC、原始 Worker 工具入口、模拟 SSH、链路中断和授权变化。真实网络切换另验。
+
+## 接手同一任务的设备查询
+
+Worker 换机或重新领取原任务后，先通过原入口调用
+`mesh(action="rescue", arguments={"action":"handoff","arguments":{"node_id":"sample-device","generation":1,"query":"disk"}})`。
+运行时携带当前任务编号和新任期。调用者需有 `rescue.use`、原设备范围、有效租约和对应查询授权。
+该操作只读本地账本。原任务若已进入 `needs_review`，仍须按原流程核对。
+
+- `pending` 列出本任务在该成员代次、该查询下未结的原操作编号。
+  逐项调用上文的 `query` 并指定原编号和 `status_only: true`。可换用已核实的另一条路径。
+  即使对端返回 `missing`，原操作仍为 `unknown`。另起编号将得到 `not_submitted`。
+- `latest_finished` 提供本版本保存的最近一条已结编号。按该编号只读原结果，不会再次采样。
+  空值或空列表不能证明从未执行。升级前已结的查询仍可按已知原编号读取。
+- 对账保留原发起者和原路径。旧任期或已撤权的调用者无法取得迟到的样本。
+  通过认证的迟到回执仍可结算原记录。排空只允许核对本任务的在途查询。
+  退网后只由 operator 本地查原记录。重新入网不继承旧代次的读取权限。
+  同任务同设备同查询若仍有旧代次未结操作，将返回 `rescue_previous_generation_pending`，
+  其他任务可独立执行。
 
 ## 被动等待期间原设备返回
 

@@ -1,4 +1,5 @@
 """Only isolated ledgers, disposable loopback servers and synthetic transports."""
+from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
 import json
 from pathlib import Path
@@ -7,10 +8,11 @@ import tempfile
 import threading
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from uuid import uuid4
 
 from assistant_mesh.config import private_json
-from assistant_mesh.device_query import device_query_rpc
+from assistant_mesh.device_query import device_query_rpc, transmit_query
 from assistant_mesh.networking import Network
 from assistant_mesh.node import Node
 from assistant_mesh.rescue_operations import RescueOperations
@@ -24,6 +26,8 @@ OP = 'a' * 32
 QUERY = dict(node_id='peer', generation=1, operation_id=OP, query='disk')
 SOURCE = dict(role='agent_peer', node='authority', capabilities=['device.query'])
 WORKER = dict(role='worker', node='helper', capabilities=['rescue.use'], rescue_nodes=['peer'])
+SUCCESSOR = dict(WORKER, node='next')
+HANDOFF = dict(node_id='peer', generation=1, query='disk')
 
 
 class RescueOperationsTests(TestCase):
@@ -74,6 +78,184 @@ class RescueOperationsTests(TestCase):
         self.events.append((endpoint, request['status_only']))
         with patch('assistant_mesh.device_query.disk_usage', return_value={'available_bytes': 4}):
             return device_query_rpc(self.target, request, SOURCE)
+
+    def lease(self, worker, *, create=False):
+        store, node = self.api.store, worker['node']
+        store.heartbeat(node, ['rescue.use'])
+        if create:
+            store.create_task('device status', ['rescue.use'], context={'session_scope': node})
+        task = store.claim(node)
+        return dict(peer=worker, task_id=task['id'], epoch=task['epoch'])
+
+    def drop_reply(self, *args, **kwargs):
+        self.transmit(*args, **kwargs)
+        raise TimeoutError
+
+    def test_handoff_filters_by_live_task_peer_action_and_grant(self):
+        self.enroll()
+        original = self.lease(WORKER, create=True)
+        unrelated = self.lease(SUCCESSOR, create=True)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=self.drop_reply):
+            self.command('query', QUERY, **original)
+            self.command('query', dict(QUERY, operation_id='b'*32), **unrelated)
+            self.calls.paths.observe('peer', 1, 'usb', authenticated_node='peer', capabilities=['device.query'])
+            self.command('query', dict(QUERY, operation_id='c'*32))
+        with patch('assistant_mesh.rescue_operations.transmit_query') as transmit:
+            self.assertEqual(self.command('handoff', HANDOFF, **original),
+                             dict(HANDOFF, pending=[OP], latest_finished=None, automatic_retry=False))
+            self.assertEqual(self.command('handoff', HANDOFF, **unrelated)['pending'], ['b'*32])
+            for op in ('b'*32, 'c'*32):
+                with self.assertRaises(Conflict):
+                    self.command('query', dict(QUERY, operation_id=op, status_only=True), **original)
+            for invalid in ({}, dict(original, epoch=True), dict(original, epoch=2),
+                            dict(original, peer=SUCCESSOR), dict(original, peer=dict(WORKER, rescue_nodes=[])),
+                            dict(original, peer=dict(WORKER, capabilities=['rescue.manage']))):
+                with self.assertRaises(PermissionError):
+                    self.command('handoff', HANDOFF, **invalid)
+            for invalid in (dict(HANDOFF, query='battery'), dict(HANDOFF, generation=2)):
+                with self.assertRaises(PermissionError):
+                    self.command('handoff', invalid, **original)
+            with self.assertRaises(ValueError):
+                self.command('handoff', dict(HANDOFF, task_id=unrelated['task_id']), **original)
+            self.now = 1090
+            new = self.lease(SUCCESSOR)
+            with self.assertRaisesRegex(PermissionError, 'capability_not_granted'):
+                self.command('handoff', HANDOFF, **new)
+            transmit.assert_not_called()
+
+    def test_late_completion_settles_original_without_disclosing_to_expired_worker(self):
+        self.enroll()
+        original = self.lease(WORKER, create=True)
+        self.command('grant', dict(node_id='peer', version=3, request_id='extend', expires_at=1099,
+                                   capability_id='device.query', action='disk'))
+        sent, deliver = threading.Event(), threading.Event()
+
+        def disconnect(*args, **kwargs):
+            result = self.transmit(*args, **kwargs)
+            sent.set()
+            if not deliver.wait(5):
+                raise TimeoutError
+            return result
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=disconnect) as tx:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                late = pool.submit(self.command, 'query', QUERY, **original)
+                try:
+                    self.assertTrue(sent.wait(5))
+                    self.now = 1091
+                    successor = self.lease(SUCCESSOR)
+                    self.assertEqual(self.command('handoff', HANDOFF, **successor)['pending'], [OP])
+                    blocked = self.command('query', dict(QUERY, operation_id='b'*32), **successor)
+                    self.assertEqual(blocked['reason'], 'rescue_original_query_pending')
+                finally:
+                    deliver.set()
+                with self.assertRaisesRegex(PermissionError, 'response_not_authorized'):
+                    late.result(timeout=5)
+            with self.assertRaises(PermissionError):
+                self.command('handoff', HANDOFF, **original)
+            with self.assertRaises(Conflict):
+                self.command('query', QUERY, **successor)
+            self.api = API(self.config)
+            self.api.store.clock = lambda: self.now
+            self.assertEqual(self.command('handoff', HANDOFF, **successor),
+                             dict(HANDOFF, pending=[], latest_finished=OP, automatic_retry=False))
+            result = self.command('query', dict(QUERY, status_only=True), **successor)
+            self.assertEqual(result['state'], 'finished')
+            self.assertEqual(result['actor']['node'], 'helper')
+            self.assertEqual(result['actor']['epoch'], original['epoch'])
+            self.assertEqual(self.calls.operation('peer', 'b'*32)['state'], 'missing')
+            tx.assert_called_once()
+
+    def adopt_pending(self, worker=SUCCESSOR):
+        self.enroll()
+        first = self.lease(WORKER, create=True)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=self.drop_reply):
+            self.command('query', QUERY, **first)
+        self.api.store.update_task(first['task_id'], 'helper', first['epoch'], status='continuing')
+        self.now += 31
+        self.calls.paths.observe('peer', 1, 'near', authenticated_node='peer', capabilities=['device.query'])
+        return self.lease(worker)
+
+    def test_same_node_new_epoch_is_also_a_read_only_successor(self):
+        new = self.adopt_pending(WORKER)
+        with self.assertRaises(Conflict):
+            self.command('query', QUERY, **new)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=self.transmit):
+            result = self.command('query', dict(QUERY, status_only=True), **new)
+        self.assertEqual(result['actor']['epoch'], new['epoch'] - 1)
+        self.assertEqual([event[1] for event in self.events], [False, True])
+
+    def test_handoff_drain_only_settles_the_original_query(self):
+        new = self.adopt_pending()
+        self.command('drain', dict(node_id='peer', version=3, request_id='drain'))
+        self.assertEqual(self.command('handoff', HANDOFF, **new)['pending'], [OP])
+        with self.assertRaises(PermissionError):
+            self.command('query', dict(QUERY, operation_id='d'*32), **new)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=self.transmit):
+            result = self.command('query', dict(QUERY, status_only=True), **new)
+        self.assertEqual(result['state'], 'finished')
+        self.assertEqual(self.members.inspect('peer')['state'], 'paused')
+        self.assertEqual([event[1] for event in self.events], [False, True])
+        with self.assertRaises(PermissionError):
+            self.command('handoff', HANDOFF, **new)
+
+    def test_handoff_revoke_in_flight_keeps_only_original_operator_receipt(self):
+        new = self.adopt_pending()
+
+        def revoke(*args, **kwargs):
+            result = self.transmit(*args, **kwargs)
+            self.command('revoke', dict(request_id='stop', node_id='peer', version=3))
+            return result
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=revoke):
+            with self.assertRaisesRegex(PermissionError, 'response_not_authorized'):
+                self.command('query', dict(QUERY, status_only=True), **new)
+        with self.assertRaises(PermissionError):
+            self.command('handoff', HANDOFF, **new)
+        self.assertEqual(self.calls.operation('peer', OP)['state'], 'finished')
+        self.assertEqual(self.members.inspect('peer')['state'], 'revoked')
+        self.assertEqual([event[1] for event in self.events], [False, True])
+
+    def test_missing_at_target_and_rejoin_cannot_replay_an_unsettled_task(self):
+        self.enroll()
+        first = self.lease(WORKER, create=True)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=TimeoutError):
+            self.command('query', QUERY, **first)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=self.transmit):
+            result = self.command('query', dict(QUERY, status_only=True), **first)
+        self.assertEqual((result['state'], result['observation']), ('unknown', 'missing'))
+        self.command('leave', dict(request_id='exit', node_id='peer', version=3))
+        self.command('invite', dict(INVITE, request_id='new', version=4, operation_id='check-2'))
+        self.members.register(publication(operation_id='check-2'), decision(operation_id='check-2'))
+        self.command('grant', dict(node_id='peer', version=6, request_id='fresh', expires_at=1090,
+                                   capability_id='device.query', action='disk'))
+        with patch('assistant_mesh.rescue_operations.transmit_query') as send:
+            with self.assertRaises(PermissionError):
+                self.command('handoff', HANDOFF, **first)
+            self.assertEqual(self.command('handoff', dict(HANDOFF, generation=2), **first)['pending'], [])
+            with self.assertRaises(Conflict):
+                self.command('query', dict(QUERY, generation=2, status_only=True), **first)
+            fresh = self.command('query', dict(QUERY, generation=2, operation_id='d'*32), **first)
+            self.assertEqual(fresh['reason'], 'rescue_previous_generation_pending')
+            send.assert_not_called()
+        self.assertEqual(self.members.inspect('peer')['previous_in_flight'], [OP])
+        self.assertEqual(self.command('drain', dict(request_id='drain', node_id='peer', version=7))['state'],
+                         'paused')
+
+    def test_unknown_native_work_cannot_be_resumed_by_handoff(self):
+        self.enroll()
+        first = self.lease(WORKER, create=True)
+        with patch('assistant_mesh.rescue_operations.transmit_query', side_effect=TimeoutError):
+            self.command('query', QUERY, **first)
+        store = self.api.store
+        store.update_task(first['task_id'], 'helper', first['epoch'], checkpoint={'side_effect_started': True})
+        self.now += 91
+        store.heartbeat('next', ['rescue.use'])
+        self.assertIsNone(store.claim('next'))
+        with store.transaction() as db:
+            state = db.execute('SELECT status FROM tasks WHERE id=?', (first['task_id'],)).fetchone()[0]
+        self.assertEqual(state, 'needs_review')
+        with self.assertRaisesRegex(PermissionError, 'original_lease_required'):
+            self.command('handoff', HANDOFF, **dict(first, peer=SUCCESSOR, epoch=first['epoch'] + 1))
+        self.assertEqual(self.calls.operation('peer', OP)['state'], 'unknown')
 
     def test_changed_control_binding_invalidates_claim_and_skips_bad_endpoint(self):
         self.enroll()
@@ -418,23 +600,90 @@ class RescueOperationsTests(TestCase):
         self.assertEqual(self.members.inspect('peer')['previous_in_flight'], [])
         self.assertEqual(self.members.inspect('peer')['state'], 'paused')
 
-    def test_real_loopback_and_node_opt_in(self):
-        def private(name, value):
-            p = self.root / name
-            p.write_text(value if isinstance(value, str) else json.dumps(value))
-            p.chmod(0o600)
-            return str(p)
-        token = private('token', uuid4().hex)
-        target = dict(node_id='peer', database=str(self.root / 'device'), port=0,
-                      peers=[dict(SOURCE, token_file=token)])
+    def private(self, name, value):
+        p = self.root / name
+        p.write_text(value if isinstance(value, str) else json.dumps(value))
+        p.chmod(0o600)
+        return str(p)
+
+    def loopback(self, config):
         ready = Queue()
-        thread = threading.Thread(target=serve, args=(target, lambda srv, *_: ready.put(srv)), daemon=True)
+
+        def running(server, api, channel):
+            api.store.clock = lambda: self.now
+            ready.put(server)
+        thread = threading.Thread(target=serve, args=(dict(config, port=0), running), daemon=True)
         thread.start()
         server = ready.get(timeout=4)
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)
-        binding = private('endpoint', dict(control_url='http://127.0.0.1:'+str(server.server_port),
-                                           token_file=token))
+        return 'http://127.0.0.1:' + str(server.server_port)
+
+    def test_real_workers_lose_reply_change_lease_and_only_read_original_over_loopback(self):
+        token = self.private('device-token', uuid4().hex)
+        device = dict(node_id='peer', database=str(self.root / 'device'), peers=[dict(SOURCE, token_file=token)])
+        for endpoint in self.bindings.values():
+            endpoint.update(control_url=self.loopback(device), token_file=token)
+        peers = [dict(peer, token_file=self.private(peer['node'], uuid4().hex)) for peer in (WORKER, SUCCESSOR)]
+        url = self.loopback(dict(self.config, peers=peers))
+        self.enroll()
+        self.command('grant', dict(node_id='peer', version=3, request_id='extend', expires_at=1099,
+                                   capability_id='device.query', action='disk'))
+        self.api.store.create_task('check space', ['rescue.use'])
+
+        def pick(peer):
+            worker = Worker(dict(peer, node_id=peer['node'], control_url=url))
+            worker.heartbeat()
+            worker.current = worker.client.request('/v1/claim', {})['task']
+            return worker
+
+        def call(worker, action, args, success=True):
+            request = dict(action=action, arguments=args)
+            reply = worker.on_tool(dict(tool='mesh', arguments=dict(action='rescue', arguments=request)))
+            self.assertEqual(reply['success'], success)
+            return json.loads(reply['contentItems'][0]['text'])
+
+        def exchange(request, link, endpoint, **kwargs):
+            response = transmit_query(request, link, endpoint, **kwargs)
+            if request['operation_id'] == OP:
+                self.events.append((endpoint, request['status_only']))
+                if not request['status_only']:
+                    raise TimeoutError
+            return response
+
+        with patch('assistant_mesh.device_query.disk_usage', return_value={'available_bytes': 99}) as disk, \
+                patch('assistant_mesh.rescue_operations.transmit_query', side_effect=exchange):
+            first = pick(peers[0])
+            self.assertEqual(call(first, 'query', QUERY, success=False)['state'], 'unknown')
+            self.now += 91
+            new = pick(peers[1])
+            self.assertEqual(first.current['id'], new.current['id'])
+            self.assertEqual(new.current['epoch'], first.current['epoch'] + 1)
+            with self.assertRaises(HTTPError) as stale:
+                first.client.request('/v1/mesh/rescue', dict(action='handoff', arguments=HANDOFF,
+                                     task_id=first.current['id'], epoch=first.current['epoch']))
+            self.assertEqual(stale.exception.code, 403)
+            pending = call(new, 'handoff', HANDOFF)
+            self.assertEqual(pending['pending'], [OP])
+            for _ in range(2):
+                self.command('probe', dict(node_id='peer', generation=1))
+            blocked = call(new, 'query', dict(QUERY, operation_id='d'*32), success=False)
+            self.assertEqual(blocked['state'], 'not_submitted')
+            read = dict(HANDOFF, operation_id=pending['pending'][0], status_only=True, path_id='near')
+            result = call(new, 'query', read)
+            self.assertEqual(result['actor']['node'], 'helper')
+            self.assertEqual(result['result']['sample']['value']['available_bytes'], 99)
+            self.assertEqual(call(new, 'query', read), result)
+            self.assertEqual(call(new, 'handoff', HANDOFF), dict(HANDOFF, pending=[], latest_finished=OP,
+                                                                 automatic_retry=False))
+            self.assertEqual(self.events, [('/private/usb', False), ('/private/wifi', True)])
+            disk.assert_called_once()
+
+    def test_real_loopback_and_node_opt_in(self):
+        token = self.private('token', uuid4().hex)
+        url = self.loopback(dict(node_id='peer', database=str(self.root / 'device'),
+                                 peers=[dict(SOURCE, token_file=token)]))
+        binding = self.private('endpoint', dict(control_url=url, token_file=token))
         self.config['rescue_routes']['peer']['paths'] = {'control': dict(kind='lan', control=binding)}
         self.enroll()
         self.now += 31
@@ -449,8 +698,8 @@ class RescueOperationsTests(TestCase):
             disk.assert_called_once()
         self.config['peers'] = [dict(role='worker', token_file=token, node='authority', capabilities=['agent', 'mesh.node:authority'])]
         cfg = dict(node_id='authority', start_server=False, start_worker=False,
-                   local_server_config=private('server', self.config),
-                   local_worker_config=private('worker', dict(node_id='authority', token_file=token,
+                   local_server_config=self.private('server', self.config),
+                   local_worker_config=self.private('worker', dict(node_id='authority', token_file=token,
                        control_url='http://127.0.0.1:8888', capabilities=['agent', 'mesh.node:authority'])))
         node = Node(cfg, clock=lambda: self.now)
         self.addCleanup(node.stop)
