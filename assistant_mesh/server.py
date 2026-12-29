@@ -59,7 +59,8 @@ class API:
         self.peers = [(read_secret(peer['token_file']), peer) for peer in config['peers']]
         for index, (secret, peer) in enumerate(self.peers):
             for previous_secret, previous_peer in self.peers[:index]:
-                if 'rescue' in config and hmac.compare_digest(secret, previous_secret):
+                if (('rescue' in config or 'rescue_file_exports' in peer or 'rescue_file_exports' in previous_peer)
+                        and hmac.compare_digest(secret, previous_secret)):
                     raise ValueError('ambiguous_rescue_credential')
                 if ('native_maintenance' in (peer.get('role'), previous_peer.get('role'))
                         and hmac.compare_digest(secret, previous_secret)):
@@ -368,6 +369,11 @@ class API:
             if isinstance(payload['action'], str) and payload['action'] in ACTIONS:
                 return self.rescue_calls.dispatch(peer=peer, **payload)
             return self.rescue.dispatch(peer=peer, **payload)
+        if path == '/v1/mesh/rescue-file':
+            if method != 'POST' or query or role != 'agent_peer' or not peer.get('rescue_file_exports'):
+                raise PermissionError('rescue_file_original_route_required')
+            from .rescue_file_rpc import file_read_rpc
+            return file_read_rpc(self.network, payload, peer)
         if path == '/v1/mesh/device-query':
             if method != 'POST' or query:
                 raise PermissionError('device_query_original_route_required')
