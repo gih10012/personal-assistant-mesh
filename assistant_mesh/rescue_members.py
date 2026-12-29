@@ -49,9 +49,10 @@ def _operation_key(operation_id):
 
 class RescueMembers:
     """Owner-installed hooks for one authority, never a replacement for Store.nodes."""
-    def __init__(self, store, *, mesh_id, authority_id, owner_binding, shell_path=None):
+    def __init__(self, store, *, mesh_id, authority_id, owner_binding, shell_path=None, file_paths=None):
         self.store = store
         self.shell_path = shell_path
+        self.file_paths = file_paths
         self.binding = dict(mesh_id=_identity(mesh_id), authority_id=_identity(authority_id),
                             owner_binding=_identity(owner_binding))
         with store.transaction() as db:
@@ -152,7 +153,10 @@ class RescueMembers:
             state = row['state']
             view['connectivity'] = None
             if state == 'active':
-                links = paths.status(node_id, row['generation'], db=db)
+                file_paths = {cap['action']: self.file_paths(row, cap) if self.file_paths else set()
+                              for cap in view['capabilities'] if cap['capability_id'] == 'file.read'}
+                links = paths.status(node_id, row['generation'], db=db,
+                                     file_paths=set().union(*file_paths.values()))
                 view['connectivity'] = links
                 needs = []
                 if links['mode'] != 'connected':
@@ -164,6 +168,11 @@ class RescueMembers:
                         if bound is None:
                             needs.append('local_binding')
                         eligible = [p for p in eligible if p['kind'] == 'ssh' and p['path_id'] == bound]
+                    if cap['capability_id'] == 'file.read':
+                        bound = file_paths[cap['action']]
+                        if not bound:
+                            needs.append('local_binding')
+                        eligible = [p for p in eligible if p['path_id'] in bound]
                     cap['verified_paths'] = [p['path_id'] for p in eligible
                                              if cap['capability_id'] in p['capabilities']]
                     if not cap['verified']:
