@@ -474,7 +474,9 @@ class Store:
             raise Conflict('node_not_live')
         caps = set(json.loads(n['capabilities']))
         leader = db.execute('SELECT * FROM leader').fetchone()
-        rows = db.execute("SELECT * FROM tasks WHERE status='pending' OR (status IN ('running','waiting_backend','waiting_auth','continuing') AND deadline<=?) ORDER BY created", (now,)).fetchall()
+        recovery = getattr(self, '_quota_recovery', None)
+        rows = db.execute("SELECT * FROM tasks WHERE status='pending' OR (status IN ('running','waiting_backend','waiting_auth','continuing') AND deadline<=?) OR (? AND status='waiting_backend') ORDER BY created",
+                          (now, bool(recovery))).fetchall()
         for row in rows:
             if task_ids is not None and row['id'] not in task_ids:
                 continue
@@ -487,6 +489,10 @@ class Store:
             if isolation.native_work_unsettled(json.loads(row['checkpoint'])):
                 db.execute("UPDATE tasks SET status='needs_review',node=NULL,deadline=NULL WHERE id=?", (row['id'],))
                 self._enqueue(db, 'review-' + row['id'], '任务 ' + row['id'][:8] + ' 执行中断，可能已产生外部效果，等待核对后续接。')
+                continue
+            model_retry = recovery.admit(db, row, node, now) if recovery else None
+            if model_retry is False or (row['status'] == 'waiting_backend' and row['deadline'] > now
+                                        and model_retry is None):
                 continue
             admission = isolation.admit(self, db, row, Conflict)
             if admission is False:
@@ -507,6 +513,8 @@ class Store:
             checkpoint['wait_children_requested'] = False
             db.execute('UPDATE tasks SET checkpoint=? WHERE id=?', (json.dumps(checkpoint), row['id']))
             result = dict(db.execute('SELECT * FROM tasks WHERE id=?', (row['id'],)).fetchone())
+            if model_retry:
+                result['model_retry'] = model_retry
             result['checkpoint'] = json.loads(result['checkpoint'])
             result['context'] = json.loads(result['context'])
             if admission is not None:
@@ -594,8 +602,14 @@ class Store:
         hook = getattr(self, '_conversation_final_in_db', None)
         if hook is not None:
             hook(db, row, node, epoch, checkpoint, result, status)
+        deadline = now + delay
+        recovery = getattr(self, '_quota_recovery', None)
+        if recovery and status == 'waiting_backend':
+            deadline = recovery.record(db, row, next_checkpoint, checkpoint, now) or deadline
+        elif recovery and status in ('completed', 'failed', 'needs_review', 'waiting_children', 'continuing'):
+            recovery.clear(db, task_id)
         db.execute('UPDATE tasks SET checkpoint=?,deadline=?,result=?,status=? WHERE id=?',
-                   (json.dumps(next_checkpoint), now + delay, result, status or 'running', task_id))
+                   (json.dumps(next_checkpoint), deadline, result, status or 'running', task_id))
         if status and not row['parent_id'] and status not in ('waiting_children', 'continuing', 'pending') and (status not in ('waiting_auth', 'waiting_backend') or not json.loads(row['checkpoint']).get('backend_wait_notified')):
             self._enqueue(db, 'result-' + task_id + '-' + str(epoch), result or '任务结束：' + status)
         if status in ('waiting_auth', 'waiting_backend'):
@@ -1224,6 +1238,9 @@ class Store:
             rows = db.execute("SELECT id,checkpoint FROM tasks WHERE status IN ('failed','waiting_backend','waiting_auth')").fetchall()
             count = 0
             for row in rows:
+                recovery = getattr(self, '_quota_recovery', None)
+                if recovery and recovery.held(db, row['id'], self.clock()):
+                    continue
                 if not isolation.native_work_unsettled(json.loads(row['checkpoint'])):
                     db.execute("UPDATE tasks SET status='pending',node=NULL,epoch=epoch+1,deadline=NULL WHERE id=?", (row['id'],))
                     count += 1

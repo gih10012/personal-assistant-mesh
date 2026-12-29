@@ -77,6 +77,9 @@ class API:
         self.store = Store(config['database'],
                            notification_policy=config.get('notification_policy'),
                            node_id=config.get('node_id'))
+        if any('model_recovery' in peer for _, peer in self.peers):
+            from .quota_recovery import QuotaRecovery
+            self.store._quota_recovery = QuotaRecovery(self.peers)
         self.rescue = None
         if 'rescue' in config:
             from .rescue_members import RescueMembers
@@ -252,7 +255,18 @@ class API:
             offered = payload.get('capabilities', configured)
             if not isinstance(offered, list) or not set(offered) <= set(configured):
                 raise ValueError('capability_not_authorized')
-            return self.store.heartbeat(node, offered, peer.get('score', 0), payload.get('details'))
+            reply = self.store.heartbeat(node, offered, peer.get('score', 0), payload.get('details'))
+            recovery = getattr(self.store, '_quota_recovery', None)
+            if recovery and node in recovery.settings:
+                checks = recovery.heartbeat(self.store, node, offered)
+                if checks:
+                    reply['model_checks'] = checks
+            return reply
+        if method == 'POST' and path == '/v1/model/ready' and worker:
+            recovery = getattr(self.store, '_quota_recovery', None)
+            if not recovery or node not in recovery.settings or set(payload) != {'answers'}:
+                raise PermissionError('model_recovery_worker_required')
+            return recovery.ready(self.store, node, payload['answers'])
         if method == 'POST' and path == '/v1/claim' and worker:
             return {'task': self.store.claim(node)}
         if method == 'POST' and path == '/v1/recovery/claim' and worker and 'native.wechat.refresh' in peer.get('capabilities', []):
