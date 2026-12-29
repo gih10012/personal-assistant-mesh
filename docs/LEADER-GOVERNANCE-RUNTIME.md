@@ -120,25 +120,55 @@ All candidates definitely exhausted yields `waiting_quota` and the earliest
 qualified-account recovery time (each account must clear all exhausted windows).
 The original task/epoch and normal checkpoint are retained.
 
-**Scheduling boundary:** `next_safe_retry` is durable advice in this initial
-consumer. The original authority still applies its 60/300 second waiting delay;
-it has NOT been fixed merely by installing the Worker wrapper. Root must attach
-a separately reviewed authority deadline hook before claiming reset-aware
-backoff. Never fix this by sleeping the whole Worker or consuming a claim and
-returning no task. Unrelated work must remain claimable. Native active-goal
-automatic turns, manager-created standalone processes and cross-harness memory
-are not covered by this explicit-turn wrapper.
+## Opt-in quota-aware admission
 
-The Oct 23 owner clarification requires automatic/coordinator-led safe resume,
-not another manual owner "continue". Existing authority retries can revisit a
-pure preflight wait, and governance rechecks the actual qualified account chain;
-the opt-in consumer never clears an effect guard or owner pause. This is NOT a
-claim that all scopes, stopped external specialists, or active native Goal turns
-already have a production recovery coordinator. The original workspace children
-failed after native start, and the parent's extra automatic turn also needs its
-own closure review: quota recovery alone cannot safely requeue those cases.
-Keep authority reset-aware scheduling and native Goal lifecycle as explicit
-remaining implementation work, separate from the already installed contract.
+The original authority can use `next_safe_retry` to schedule an explicit,
+preflight-only quota wait. On the trusted installation host, generate the
+setting for each eligible Worker with the same local policy and configuration
+that its governed Worker uses.
+
+```python
+from assistant_mesh.quota_recovery import binding
+
+peer["model_recovery"] = binding(governance, worker_config, scopes=["leader:sample"])
+```
+
+Install that value on the corresponding private authority peer with a unique
+Worker node and credential. Keep the original Worker scope, model effort,
+provider cost and egress policy. Regenerate the binding when any of them or
+the account set changes. It carries a policy digest, an explicit scope list
+and a mapping of route digests to shared account digests. No credential,
+auth directory or provider response is required in this mapping.
+
+Only an authenticated live holder can report a wait on its current task.
+The authority requires a matching policy, task, epoch, installed route and
+fresh measured Codex limit for the admitted routes. It rejects dates outside
+the bounded weekly window. Missing evidence and ordinary network, capacity or
+authentication failures retain the existing 60/300 second fallback. Existing
+installations without the setting keep the original behavior.
+
+The authority persists each wait in the existing SQLite ledger. All observed
+windows for one account must clear before that account can be retried, even
+on a second device. The earliest eligible account can requalify first.
+A later exhausted route leaves the other account deadlines intact. Waiting
+does not burn claims or block unrelated work.
+
+For up to eight eligible tasks at a time, a heartbeat can carry
+`model_checks` with scoped task IDs, epochs, requirements, a redacted rating,
+compatible route digests and a short-lived challenge. No task body, session
+contents, rationale or credentials are disclosed. The governed Worker checks
+local policy, model and egress eligibility without a model RPC and returns
+route keys through `POST /v1/model/ready`. The offer expires after 15 seconds
+and is discarded on restart. Only a normal lease claim can start work.
+A claim with `model_retry` is restricted to those routes. Even when a reset is
+due, the Worker rechecks the installed binding and real account at preflight.
+A paused task, unsettled native start, missing migration artifact or unresolved
+effect cannot be resumed by the quota setting. Manager-created processes and
+automatic native Goal turns remain separate.
+
+Verify with `python3 -m unittest tests.test_quota_recovery`. The tests use a
+synthetic clock and account fixtures. No live quota or production credential
+is required.
 
 ## Leader weekly queue
 

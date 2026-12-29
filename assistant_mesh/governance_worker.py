@@ -174,6 +174,41 @@ def make_worker(worker_class, codex_class, governance, scopes=(), profile_loader
             role = self._role_profile(task)
             return governance.recovery_plan(task, self.config, role)
 
+        def heartbeat(self):
+            reply = super(GovernedWorker, self).heartbeat()
+            if self.current or not isinstance(reply, dict) or not reply.get('model_checks'):
+                return reply
+            # A local qualification pass only, including actual egress binding.
+            # Keep ordinary work available even if one projection cannot be used.
+            from .model_recovery import digest
+            from .quota_recovery import _rating
+            answers = []
+            for check in reply['model_checks']:
+                try:
+                    task = check['task']
+                    if (check['policy_sha256'] != governance.policy_hash or not self._governed(task)):
+                        continue
+                    plan = governance.recovery_plan(task, self.config, self._role_profile(task), _bindings=True)
+                    if plan['status'] != 'ready' or digest(_rating(plan['rating'])) != check['rating_sha256']:
+                        continue
+                    resume = check['resume']
+                    routes = [b['identity']['route_key'] for b in plan['_bindings']
+                              if b['identity']['route_key'] in check['route_keys']
+                              and ('provider' not in resume or resume['provider'] == digest(b['identity']['provider_identity']))
+                              and ('home' not in resume or resume['home'] == digest(b['native_config']['auth_home']))]
+                    if routes:
+                        answers.append({'stamp': check['stamp'], 'route_keys': routes})
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+            if answers:
+                try:
+                    self.client.request('/v1/model/ready', {'answers': answers})
+                except (ValueError, OSError):
+                    # This projection is optional. Only the ordinary claim RPC
+                    # can issue a lease, including for any unrelated tasks.
+                    pass
+            return reply
+
         def _publish_model_decision(self, value):
             task = self.current
             value = governance.record_decision(task, value)
@@ -185,6 +220,9 @@ def make_worker(worker_class, codex_class, governance, scopes=(), profile_loader
         def open_backend(self):
             task = self.current
             self._governance_enabled = self._governed(task)
+            retry = task.get('model_retry')
+            if retry and not self._governance_enabled:
+                raise GovernanceError('governance_retry_binding_required')
             if not self._governance_enabled:
                 self._governance_binding = self._governance_attempt = None
                 return super(GovernedWorker, self).open_backend()
@@ -196,6 +234,13 @@ def make_worker(worker_class, codex_class, governance, scopes=(), profile_loader
                 if plan['status'] == 'hold_original_operation':
                     raise GovernanceError('governance_original_task_not_safely_startable')
                 raise GovernanceError('governance_' + plan['status'])
+            if retry:
+                from .model_recovery import digest
+                from .quota_recovery import _rating
+                bindings = [b for b in bindings if b['identity']['route_key'] in retry['route_keys']]
+                if (not bindings or retry['policy_sha256'] != governance.policy_hash
+                        or retry['rating_sha256'] != digest(_rating(plan['rating']))):
+                    raise GovernanceError('governance_retry_binding_changed')
             governance.task_rating(task, persist=True)
             original_config, last_error = self.config, None
             try:
@@ -253,11 +298,8 @@ def make_worker(worker_class, codex_class, governance, scopes=(), profile_loader
                         governance.update_attempt(self._governance_attempt, status='failed_preflight',
                             failure=failure, outcome='not_started')
                         last_error = exc
-                final = governance.recovery_plan(task, original_config, role)
-                quota_only = final['blocked_routes'] and all(r.get('category') == 'quota'
-                    for r in final['blocked_routes'])
-                if quota_only:
-                    final.update(status='waiting_quota', next_safe_retry=final['next_recheck_at'])
+                final = governance.recovery_plan(task, original_config, role,
+                    _admitted=retry['route_keys'] if retry else None)
                 self._publish_model_decision(final)
                 raise last_error
             finally:

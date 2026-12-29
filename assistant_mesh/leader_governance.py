@@ -261,7 +261,7 @@ class Governance:
                 'automatic_free_or_pi_fallback': False, 'independent_quality_verified': False,
                 'qualified_free_routes_allowed': True, 'model_outage_switches_harness': False}
 
-    def recovery_plan(self, task, config, role_profile=None, _bindings=False):
+    def recovery_plan(self, task, config, role_profile=None, _bindings=False, _admitted=None):
         """Local supervisor projection. No account/model RPC, claim or replay.
 
         next_recheck_at is a scheduling hint for the ORIGINAL authority task;
@@ -272,6 +272,7 @@ class Governance:
         now = self.clock()
         result = dict(task_id=task['id'], epoch=task.get('epoch'), status='waiting_model',
             qualified_routes=[], blocked_routes=[], next_recheck_at=None,
+            policy_sha256=self.policy_hash, native_start_attempted=False,
             rescue_harness_allowed=False, automatic_task_replay=False,
             model_outage_switches_harness=False, network_ready_independent=True,
             actual_model_effort_verified=False)
@@ -300,6 +301,10 @@ class Governance:
                 for binding in route_bindings(config, route, rejected=result['blocked_routes']):
                     found = True
                     identity = binding['identity']
+                    # A new node need not have seen the original account's
+                    # quota locally. Report only the routes admitted this turn.
+                    if _admitted is not None and identity['route_key'] not in _admitted:
+                        continue
                     accepted, basis = qualified(route, rating, identity, now, advice)
                     if not accepted:
                         result['blocked_routes'].append(dict(identity, reason=basis))
@@ -311,7 +316,7 @@ class Governance:
                     observation = availability.get(identity['route_key'])
                     quota = quotas.get((route['id'], identity['account_id']))
                     if quota and quota['current_status'] == 'exhausted':
-                        observation = dict(category='quota', reason='model_route_quota',
+                        observation = dict(category='quota', reason='model_route_quota', source='codex_limits',
                             retry_at=quota['observation']['retry_at'],
                             observed_at=quota['observation']['observed_at'])
                     if observation and observation.get('retry_at', 0) > now:
@@ -334,6 +339,8 @@ class Governance:
         # No inference health loop: supervisors sleep until this deadline or a
         # capability/auth/network/config observation signals an earlier change.
         result['next_recheck_at'] = min(retry_times) if retry_times else (None if bindings else now + 300)
+        if not bindings and failures and all(f == 'quota' for f in failures):
+            result.update(status='waiting_quota', next_safe_retry=result['next_recheck_at'])
         result['rescue_harness_allowed'] = not bindings and bool(failures) and all(f == 'framework' for f in failures)
         if _bindings:
             result['_bindings'] = bindings
