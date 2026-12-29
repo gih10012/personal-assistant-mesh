@@ -89,9 +89,11 @@ class API:
                     or not config.get('node_id')):
                 raise ValueError('invalid_rescue_config')
             from .rescue_local import installed_shell_path
+            from .rescue_file_routes import installed_file_paths
             self.rescue = RescueMembers(
                 self.store, authority_id=config['node_id'],
-                shell_path=lambda row, cap: installed_shell_path(config, row, cap), **rescue)
+                shell_path=lambda row, cap: installed_shell_path(config, row, cap),
+                file_paths=lambda row, cap: installed_file_paths(config, row, cap), **rescue)
         self.ingress = Ingress(self.store, config['node_id'], ingress_config) if ingress_config is not None else None
         self.ingress_results = IngressResults(self.store, config['node_id'], ingress_config) if ingress_config is not None else None
         self.session_nodes = None

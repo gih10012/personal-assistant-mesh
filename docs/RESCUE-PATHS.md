@@ -65,3 +65,54 @@ read_receipt=reader)` 时，`reader(path, capability, operation_id)` 必须通�
 
 隔离验证使用 `python3 -m unittest tests.test_rescue_paths tests.test_rescue_near`。覆盖实际设备查询 RPC
 与原回执、临时证书双向 TLS 回环、地址切换、模拟时钟、并发领取和撤权。真机拔线与网络切换仍需单独验收。
+
+## 取回文件时选路和切换
+
+本机文件入口只在已安装的同一份清单内选路。每条路线先单独验证目标和文件，
+路径编号绑定原设备、代次、文件、验证编号、端点和认证配置。设备查询回执和
+其他文件的授权均不能复用。更换凭据后，`overview` 不再把旧路径列为可用。
+主机别名指向同一端点时拒绝作为两条路径使用。地址比较不发起 DNS 查询，
+其他域名是否实际指向同一网络仍由宿主确认。
+
+每次选择都考虑剩余字节数，`file-status` 的 `selection_reason` 说明依据。
+
+| 值 | 依据 |
+|---|---|
+| `verified_path` | 仅有一条经过验证的可用路径。 |
+| `measured_latency` | 尚无有效吞吐或无需传输，用探测时延和成功率选择。 |
+| `measured_transfer` | 按实测时延加剩余字节的预计传输时间，再除以历史成功率。吞吐按每块读取得到的有效速率平滑更新。 |
+| `path_changed` | 原操作内发生过换路。 |
+
+传输中断后只换用仍符合条件的路径，从已提交偏移继续读取原文件。备用路径
+过期时可以按原绑定重新核实一次。一次调用中不会重试已经失联的路径。
+设备拒绝访问、验证失败、暂停或退网时停止读取。所有可用链路中断后，
+用原编号 `resume`，接收端先核对已保存的数据。授权只覆盖当前成员代次。
+
+### 本机确认退出一条文件路径
+
+先用 `overview` 核对同一文件的两条有效路径。替代路径必须独立完成一次
+非空文件取回，在 `file-status` 中确认其 `path_id` 和原 `operation_id`。
+混合路径完成、已取消、过期或尚未校验的传输不能作为退出依据。
+如果此前没有替代路径的完整传输，可以按本次授权指定一条已安装的路径读取。
+用新的文件操作编号保存单独的结果，原编号仍用于查原回执。指定路径失联时，
+本次取回和后续 `resume` 仅等原路径恢复，避免用其他路径完成独立验证。
+
+```sh
+python3 -m assistant_mesh.rescue_files --config "$SERVER" fetch \
+  --node-id "$NODE" --operation-id "$OP" --file-id "$FILE" --path-id "$NEW"
+```
+
+用上述替代路径的完整回执申请退出旧路径。
+
+```sh
+python3 -m assistant_mesh.rescue_files --config "$SERVER" release \
+  --node-id "$NODE" --operation-id "$OP" --path-id "$OLD" --replacement "$NEW"
+```
+
+命令按原编号从替代路径独立复读整份文件，逐块校验权限，最后核对原摘要。
+这会额外读取一次文件。复读不写接收目录，也不退回旧路径。只有原授权、安装绑定、
+路径修订号和回执全部仍有效时，才将旧路径标记为 `released`。命令不会断开
+SSH 服务或物理连接。回执丢失时通过 `overview` 查看旧路径的 `released_to`。
+
+云端隔离验证使用 `python3 -m unittest tests.test_rescue_file_routes`。通过两条
+回环连接模拟响应丢失、恢复和拒绝访问，配合临时账本核对换代与退出。

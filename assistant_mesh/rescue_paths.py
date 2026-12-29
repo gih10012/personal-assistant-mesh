@@ -53,6 +53,15 @@ def _receipt_digest(node_id, path_id, capability, operation_id, receipt):
             raise ValueError('rescue_device_receipt_mismatch')
         _number(sample.get('sampled_at'))
         return digest(wire)
+    if capability == 'file.read':
+        if (set(receipt) != {'state', 'operation_id', 'node_id', 'generation', 'capability', 'path_id',
+                             'size', 'single_path', 'fingerprint'}
+                or not OPERATION_ID.fullmatch(operation_id) or receipt['single_path'] is not True
+                or type(receipt['size']) is not int or receipt['size'] <= 0
+                or type(receipt['generation']) is not int or receipt['generation'] <= 0
+                or not isinstance(receipt['fingerprint'], str)
+                or not re.fullmatch('[0-9a-f]{64}', receipt['fingerprint'])):
+            raise ValueError('rescue_file_receipt_mismatch')
     if receipt.get('path_id') != path_id or receipt.get('capability') != capability:
         raise ValueError('rescue_path_receipt_mismatch')
     return digest(receipt)
@@ -180,8 +189,14 @@ class RescuePaths:
         with self._state(node_id, generation, write=True) as (record, _):
             record['window'] = _number(seconds)
 
-    def status(self, node_id, generation, *, db=None):
+    def status(self, node_id, generation, *, db=None, file_paths=None):
         with self._state(node_id, generation, db=db) as (record, now):
+            if file_paths is not None:
+                # A token or pin rotation changes a file path's identity. Never
+                # advertise the previous one merely because its TTL is live.
+                for path in record['paths'].values():
+                    if 'file.read' in path['capabilities'] and path['path_id'] not in file_paths:
+                        path['deadline'] = min(now, path['deadline'])
             mode, lost, until = _recovery(record, now)
             return dict(node_id=node_id, generation=generation, mode=mode,
                         lost_at=lost, probe_until=until, probe_window=record['window'],
@@ -194,10 +209,10 @@ class RescuePaths:
             raise Conflict('stale_rescue_probe')
 
     def observe(self, node_id, generation, path_id, *, authenticated_node,
-                capabilities=(), ttl=30, latency_ms=None, throughput_bps=None, claim=None):
+                capabilities=(), ttl=30, latency_ms=None, throughput_bps=None, claim=None, revision=None):
         """After local transport verification. A ping alone has no capabilities."""
         if authenticated_node != node_id:
-            self.failed(node_id, generation, path_id, claim=claim)
+            self.failed(node_id, generation, path_id, claim=claim, revision=revision)
             raise PermissionError('rescue_peer_identity_mismatch')
         if not isinstance(capabilities, (list, tuple, set, frozenset)):
             raise ValueError('invalid_rescue_path_capabilities')
@@ -209,6 +224,8 @@ class RescuePaths:
         with self._state(node_id, generation, write=True) as (record, now):
             path = self._path(record, path_id)
             self._check_claim(path, now, claim)
+            if revision is not None and path['revision'] != revision:
+                raise Conflict('rescue_path_changed')
             if not _live(path, now):
                 path['proofs'].clear()
             path.update(seen_at=now, deadline=now + _number(ttl, positive=True),
@@ -293,7 +310,8 @@ class RescuePaths:
                 raise PermissionError('rescue_capability_not_verified_on_path')
             return _view(path, now)
 
-    def select(self, node_id, generation, capability, *, db=None, bytes_to_send=0, allowed_paths=None):
+    def select(self, node_id, generation, capability, *, db=None, bytes_to_send=0, allowed_paths=None,
+               explain=False):
         """Prefer measured time for this payload, weighted by observed success rate."""
         _alias(capability)
         if type(bytes_to_send) is not int or not 0 <= bytes_to_send <= 2**63 - 1:
@@ -302,20 +320,31 @@ class RescuePaths:
         def rank(path):
             latency, rate = path['latency_ms'], path['throughput_bps']
             cost = latency if latency is not None else math.inf
-            if bytes_to_send:
+            if measured:
                 cost += bytes_to_send * 8000 / rate if rate else math.inf
             return cost / path['stability'], -path['stability'], -path['seen_at'], path['path_id']
 
         with self._state(node_id, generation, db=db) as (record, now):
-            eligible = (_view(p, now) for p in record['paths'].values()
+            eligible = [_view(p, now) for p in record['paths'].values()
                         if _live(p, now) and capability in p['capabilities']
-                        and (allowed_paths is None or p['path_id'] in allowed_paths))
-            return min(eligible, key=rank, default=None)
+                        and (allowed_paths is None or p['path_id'] in allowed_paths)]
+            # A cold start has no transfer rate yet. Ranking every route at
+            # infinity would accidentally prefer the most recent probe.
+            measured = bool(bytes_to_send and any(p['throughput_bps'] and p['latency_ms'] is not None
+                                                 for p in eligible))
+            selected = min(eligible, key=rank, default=None)
+            if explain and selected:
+                reason = 'measured_transfer' if measured else 'measured_latency'
+                selected['selection_reason'] = reason if len(eligible) > 1 else 'verified_path'
+            return selected
 
-    def record_receipt(self, node_id, generation, path_id, capability, operation_id, receipt, *, revision=None):
+    def record_receipt(self, node_id, generation, path_id, capability, operation_id, receipt, *,
+                       revision=None, db=None):
         """Trusted adapter: call only for work actually performed on this path, never a status read."""
         proof = _receipt_digest(node_id, path_id, capability, operation_id, receipt)
-        with self._state(node_id, generation, write=True) as (record, now):
+        if capability == 'file.read' and receipt['generation'] != generation:
+            raise ValueError('rescue_file_receipt_mismatch')
+        with self._state(node_id, generation, write=True, db=db) as (record, now):
             path = self._path(record, path_id)
             if not _live(path, now) or _alias(capability) not in path['capabilities']:
                 raise PermissionError('rescue_capability_not_verified_on_path')
