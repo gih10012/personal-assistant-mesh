@@ -8,6 +8,7 @@ import {
 } from '../core/WorkProtocol';
 import { NodeCredential, NodeCredentialStore } from '../security/NodeCredentialStore';
 import { NativeServices } from './NativeServices';
+import { RescueSnapshot, rescueSnapshot } from '../core/RescueStatus';
 import { PhoneWorkTransport } from './PhoneWorkTransport';
 import { TrustedRuntimeConfig } from '../update/TrustedRuntimeConfig';
 import { FOREGROUND_WORK_JOURNAL, ownsWork, readWorkJournal, releaseWorkspaceWorkLock, saveWorkJournal,
@@ -22,7 +23,7 @@ interface BootstrapEnrollment {
   request_sha256: string; registration_receipt: RegistrationReceipt;
 }
 interface BootstrapCredential { kind: string; token: string; scope: string[]; expires_at?: number; }
-interface WorkspaceStatusRequest { session_id: string; }
+interface SessionStatusRequest { session_id: string; }
 interface WorkBootstrap {
   format: string; config: WorkConfig; credential: BootstrapCredential; enrollment: BootstrapEnrollment;
 }
@@ -62,6 +63,7 @@ export class WorkClient implements WorkHost {
   private context: common.Context;
   private runtimeChecked: number = 0;
   private workspaceChecked: number = 0;
+  private rescueGeneration: number = 0;
 
   constructor(context: common.UIAbilityContext, native: NativeServices, notify: (status: string) => void) {
     this.context = context;
@@ -104,6 +106,20 @@ export class WorkClient implements WorkHost {
     requireValue(config !== null, 'mesh_work_secure_transport_required');
     return this.transport.request(config as WorkConfig, this.native.snapshot.node_id, action, args);
   }
+  async readRescueStatus(): Promise<RescueSnapshot> {
+    const config = this.chatConfiguration();
+    if (config === null || this.closed || !this.foreground || !this.connected ||
+      this.state.presence_expires_at <= this.now()) { throw new Error('rescue_session_required'); }
+    const request: SessionStatusRequest = { session_id: config.session_id };
+    const generation = this.rescueGeneration;
+    const started = Date.now();
+    const response = await this.exchange('mesh_rescue_status', request);
+    if (this.closed || !this.foreground || !this.connected || this.rescueGeneration !== generation ||
+      this.chatConfiguration() !== config ||
+      this.state.presence_expires_at <= this.now()) { throw new Error('rescue_session_changed'); }
+    return rescueSnapshot(config, response, Date.now() - started);
+  }
+
   async bindBootstrap(raw: string): Promise<void> {
     requireValue(this.foreground && !this.busy && raw.length <= 131072 && this.engine !== null,
       'mesh_work_foreground_configuration_required');
@@ -136,6 +152,7 @@ export class WorkClient implements WorkHost {
     }
     this.busy = true;
     try {
+      this.rescueGeneration++;
       await this.credentials.save(credential);
       (this.engine as WorkEngine).snapshot.config = value.config;
       await this.save((this.engine as WorkEngine).snapshot);
@@ -145,7 +162,7 @@ export class WorkClient implements WorkHost {
     await this.tick();
   }
   setForeground(value: boolean): void {
-    if (value !== this.foreground) { this.workspaceChecked = 0; }
+    if (value !== this.foreground) { this.workspaceChecked = 0; this.rescueGeneration++; }
     this.foreground = value; this.native.setForeground(value);
     if (!value) { this.state.connection = 'suspended'; }
     this.publish(); this.tick();
@@ -184,7 +201,7 @@ export class WorkClient implements WorkHost {
   private async refreshWorkspace(config: WorkConfig): Promise<void> {
     this.workspaceChecked = Date.now();
     try {
-      const request: WorkspaceStatusRequest = { session_id: config.session_id };
+      const request: SessionStatusRequest = { session_id: config.session_id };
       const response = await this.exchange('mesh_phone_workspace_status', request);
       const policy = response.workspace;
       this.native.setWorkspaceEnabled(this.foreground && !this.closed &&
@@ -252,6 +269,7 @@ export class WorkClient implements WorkHost {
         }
       }
     } catch (error) {
+      this.rescueGeneration++;
       this.connected = false; this.state.connection = this.foreground ? 'unreachable' : 'suspended';
       this.native.setWorkspaceEnabled(false); this.workspaceChecked = 0;
       this.state.error = 'mesh_work_connection_or_receipt_unconfirmed';
