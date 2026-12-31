@@ -1,6 +1,26 @@
 # AMITA 当前实施计划
 
-## 当前交接 · 2026-12-27
+## 当前交接 · 2027-01-01（北京时间）
+
+第三轮 Cloud Codex 在 Mesh `3842394` 上集成六路，分支为
+`cloud/rescue-handoff-integration`。提交、主干及 CI 见
+[共用登记簿](https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md)。
+本轮仅做隔离验证，未部署，原设备配对和旧 Dot 暂停状态保持不变。
+
+1. 在原受信宿主使用[接入预检与 SSH 核验](RESCUE-LOCAL.md)。固定主机和动作验证、
+   入网和业务授权分别检查。轻量设备可以用[文件取回](RESCUE-FILES.md)按获准编号
+   读取已发布文件，通过[替代路径](RESCUE-PATHS.md)续传和独立核对。
+2. 在受信 Worker 配置中单独启用[额度调度](LEADER-GOVERNANCE-RUNTIME.md#opt-in-quota-aware-admission)。
+   跨节点接手时，先沿[原操作编号](RESCUE-OPERATIONS.md)查未结回执。
+   配额等待、认证失败与未知执行效果分别处理。
+3. 已获准的手机或 Pad 前台打开[设置 → 救援设备 → 刷新](../apps/harmonyos/WORK-CLIENT.md)。
+   按原设备会话限制可见节点。离开前台、切换身份或状态过期会清空本页。
+4. 用 `python3 -m unittest tests.test_rescue_continuity` 在临时 SQLite 和回环服务上验证
+   原任务换机、丢回执、跨端查询、文件断点与主动退网。使用模拟账户和会话，
+   不读取真实模型额度。实际系统授权、物理链路、真机编译安装及生产接管仍待安排。
+   Workspace 保持 `81b7bf1`，真实登录和单项目授权仍需受信宿主。
+
+## 历史交接 · 2026-12-27
 
 第二轮 Cloud Codex 以 Mesh `c4258a3` 为基线，集成分支为
 `cloud/rescue-device-integration`。旧 Dot 看护仍暂停。推送、CI 与主干状态见

@@ -149,7 +149,9 @@ installations without the setting keep the original behavior.
 
 The authority persists each wait in the existing SQLite ledger. All observed
 windows for one account must clear before that account can be retried, even
-on a second device. The earliest eligible account can requalify first.
+on a second device. The authority retains the account digest and deadline
+when the original device disappears or its network configuration changes.
+The earliest eligible account can requalify first.
 A later exhausted route leaves the other account deadlines intact. Waiting
 does not burn claims or block unrelated work.
 

@@ -2,13 +2,13 @@
   "schema": 1,
   "project": "personal-assistant-mesh",
   "goal_status": "active",
-  "updated_at": "2026-12-27",
+  "updated_at": "2027-01-01",
   "plan": "docs/PLAN.md",
   "effective_owner_goal": "docs/GOAL.md",
-  "latest_owner_status": "2026-12-27 第二轮救援入退网与鸿蒙历史接续完成隔离验证，部署和实机验收留待后续。",
+  "latest_owner_status": "2027-01-01 第三轮救援、跨设备任务接力、额度恢复和鸿蒙只读视图完成隔离联调，部署和实机验收留待后续。",
   "current_work": {
-    "as_of": "2026-12-27",
-    "phase": "受信观察、引导入网、链路恢复、本地固定动作与鸿蒙接续完成隔离验证",
+    "as_of": "2027-01-01",
+    "phase": "救援核验、双通道取回、受限路径切换、原任务对账、额度调度与鸿蒙只读视图完成隔离联调",
     "whole_goal_completed": false,
     "run_state": "awaiting_device_validation",
     "resume_when": "本人另行安排受信宿主与实机验收。旧 Dot 看护保持暂停。",
@@ -16,9 +16,9 @@
     "guide": "docs/SWARM.md",
     "work_log": "https://github.com/gih10012/personal-assistant-mesh/blob/coordination/amita/SWARM-LOG.md",
     "work_log_rule": "开新工作树前查重、登记拟用分支与目标、确认远端可见。所有状态变化立即回写同一行，收尾保留原编号、证据和下一步。",
-    "integration": "第二轮 Mesh 基线 c4258a3，集成 cloud/rescue-device-integration。Workspace 主干 81b7bf1 未改动。提交与回读见共享登记簿。",
+    "integration": "第三轮 Mesh 基线 3842394，集成 cloud/rescue-handoff-integration。Workspace 主干 81b7bf1 未改动。提交与回读见共享登记簿。",
     "branch_inventory": "docs/SWARM-BRANCHES-2026-12-19.md",
-    "next": "按 docs/PORTABLE-ENROLLMENT.md 与 apps/harmonyos/CONTINUATION.md 核对实际设备。工作台由受信宿主完成真实项目只读验收。",
+    "next": "按 docs/PLAN.md 当前交接核对真实主机绑定、原操作回执与手机视图。工作台仍待真实项目只读授权。",
     "streams": [
       {
         "ids": [
@@ -29,8 +29,8 @@
         ],
         "owner": "Mesh 节点负责人",
         "state": "waiting_device_validation",
-        "action": "沿 prepare、join 和 overview 核对真实观察与原挑战。授权后验证独立路径、固定 SSH 动作和主动退网后的原回执。",
-        "done_when": "真实链路能独立执行获准动作，掉线可查原回执，主动退网停止接单与重连。"
+        "action": "在受信设备核对入退网、固定 SSH 预检、获准文件、换路续传和主动退网后的本地回执。",
+        "done_when": "替代路径独立复读，文件完整性通过，主动退网停止新请求，原编号可对账。"
       },
       {
         "ids": [
@@ -50,7 +50,7 @@
         ],
         "owner": "设备接入负责人",
         "state": "waiting_device_validation",
-        "action": "沿用手机和平板原身份，核对千条历史外的原任务定位、原审批回执、系统接续重试与后台中断恢复。",
+        "action": "沿用手机和平板原身份，按各自会话核对救援设备、原回执、取回进度、前后台切换和撤权清除，同时保留原历史与接续验收。",
         "resume_when": "本人安排双设备窗口，保留原配对。",
         "done_when": "两个独立成员分别在线，跨端打开同一任务且无重复执行。"
       },
@@ -63,8 +63,8 @@
           "PAM-010"
         ],
         "owner": "Mesh Leader",
-        "state": "retained",
-        "action": "按原依赖推进不同可达路径、模型资格和接管。",
+        "state": "waiting_device_validation",
+        "action": "按原依赖验证不同出口、受信 Worker 的账户窗口、原租约接管和安全续接。",
         "done_when": "真实链路切换和角色变化后同一任务可追溯，未知效果未重放。"
       }
     ],
