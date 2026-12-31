@@ -77,22 +77,39 @@ class _Sink:
             raise Conflict('rescue_private_file_changed')
         return info
 
+    def published(self):
+        return self._stat(self.name) is not None
+
     def create(self):
         self._directory()
         if self._stat(self.name) is not None:
             raise Conflict('rescue_destination_exists')
-        fd = os.open(self.part, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            fd = os.open(self.part, os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=self.fd)
+            inode = _inode(os.fstat(fd))
+        except FileExistsError:
+            # A crash before the initial SQLite commit can leave exactly this
+            # empty reservation. No bytes are written until that commit returns.
+            existing = self._stat(self.part)
+            if existing is None or existing.st_size:
+                raise Conflict('rescue_unowned_partial') from None
+            inode = _inode(existing)
+            self._check(self.part, inode)
+            fd = os.open(self.part, flags, dir_fd=self.fd)
         self.stream = os.fdopen(fd, 'r+b')
-        inode = _inode(os.fstat(fd))
-        self._check(self.part, inode)
+        if _inode(os.fstat(fd)) != inode or self._check(self.part, inode).st_size:
+            raise Conflict('rescue_unowned_partial')
         os.fsync(self.fd)
         return inode
 
-    def restore(self, progress):
+    def restore(self, progress, *, published_only=False):
         """Recover only a matching durable prefix, including a post-link crash."""
         self._directory()
         inode, offset = progress['inode'], progress['offset']
-        linked = self._stat(self.name) is not None
+        linked = self.published()
+        if published_only and not linked:
+            raise Conflict('rescue_published_file_missing')
         name = self.name if linked else self.part
         links = 2 if linked and self._stat(self.part) is not None else 1
         info = self._check(name, inode, links)

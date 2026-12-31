@@ -321,3 +321,16 @@ class QuotaRecoveryTests(unittest.TestCase):
         self.assertEqual((self.task_id, 2), (alternate.current['id'], alternate.current['epoch']))
         alternate.open_backend().close()
         self.assertEqual(3, len(FakeCodex.instances))
+
+    def test_account_wait_survives_origin_removal_and_binding_change(self):
+        self.exhaust()
+        self.now += 50
+        self.peers['origin']['model_recovery']['scopes'].append('leader:other')
+        self.install()
+        self.assertIsNone(self.claim(self.worker('shared')))
+        self.server['peers'].remove(self.peers['origin'])
+        self.install()
+        self.assertIsNone(self.claim(self.worker('shared')))
+        self.assertEqual({'requeued': 0}, self.store.retry_waiting())
+        self.assertEqual(1, self.row()['attempts'])
+        self.assertEqual(1, len(self.claim(self.worker('mixed'))['model_retry']['route_keys']))

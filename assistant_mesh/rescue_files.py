@@ -121,9 +121,9 @@ class _Transfer:
             self._save(db, row)
             return row
 
-    def _finish(self, db, row, state):
+    def _finish(self, db, row, state, *, recovered=False):
         result = _receipt(row, state)
-        if state == 'finished' and row['single_path'] and row['size']:
+        if not recovered and state == 'finished' and row['single_path'] and row['size']:
             # A local crash after link can be reconciled after a route expires.
             # Its old observation must not become fresh proof for release.
             current = self.paths.status(self.node, self.gen, db=db)['paths']
@@ -186,8 +186,13 @@ class _Transfer:
                     # exit. No remote I/O and no new membership or grant.
                     sink.discard(row)
                     return self._finish(db, row, 'cancelled')
-                self._check(db)
-            linked = sink.restore(row) if row else False
+                # A crash between the atomic link and the receipt commit
+                # leaves a *published* file. Settle only that exact inode
+                # without reviving its route or requiring a fresh grant.
+                published = bool(row and row['offset'] == row['size'] and sink.published())
+                if not published:
+                    self._check(db)
+            linked = sink.restore(row, published_only=published) if row else False
             if not row or row['offset'] < row['size']:
                 row = self._copy(row, sink)
                 if not row:
@@ -196,13 +201,16 @@ class _Transfer:
                     return _view(row)
             verified = sink.verify(row)
             with self.store.transaction() as db:
-                member = self._authorize(db, self.node, self.gen)
-                if not linked and row['path_id'] not in self._installed(member):
-                    raise PermissionError('rescue_file_installation_changed')
+                if linked:
+                    _authority(db, self.installation[2])
+                else:
+                    member = self._authorize(db, self.node, self.gen)
+                    if row['path_id'] not in self._installed(member):
+                        raise PermissionError('rescue_file_installation_changed')
                 if _record(db, self.node, self.op) != row:
                     raise Conflict('rescue_transfer_changed')
                 sink.publish(verified, linked)
-                return self._finish(db, row, 'finished')
+                return self._finish(db, row, 'finished', recovered=linked)
 
     def _copy(self, row, sink):
         routes = FileRoutes(self.paths, self.policy['routes'], self.spec, self.op, self.guard,

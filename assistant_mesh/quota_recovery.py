@@ -134,33 +134,22 @@ class QuotaRecovery:
         if not result:
             return None
         routes, rating = result
-        previous = _read(db, row['id']) or {}
-        entries = previous.get('nodes', {})
-        old = entries.get(row['node'], {})
-        if old.get('binding') == digest(settings):
-            # An early retry may have been admitted on just one recovered
-            # route. It must not erase a still-blocked secondary account.
-            for key, retry in old['routes'].items():
-                if retry > now:
-                    routes[key] = max(retry, routes.get(key, retry))
-        entries[row['node']] = {'routes': routes, 'binding': digest(settings)}
+        # Snapshot the authenticated route-to-account mapping at admission.
+        # A disappearing device, policy reload or a new network binding must
+        # never make a shared quota bucket look fresh on a different device.
+        accounts = self._accounts(_read(db, row['id']) or {}, now)
+        for route, retry in routes.items():
+            account = settings['route_keys'][route]
+            accounts[account] = max(retry, accounts.get(account, retry))
         wait = {'epoch': row['epoch'], 'policy_sha256': settings['policy_sha256'],
-                'rating_sha256': rating, 'nodes': entries}
+                'rating_sha256': rating, 'accounts': accounts}
         db.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)',
                    (PREFIX + row['id'], json.dumps(wait)))
-        return min(self._accounts(wait, now).values())
+        return min(accounts.values())
 
-    def _accounts(self, wait, now):
-        accounts = {}
-        for node, entry in wait['nodes'].items():
-            installed = self.settings.get(node)
-            if not installed or entry['binding'] != digest(installed):
-                continue
-            for key, retry in entry['routes'].items():
-                if retry > now:
-                    account = installed['route_keys'][key]
-                    accounts[account] = max(retry, accounts.get(account, retry))
-        return accounts
+    @staticmethod
+    def _accounts(wait, now):
+        return {key: deadline for key, deadline in wait.get('accounts', {}).items() if deadline > now}
 
     def held(self, db, task_id, now):
         wait = _read(db, task_id)

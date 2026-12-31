@@ -198,3 +198,54 @@ class ReceiverTests(ReceiverFixture, TestCase):
         with files.inbox(self.policy['directory'], self.spec, self.op):
             with self.assertRaisesRegex(Conflict, 'busy'):
                 self.call()
+
+    def test_published_before_exit_can_settle_locally_without_grant_or_path_proof(self):
+        self.allow()
+        with patch('assistant_mesh.worker.Client.request', side_effect=self.request), patch.object(
+                files._Transfer, '_finish', side_effect=RuntimeError('power loss')):
+            with self.assertRaises(RuntimeError):
+                self.call()
+        self.members.dispatch('leave', dict(node_id='peer', version=3, request_id='exit'), peer=OWNER)
+        with patch('assistant_mesh.worker.Client.request') as send, patch.object(
+                files.RescuePaths, 'record_receipt') as record:
+            self.assertEqual('finished', self.call('resume')['state'])
+            self.assertEqual(self.result.read_bytes(), self.body)
+            self.assertEqual([], self.members.inspect('peer')['in_flight'])
+            self.assertEqual('left', self.members.inspect('peer')['state'])
+            send.assert_not_called()
+            record.assert_not_called()
+
+    def test_drain_after_link_only_recovers_exact_published_inode(self):
+        self.allow()
+        with patch('assistant_mesh.worker.Client.request', side_effect=self.request), patch.object(
+                files._Transfer, '_finish', side_effect=RuntimeError('power loss')):
+            with self.assertRaises(RuntimeError):
+                self.call()
+        self.members.dispatch('drain', dict(node_id='peer', version=3, request_id='drain'), peer=OWNER)
+        original = self.dest / 'moved'
+        self.result.rename(original)
+        with self.assertRaises(PermissionError):
+            self.call('resume')
+        self.result.write_bytes(self.body)
+        self.result.chmod(0o600)
+        with self.assertRaises(Conflict):
+            self.call('resume')
+        original.replace(self.result)
+        self.assertEqual('finished', self.call('resume')['state'])
+        self.assertEqual('paused', self.members.inspect('peer')['state'])
+
+    def test_retry_initial_checkpoint_crash_cannot_overwrite_private_files(self):
+        self.allow()
+        with patch('assistant_mesh.worker.Client.request', side_effect=self.request):
+            with patch.object(files._Transfer, '_save', side_effect=RuntimeError('power loss')):
+                with self.assertRaises(RuntimeError):
+                    self.call()
+            self.assertEqual(self.call('file-status')['state'], 'missing')
+            self.assertEqual(self.part.read_bytes(), b'')
+            self.part.write_bytes(b'unrelated')
+            with self.assertRaises(Conflict):
+                self.call()
+            self.assertEqual(self.part.read_bytes(), b'unrelated')
+            self.part.write_bytes(b'')
+            self.assertEqual(self.call()['state'], 'finished')
+            self.assertEqual(self.result.read_bytes(), self.body)
