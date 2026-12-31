@@ -5,6 +5,9 @@ import { WorkClient, WorkStatus, WorkTaskStatus } from '../platform/WorkClient';
 import { MaintenanceService } from '../update/MaintenanceService';
 import { OwnerSetup } from '../core/SetupProtocol';
 import { UpdateTrust, validateTrust } from '../update/Manifest';
+import { WorkConfig } from '../core/WorkProtocol';
+import { RescueSnapshot } from '../core/RescueStatus';
+import { RescuePanel } from './RescuePanel';
 import { PhoneFeatures } from './PhoneFeatures';
 import { ComputerUsePanel } from '../control/ComputerUsePanel';
 import { ChatHome } from './ChatHome';
@@ -35,6 +38,9 @@ struct Index {
   @State workBootstrap: string = '';
   @State workStatus: string = '未配置持续出站任务连接';
   @State workTasks: string = '';
+  @State workOnline: boolean = false;
+  @State rescueRevision: number = 0;
+  private rescueBinding: WorkConfig | null = null;
   @State updateConfig: string = '';
   @State maintenanceEnabled: boolean = false;
   @State importing: boolean = false;
@@ -91,7 +97,13 @@ struct Index {
   private showWorkStatus(raw: string): void {
     const value: WorkStatus = JSON.parse(raw) as WorkStatus;
     this.memberConfigured = value.configured;
-    this.memberMeshId = this.work?.chatConfiguration()?.mesh_id ?? '';
+    const binding = this.work?.chatConfiguration() ?? null;
+    if (this.rescueBinding !== binding) {
+      this.rescueBinding = binding;
+      this.rescueRevision++;
+    }
+    this.workOnline = value.connection === 'online' && value.presence_expires_at > Date.now() / 1000;
+    this.memberMeshId = binding?.mesh_id ?? '';
     this.restorePosition();
     this.workStatus = '连接：' + value.connection + ' · 完成 ' + value.settled + '/' + value.tasks +
       ' · 待核对 ' + value.unknown + ' · 待回传 ' + value.pending_results;
@@ -566,6 +578,14 @@ struct Index {
         if (this.settingsLevel === 1) {
           Text(this.status).fontSize(14)
           Text(this.workStatus).fontSize(13)
+          if (this.memberConfigured && this.foreground && !this.importing) {
+            if (this.workOnline) {
+              RescuePanel({ revision: this.rescueRevision,
+                read: (): Promise<RescueSnapshot> => (this.work as WorkClient).readRescueStatus() })
+            } else {
+              Text('连接恢复后可查看救援设备').fontSize(13).fontColor('#536760')
+            }
+          }
           Button('导入设备配置').enabled(this.ready && this.foreground && !this.importing).onClick(() => { this.importSetup(); })
           Button('高级设置').onClick((): void => { this.settingsLevel = 2; })
         }

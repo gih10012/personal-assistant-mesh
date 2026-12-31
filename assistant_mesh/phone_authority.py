@@ -156,7 +156,7 @@ class PhoneAuthority:
                   'capabilities', 'scope', 'enrollment'}
         for node in value['nodes']:
             if (not isinstance(node, dict) or not fields <= set(node)
-                    or set(node) - fields - {'visible_nodes', 'maintenance', 'control_session_id', 'installed_control_adapter', 'chat_owner_ref'}
+                    or set(node) - fields - {'visible_nodes', 'maintenance', 'control_session_id', 'installed_control_adapter', 'chat_owner_ref', 'rescue_view'}
                     or type(node['enabled']) is not bool):
                 raise ValueError('invalid_phone_node_config')
             for key in ('node_id', 'subject', 'session_id'):
@@ -176,6 +176,9 @@ class PhoneAuthority:
             from .phone_maintenance import validate_policy
             validate_policy(node.get('maintenance'))
             validate_adapter(node)
+            if 'rescue_view' in node:
+                from .phone_rescue import validate_view
+                validate_view(node['rescue_view'])
             for cap in node['capabilities']:
                 _identifier(cap, 'phone_capability')
             seen.add(node['node_id']); subjects.add(node['subject']); tokens.add(digest)
@@ -354,7 +357,11 @@ class PhoneAuthority:
         # needs an explicit ready-hook reload, never a client request.
         for node in current['nodes']:
             installed = next((n for n in self.installed['nodes'] if n['node_id'] == node['node_id']), None)
-            if installed is None or any(node[k] != installed[k] for k in node if k != 'enabled'):
+            # The optional rescue allowlist is checked against the installed
+            # copy only on its dedicated read route. Revoking one phone's view
+            # must not interrupt ordinary calls on another phone.
+            if installed is None or any(k not in installed or node[k] != installed[k] for k in node
+                                        if k not in ('enabled', 'rescue_view')):
                 raise PermissionError('phone_owner_binding_changed')
             if hmac.compare_digest(node['token_sha256'], hashlib.sha256(token.encode()).hexdigest()):
                 if not current['enabled'] or not node['enabled'] or scope not in node['scope']:
@@ -420,6 +427,9 @@ class PhoneAuthority:
         node = self.principal(token, 'phone:node')
         if not isinstance(envelope, dict) or set(envelope) != {'action', 'arguments'}:
             raise ValueError('invalid_phone_request')
+        if envelope['action'] == 'mesh_rescue_status':
+            from .phone_rescue import status
+            return status(self, node, token, envelope['arguments'])
         from .phone_push import BIND as PUSH_BIND, STATUS as PUSH_STATUS
         if envelope['action'] in (PUSH_BIND, PUSH_STATUS):
             return self.owner_push.phone_request(node, envelope['action'], envelope['arguments'])
